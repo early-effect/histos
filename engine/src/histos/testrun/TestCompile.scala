@@ -317,7 +317,10 @@ private[histos] object TestCompile:
   /** The work directory stays empty. `HISTOS_REPO` finds project files. `HISTOS_JAR` is the toolchain jar that launched
     * the suite. `PATH` finds clang. `HOME` finds the Playwright cache. `LANG`, `LC_ALL`, and `LC_CTYPE` keep the
     * filesystem encoding, so a Unicode path still resolves in the suite JVM. `CI` and `GITHUB_ACTIONS` are copied when
-    * they are set. `env` is the machine's.
+    * they are set. `TMPDIR`, `TMP`, and `TEMP` are copied when set, so the suite keeps the parent's temp folder instead
+    * of the per-user default. `JDK_JAVA_OPTIONS` is copied when set, unchanged: the suite JVM gets the launcher options
+    * the parent already has, including a temp-folder property, and nothing beyond that string. `JAVA_TOOL_OPTIONS` is
+    * not copied. An empty value is left out. `env` is the machine's.
     */
   private[histos] def suiteEnv(
       repo: Path,
@@ -334,6 +337,10 @@ private[histos] object TestCompile:
       "LC_CTYPE",
       "CI",
       "GITHUB_ACTIONS",
+      "TMPDIR",
+      "TMP",
+      "TEMP",
+      "JDK_JAVA_OPTIONS",
     ).flatMap: key =>
       env.get(key).filter(_.nonEmpty).map(key -> _)
     root ++ kept

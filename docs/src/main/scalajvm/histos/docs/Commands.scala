@@ -200,6 +200,21 @@ but their suites do not run unless selected.
         histos.TextList.parse(List("db\\,local,remote", "remote"))
       }.assert(result => assertTrue(result == Right(List("db,local", "remote")))),
     ),
+    section("The suite environment")(
+      md"""
+The suite process does not inherit the caller's environment. Its work directory is
+empty. `HISTOS_REPO` is the project. `HISTOS_JAR` is the toolchain jar that launched
+the suite. `PATH` finds clang. `HOME` finds the Playwright cache, and
+`XDG_CACHE_HOME` is kept when it is set. `LANG`, `LC_ALL`, and `LC_CTYPE` keep the
+filesystem encoding. `CI` and `GITHUB_ACTIONS` are copied when they are set.
+
+`TMPDIR`, `TMP`, and `TEMP` are copied when they are set, so a private temp folder
+stays the suite's temp folder instead of the per-user default. `JDK_JAVA_OPTIONS` is
+copied when it is set, unchanged, so the suite JVM gets the launcher options the
+parent already has. `JAVA_TOOL_OPTIONS` is not copied. An empty value is left out.
+""",
+      cite[histos.testrun.TestCompile.type](_.suiteEnv),
+    ),
     section("coverage")(
       md"""
 `histos coverage` instruments Scala on the JVM, runs the suites, and writes a coverage
