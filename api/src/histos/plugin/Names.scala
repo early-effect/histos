@@ -2,6 +2,8 @@ package histos.plugin
 
 import _root_.scala.annotation.publicInBinary
 
+import java.util.Locale
+
 /** A task's local name. A letter, then letters, digits, or hyphens. No slash and no dot.
   */
 opaque type TaskName = String
@@ -146,8 +148,9 @@ object JobName:
       .map(trusted)
 
   extension (name: JobName)
-    def value: String       = name
-    def isReserved: Boolean = reserved.contains(name)
+    def value: String                = name
+    def isReserved: Boolean          = reserved.contains(name.key)
+    private[histos] def key: JobName = trusted(name.toLowerCase(Locale.ROOT))
 
   @publicInBinary private[histos] def trusted(raw: String): JobName = raw
 end JobName

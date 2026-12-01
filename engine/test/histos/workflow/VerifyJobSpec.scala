@@ -15,6 +15,10 @@ import histos.plugin.{
   RegisteredPlugin,
   RunRequest,
   Seal,
+  RepoPath,
+  Site,
+  SiteJob,
+  SitePublish,
   TaskJob,
   TaskName,
   Trigger,
@@ -116,6 +120,22 @@ object VerifyJobSpec extends HistosSpec:
           waitsForSuccess(slice(body, "test"), "affected, format, compile, workflow, supply-chain")
         ) == Right(true),
       )
+    },
+    test("split Pages workflow emits only local build and deploy dependencies") {
+      val task = TaskName("describe")
+      val job  = SiteJob(
+        JobName("docs"),
+        task,
+        Site(RepoPath("target/site"), SitePublish.Automatic),
+        trigger = Trigger.Paths(::("docs/**", Nil)),
+      )
+      val output = for
+        graph    <- Projects.scalafmt(api)
+        pin      <- RenderingShip.from(ShipCommit)
+        rendered <- JobYaml.render(graph.withPlugins(List(registered(task, List(job)))), "main")(using pin)
+      yield rendered.files.find(_.name == "histos-docs.yml").map(_.body)
+      val needs = output.map(_.map(_.linesIterator.filter(_.startsWith("    needs:")).toList))
+      assertTrue(needs == Right(Some(List("    needs: [docs]"))))
     },
     test("matrix tests require successful compile without losing the affected output or Native tools") {
       val native = histos

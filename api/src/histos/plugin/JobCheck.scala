@@ -36,21 +36,15 @@ enum CiExtra:
 /** Load and render checks for [[CiJob]]. The engine prints [[Placed]] and does not match a job class. */
 object JobCheck:
   def arrange(graph: ProjectGraph): Either[BuildError, List[Placed]] =
-    val items     = renders(graph)
-    val placed    = items.map(place)
-    val builtIn   = stock(graph)
-    val supply    = graph.supply.checkName
-    val occupied  = builtIn + supply
-    val generated = occupied ++ graph.verify.map(_.name)
+    val items          = renders(graph)
+    val placed         = items.map(place)
+    val (ci, separate) = placed.partition(_.file == WorkflowFile.Ci)
+    val files          = (WorkflowFile.Ci, ci) :: grouped(separate)
     for
-      _ <- supplyCheck(supply, builtIn, placed)
-      _ <- reserved(generated, items)
-      _ <- verifyTasks(graph, occupied)
+      _ <- reserved(items)
       _ <- sites(items)
-      _ <- needs(generated, items)
+      _ <- fold(files) { case (file, jobs) => fileChecks(graph, placed, file, jobs) }
       _ <- fold(items)(item => viewChecks(graph, view(item.render)))
-      _ <- ids(placed)
-      _ <- fold(grouped(placed)) { case (file, jobs) => fileChecks(graph, placed, file, jobs) }
     yield placed
 
   def header(placed: List[Placed]): CiHeader =
@@ -64,9 +58,9 @@ object JobCheck:
     CiHeader(tags, extras, mergeInputs(events))
 
   def generated(graph: ProjectGraph): Set[JobName] =
-    stock(graph) + graph.supply.checkName ++ graph.verify.map(_.name)
+    (stock(graph) ++ graph.verify.map(_.name)).toSet
 
-  private def stock(graph: ProjectGraph): Set[JobName] =
+  private def stock(graph: ProjectGraph): List[JobName] =
     val modules  = graph.projects.collect { case module: Module => module }
     val base     = List(JobName("workflow"), JobName("affected"))
     val compiled = if modules.nonEmpty then List(JobName("cache-seed"), JobName("compile")) else Nil
@@ -82,22 +76,13 @@ object JobCheck:
     val snapshot = graph.supply.snapshot match
       case Snapshot.Off                  => Nil
       case Snapshot.OnPushToDefault(job) => List(job)
-    (base ++ compiled ++ suite ++ doc ++ coverage ++ format ++ versions ++ snapshot).toSet
+    base ++ compiled ++ suite ++ doc ++ coverage ++ format ++ versions ++ snapshot :+ graph.supply.checkName
 
-  private def supplyCheck(supply: JobName, builtIn: Set[JobName], placed: List[Placed]): Either[BuildError, Unit] =
-    val deploysInCi = placed.exists:
-      case Placed(WorkflowFile.Ci, _, JobRender.Site(_, SiteShape.DeployOnPush)) => true
-      case _                                                                     => false
-    if builtIn.contains(supply) || (supply == JobName("pages") && deploysInCi) then
-      Left(BuildError.Ci(CiFault.RenderedJob(supply)))
-    else Right(())
-
-  private def verifyTasks(graph: ProjectGraph, occupied: Set[JobName]): Either[BuildError, Unit] =
-    val names = graph.verify.map(_.name)
-    duplicate(names) match
+  private def verifyIds(names: List[JobName], occupied: Set[JobName]): Either[BuildError, Unit] =
+    duplicateBy(names)(_.key) match
       case Some(name) => Left(BuildError.Ci(CiFault.DuplicateVerify(name)))
       case None       =>
-        names.find(occupied.contains) match
+        names.find(name => occupied.contains(name.key)) match
           case Some(name) => Left(BuildError.Ci(CiFault.VerifyJobTaken(name)))
           case None       => Right(())
 
@@ -108,15 +93,10 @@ object JobCheck:
       plugin.contribution.jobs.flatMap: job =>
         job.render.map(render => Item(plugin.id, job, render))
 
-  /** A static reserved name stays reserved. A name this graph renders, including a verify task, is taken too. */
-  private def reserved(taken: Set[JobName], items: List[Item]): Either[BuildError, Unit] =
-    val names = items.map(item => nameOf(item.render))
-    names.find(_.isReserved) match
+  private def reserved(items: List[Item]): Either[BuildError, Unit] =
+    items.iterator.map(item => nameOf(item.render)).find(_.isReserved) match
       case Some(name) => Left(BuildError.PluginGraph(PluginGraphFault.ReservedJob(name)))
-      case None       =>
-        names.find(taken.contains) match
-          case Some(name) => Left(BuildError.Ci(CiFault.RenderedJob(name)))
-          case None       => Right(())
+      case None       => Right(())
 
   private def sites(items: List[Item]): Either[BuildError, Unit] =
     val names = items
@@ -142,18 +122,19 @@ object JobCheck:
     if found.distinct.size != found.size || !legal then Left(BuildError.Ci(CiFault.IllegalSite(name)))
     else Right(())
 
-  private def needs(generated: Set[JobName], items: List[Item]): Either[BuildError, Unit] =
-    val known     = items.map(item => nameOf(item.render)).toSet
-    val available = known ++ generated
-    fold(items): item =>
-      val name   = nameOf(item.render)
-      val listed = needsOf(item.render)
-      duplicate(listed) match
-        case Some(need) => Left(BuildError.Ci(CiFault.DuplicateNeed(name, need)))
-        case None       =>
-          listed.find(need => !available.contains(need) || need == name) match
-            case Some(need) => Left(BuildError.Ci(CiFault.UnknownNeed(name, need)))
-            case None       => Right(())
+  private def needs(available: Set[JobName], jobs: List[Placed]): Either[BuildError, Unit] =
+    fold(jobs): job =>
+      job.render match
+        case JobRender.Site(_, SiteShape.Dispatch) => Right(())
+        case render                                =>
+          val name   = nameOf(render)
+          val listed = needsOf(render)
+          duplicateBy(listed)(_.key) match
+            case Some(need) => Left(BuildError.Ci(CiFault.DuplicateNeed(name, need)))
+            case None       =>
+              listed.find(need => !available.contains(need.key) || need.key == name.key) match
+                case Some(need) => Left(BuildError.Ci(CiFault.UnknownNeed(name, need)))
+                case None       => Right(())
 
   private def viewChecks(graph: ProjectGraph, seen: View): Either[BuildError, Unit] =
     for
@@ -202,11 +183,29 @@ object JobCheck:
       case Some(name) => Left(BuildError.Ci(CiFault.DuplicateTarget(seen.name, name)))
       case None       => Right(())
 
-  private def ids(placed: List[Placed]): Either[BuildError, Unit] =
-    val pairs = placed.map(item => (item.file, nameOf(item.render)))
-    duplicate(pairs) match
-      case Some((_, name)) => Left(BuildError.PluginGraph(PluginGraphFault.DuplicateJob(name)))
-      case None            => Right(())
+  private val pages = JobName("pages")
+
+  private def emittedId(job: Placed): JobName = job.render match
+    case JobRender.Site(_, SiteShape.Dispatch) => pages
+    case render                                => nameOf(render)
+
+  private def jobIds(
+      stock: List[JobName],
+      verify: List[JobName],
+      contributed: List[JobName],
+  ): Either[BuildError, Unit] =
+    for
+      _ <- duplicateBy(stock)(_.key).map(name => BuildError.Ci(CiFault.RenderedJob(name))).toLeft(())
+      _ <- verifyIds(verify, stock.iterator.map(_.key).toSet)
+      occupied = (stock ++ verify).iterator.map(_.key).toSet
+      _ <- contributed
+        .find(name => occupied.contains(name.key))
+        .map(name => BuildError.Ci(CiFault.RenderedJob(name)))
+        .toLeft(())
+      _ <- duplicateBy(contributed)(_.key)
+        .map(name => BuildError.PluginGraph(PluginGraphFault.DuplicateJob(name)))
+        .toLeft(())
+    yield ()
 
   private def fileChecks(
       graph: ProjectGraph,
@@ -214,8 +213,15 @@ object JobCheck:
       file: WorkflowFile,
       jobs: List[Placed],
   ): Either[BuildError, Unit] =
-    val picture = eventsFor(file, jobs)
+    val picture     = eventsFor(file, jobs)
+    val base        = if file == WorkflowFile.Ci then stock(graph) else Nil
+    val verify      = if file == WorkflowFile.Ci then graph.verify.map(_.name) else Nil
+    val contributed = jobs.map(emittedId)
+    val deploy      = jobs.collect { case Placed(_, _, JobRender.Site(_, SiteShape.DeployOnPush)) => pages }
     for
+      _ <- jobIds(base ++ deploy, verify, contributed)
+      // Automatic Pages already waits for the checks in its file.
+      _ <- needs((base ++ verify ++ contributed).iterator.map(_.key).toSet, jobs)
       _ <- fold(jobs)(job => reachable(nameOf(job.render), printed(job.render), picture))
       _ <- inputs(picture)
       _ <- concurrency(file, jobs)
@@ -410,12 +416,15 @@ object JobCheck:
       case WorkflowFile.Pages       => "histos-pages.yml"
       case WorkflowFile.Named(name) => name
 
-  private def duplicate[A](values: List[A]): Option[A] =
+  private def duplicate[A](values: List[A]): Option[A] = duplicateBy(values)(identity)
+
+  private def duplicateBy[A, K](values: List[A])(key: A => K): Option[A] =
     values
-      .foldLeft[(Set[A], Option[A])]((Set.empty, None)):
+      .foldLeft[(Set[K], Option[A])]((Set.empty, None)):
         case ((_, found @ Some(_)), _) => (Set.empty, found)
         case ((seen, None), value)     =>
-          if seen.contains(value) then (seen, Some(value)) else (seen + value, None)
+          val id = key(value)
+          if seen.contains(id) then (seen, Some(value)) else (seen + id, None)
       ._2
 
   private def fold[A](items: List[A])(check: A => Either[BuildError, Unit]): Either[BuildError, Unit] =

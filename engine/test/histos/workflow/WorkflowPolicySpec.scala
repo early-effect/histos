@@ -1,7 +1,18 @@
 package histos.workflow
 
 import histos.*
-import histos.plugin.{Cond, JobName, JobPermissions, PluginId, RepoPath, Site, SiteArrange, SiteShape, TaskName}
+import histos.plugin.{
+  Cond,
+  JobName,
+  JobPermissions,
+  PluginId,
+  RepoPath,
+  Site,
+  SiteArrange,
+  SiteShape,
+  TaskName,
+  WorkflowFile,
+}
 import histos.suite.HistosSpec
 
 import zio.ZIO
@@ -61,7 +72,14 @@ object WorkflowPolicySpec extends HistosSpec:
       yield
         given RenderingShip = pin
         val blocks          = JobYaml
-          .site(graph, PluginId("site"), site, SiteShape.DeployOnPush, List("browser-check", "docs"))
+          .site(
+            graph,
+            PluginId("site"),
+            site.copy(needs = List(JobName("Compile"))),
+            SiteShape.DeployOnPush,
+            WorkflowFile.Ci,
+            List("browser-check", "docs"),
+          )
           .map(_.mkString("\n"))
         assertTrue(
           blocks.exists(body =>
