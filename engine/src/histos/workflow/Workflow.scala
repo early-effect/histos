@@ -990,18 +990,36 @@ object Workflow:
                |test -d "$$dir/node_modules/playwright"
                |
                |apt=$$(mktemp -d)
-               |config=/etc/apt/apt.conf.d/99-histos-playwright
-               |trap 'sudo rm -f "$$config"; rm -rf "$$apt"' EXIT
-               |# Playwright invokes apt through sudo, and update must fail rather than reuse stale indexes.
-               |cat > "$$apt/config" <<'APT'
-               |Acquire::Retries "1";
-               |Acquire::http::Timeout "10";
-               |Acquire::https::Timeout "10";
-               |APT::Update::Error-Mode "any";
-               |APT
-               |sudo install -m 0644 "$$apt/config" "$$config"
+               |trap 'rm -rf "$$apt"' EXIT
+               |sudo_path=$$(command -v sudo)
+               |sourceparts=
+               |# Playwright elevates only apt. Match its request without executing its shell text as root.
+               |cat > "$$apt/sudo" <<'SUDO'
+               |#!/bin/bash
+               |prefix='apt-get update&& apt-get install -y --no-install-recommends '
+               |package='[a-z0-9]([a-z0-9.+-]*[a-z0-9])?'
+               |if [[ $$# != 4 || $$1 != -- || $$2 != sh || $$3 != -c || $$4 != "$$prefix"* ]]; then
+               |  echo 'Unexpected Playwright sudo request' >&2
+               |  exit 1
+               |fi
+               |names=$${4#"$$prefix"}
+               |if [[ ! $$names =~ ^$$package(\ $$package)*$$ ]]; then
+               |  echo 'Unexpected Playwright apt package list' >&2
+               |  exit 1
+               |fi
+               |IFS=' ' read -r -a packages <<< "$$names"
+               |exec "$$HISTOS_PLAYWRIGHT_SUDO" -n -- /usr/bin/timeout --kill-after=5s 180s /bin/bash -c '
+               |  opts=(-o Acquire::Retries=1 -o Acquire::http::Timeout=10 -o Acquire::https::Timeout=10
+               |        -o APT::Update::Error-Mode=any)
+               |  if [[ -n $$1 ]]; then opts+=(-o "Dir::Etc::sourceparts=$$1"); fi
+               |  shift
+               |  apt-get "$${opts[@]}" update && apt-get "$${opts[@]}" install -y --no-install-recommends "$$@"
+               |' histos-playwright "$$HISTOS_PLAYWRIGHT_SOURCEPARTS" "$${packages[@]}"
+               |SUDO
+               |chmod +x "$$apt/sudo"
                |install_deps() {
-               |  timeout --kill-after=5s 180s node "$$dir/node_modules/playwright/cli.js" install-deps $named
+               |  PATH="$$apt:$$PATH" HISTOS_PLAYWRIGHT_SUDO="$$sudo_path" HISTOS_PLAYWRIGHT_SOURCEPARTS="$$sourceparts" \
+               |    node "$$dir/node_modules/playwright/cli.js" install-deps $named
                |}
                |if install_deps; then
                |  exit 0
@@ -1010,10 +1028,9 @@ object Workflow:
                |fi
                |
                |# Bypass the runner's mirror list without editing the installed sources or their signing keys.
-               |cp -R /etc/apt/sources.list.d "$$apt/sources.list.d"
-               |cp "$$apt/sources.list.d/ubuntu.sources" "$$apt/ubuntu.sources"
-               |printf 'Dir::Etc::sourceparts "%s";\n' "$$apt/sources.list.d" >> "$$apt/config"
-               |sudo install -m 0644 "$$apt/config" "$$config"
+               |sourceparts="$$apt/sources.list.d"
+               |cp -R /etc/apt/sources.list.d "$$sourceparts"
+               |cp "$$sourceparts/ubuntu.sources" "$$apt/ubuntu.sources"
                |for mirror in azure.archive.ubuntu.com archive.ubuntu.com; do
                |  echo "Playwright dependency install exited $$status; retrying with https://$$mirror/ubuntu" >&2
                |  sed -E "/^URIs:/ s#(mirror\+file:/etc/apt/apt-mirrors\.txt|https?://(azure\.archive|archive|security)\.ubuntu\.com/ubuntu/?)([[:space:]]|$$)#https://$$mirror/ubuntu/\3#g" \

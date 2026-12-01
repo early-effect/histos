@@ -404,21 +404,33 @@ object VerifyJobSpec extends HistosSpec:
         default   <- runPlaywrightScript(script, "default")
         recovered <- runPlaywrightScript(script, "recover")
         exhausted <- runPlaywrightScript(script, "exhausted")
+        malformed <- runPlaywrightScript(script, "malformed")
       yield
-        val defaultAttempt                         = "install-deps firefox: runner sources"
-        val azureAttempt                           = "install-deps firefox: https://azure.archive.ubuntu.com/ubuntu/"
-        val archiveAttempt                         = "install-deps firefox: https://archive.ubuntu.com/ubuntu/"
-        def attempts(output: String): List[String] = output.linesIterator.filter(_.startsWith("install-deps ")).toList
+        val runner                                = "runner sources"
+        val azure                                 = "https://azure.archive.ubuntu.com/ubuntu/"
+        val canonical                             = "https://archive.ubuntu.com/ubuntu/"
+        def updates(output: String): List[String] = output.linesIterator.collect {
+          case line if line.startsWith("apt update: ") => line.stripPrefix("apt update: ")
+        }.toList
+        def installs(output: String): List[String] = output.linesIterator.collect {
+          case line if line.startsWith("apt install: ") => line.stripPrefix("apt install: ")
+        }.toList
         assertTrue(
           default._1 == 0,
-          attempts(default._2) == List(defaultAttempt),
+          updates(default._2) == List(runner),
+          installs(default._2) == List(runner),
           recovered._1 == 0,
-          attempts(recovered._2) == List(defaultAttempt, azureAttempt, archiveAttempt),
-          recovered._2.contains("install exited 124; retrying"),
-          recovered._2.contains("install exited 100; retrying"),
-          exhausted._1 == 101,
-          attempts(exhausted._2) == List(defaultAttempt, azureAttempt, archiveAttempt),
-          List(default, recovered, exhausted).forall(_._2.linesIterator.contains("apt config removed")),
+          updates(recovered._2) == List(runner, azure, canonical),
+          installs(recovered._2) == List(azure, canonical),
+          recovered._2.contains("privileged apt exited 124"),
+          recovered._2.contains("privileged apt exited 100"),
+          recovered._2.linesIterator.count(_.contains("install exited 1; retrying")) == 2,
+          exhausted._1 == 1,
+          installs(exhausted._2) == List(azure, canonical),
+          malformed._1 == 1,
+          malformed._2.contains("Unexpected Playwright apt package list"),
+          !malformed._2.contains("privileged apt"),
+          List(default, recovered, exhausted, malformed).forall(_._2.linesIterator.contains("apt temp removed")),
         )
     },
     test("a module split guards npm ci and marks only the javascript cell") {
@@ -469,8 +481,11 @@ object VerifyJobSpec extends HistosSpec:
                     |trap 'rm -rf "$sandbox"' EXIT
                     |export HOME="$sandbox"
                     |mkdir -p "$HOME/.cache/chekhov/playwright/1.62.1/node_modules/playwright"
-                    |attempt=0
-                    |scenario=$1
+                    |export scenario=$1
+                    |export fixture_bin="$sandbox/bin"
+                    |export PATH="$fixture_bin:$PATH"
+                    |mkdir "$fixture_bin" "$sandbox/temp"
+                    |mktemp() { command mktemp -d "$sandbox/temp/apt.XXXXXXXX"; }
                     |cp() {
                     |  if [ "$1" = -R ] && [ "$2" = /etc/apt/sources.list.d ]; then
                     |    mkdir "$3"
@@ -485,48 +500,61 @@ object VerifyJobSpec extends HistosSpec:
                     |    command cp "$@"
                     |  fi
                     |}
-                    |sudo() {
-                    |  case "$*" in
-                    |    'install -m 0644 '*'/etc/apt/apt.conf.d/99-histos-playwright') command cp "$4" "$sandbox/apt-config" ;;
-                    |    'rm -f /etc/apt/apt.conf.d/99-histos-playwright') rm "$sandbox/apt-config"; echo 'apt config removed' ;;
-                    |    *) exit 90 ;;
-                    |  esac
-                    |}
                     |npm() { exit 91; }
-                    |timeout() {
-                    |  [[ "$1 $2 $3" == '--kill-after=5s 180s node' ]] || exit 92
-                    |  shift 3
-                    |  [[ "$1" == "$HOME/.cache/chekhov/playwright/1.62.1/node_modules/playwright/cli.js" ]] || exit 93
-                    |  grep -Fxq 'Acquire::Retries "1";' "$sandbox/apt-config" &&
-                    |    grep -Fxq 'Acquire::http::Timeout "10";' "$sandbox/apt-config" &&
-                    |    grep -Fxq 'Acquire::https::Timeout "10";' "$sandbox/apt-config" &&
-                    |    grep -Fxq 'APT::Update::Error-Mode "any";' "$sandbox/apt-config" || exit 94
-                    |  parts=$(awk -F '"' '/^Dir::Etc::sourceparts / { print $2 }' "$sandbox/apt-config")
-                    |  uri='runner sources'
-                    |  if [ -n "$parts" ]; then
-                    |    sources="$parts/ubuntu.sources"
-                    |    grep -Fxq 'Signed-By: /usr/share/keyrings/ubuntu-archive-keyring.gpg' "$sources" &&
-                    |      grep -Fxq 'Suites: resolute resolute-updates' "$sources" &&
-                    |      grep -Fxq 'Components: main universe' "$sources" || exit 95
-                    |    uri=$(awk '/^URIs:/ { print $2 }' "$sources")
-                    |  fi
-                    |  shift
-                    |  echo "$*: $uri"
-                    |  attempt=$((attempt + 1))
-                    |  case "$scenario:$attempt" in
-                    |    default:1|recover:3) return 0 ;;
-                    |    recover:1|exhausted:1) return 124 ;;
-                    |    recover:2|exhausted:2) return 100 ;;
-                    |    exhausted:3) return 101 ;;
-                    |    *) exit 96 ;;
-                    |  esac
-                    |}
-                    |(""".stripMargin
+                    |cat > "$fixture_bin/node" <<'NODE'
+                    |#!/bin/bash -e
+                    |[[ "$1" == "$HOME/.cache/chekhov/playwright/1.62.1/node_modules/playwright/cli.js" &&
+                    |   "$2 $3" == 'install-deps firefox' ]] || exit 92
+                    |which sudo >/dev/null
+                    |names='fonts-unifont libstdc++6 libgtk-3-0t64'
+                    |if [[ "$scenario" == malformed ]]; then names+='; id'; fi
+                    |sudo -- sh -c "apt-get update&& apt-get install -y --no-install-recommends $names" || exit 1
+                    |NODE
+                    |cat > "$fixture_bin/sudo" <<'SUDO'
+                    |#!/bin/bash -e
+                    |[[ "$1 $2 $3 $4 $5 $6 $7" == '-n -- /usr/bin/timeout --kill-after=5s 180s /bin/bash -c' ]] || exit 93
+                    |shift 5
+                    |export PATH="$fixture_bin:/usr/bin:/bin"
+                    |export privileged_apt=1
+                    |"$@" || { code=$?; echo "privileged apt exited $code"; exit "$code"; }
+                    |SUDO
+                    |cat > "$fixture_bin/apt-get" <<'APT'
+                    |#!/bin/bash -e
+                    |expected='-o Acquire::Retries=1 -o Acquire::http::Timeout=10 -o Acquire::https::Timeout=10 -o APT::Update::Error-Mode=any'
+                    |[[ "$privileged_apt" == 1 && "$1 $2 $3 $4 $5 $6 $7 $8" == "$expected" ]] || exit 94
+                    |shift 8
+                    |uri='runner sources'
+                    |if [[ "$1" == -o && "$2" == Dir::Etc::sourceparts=* ]]; then
+                    |  sources="${2#*=}/ubuntu.sources"
+                    |  grep -Fxq 'Signed-By: /usr/share/keyrings/ubuntu-archive-keyring.gpg' "$sources"
+                    |  grep -Fxq 'Suites: resolute resolute-updates' "$sources"
+                    |  grep -Fxq 'Components: main universe' "$sources"
+                    |  uri=$(awk '/^URIs:/ { print $2 }' "$sources")
+                    |  shift 2
+                    |fi
+                    |case "$*" in
+                    |  update)
+                    |    echo "apt update: $uri"
+                    |    if [[ "$uri" == 'runner sources' && "$scenario" != default ]]; then exit 124; fi ;;
+                    |  'install -y --no-install-recommends fonts-unifont libstdc++6 libgtk-3-0t64')
+                    |    echo "apt install: $uri"
+                    |    if [[ "$uri" == https://azure.* || "$scenario" == exhausted ]]; then exit 100; fi ;;
+                    |  *) exit 95 ;;
+                    |esac
+                    |APT
+                    |chmod +x "$fixture_bin/"*
+                    |set +e
+                    |(set -e""".stripMargin
+    val cleanup = """ )
+                    |code=$?
+                    |if compgen -G "$sandbox/temp/*" >/dev/null; then exit 96; fi
+                    |echo 'apt temp removed'
+                    |exit "$code"""".stripMargin
     ZIO.scoped:
       for
         process <- ZIO.acquireRelease(
           ZIO.attemptBlocking(
-            new ProcessBuilder("bash", "-eo", "pipefail", "-c", s"$fixture\n$script\n)", "bash", scenario)
+            new ProcessBuilder("bash", "-eo", "pipefail", "-c", s"$fixture\n$script\n$cleanup", "bash", scenario)
               .redirectErrorStream(true)
               .start()
           )
