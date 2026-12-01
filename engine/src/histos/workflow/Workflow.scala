@@ -747,6 +747,7 @@ object Workflow:
   private val NoneFailed: String =
     "!cancelled() && !contains(needs.*.result, 'failure')"
 
+  /** With no explicit status check, GitHub also requires successful dependencies. */
   private def verifyIf: List[String] =
     List(s"    if: ${quote(OnVerify)}")
 
@@ -1011,7 +1012,7 @@ object Workflow:
     )
     (List(
       "  affected:"
-    ) ++ List(
+    ) ++ formatJobName(graph).map(name => s"    needs: [$name]").toList ++ List(
       s"    runs-on: $Runner"
     ) ++ jobLimit(graph) ++ List(
       "    permissions:",
@@ -1065,7 +1066,7 @@ object Workflow:
       case aggregate :: Nil =>
         List(
           "  test:"
-        ) ++ afterCompile(graph) ++ verifyNeeds ++ List(
+        ) ++ afterCompile(graph) ++ verifyIf ++ List(
           s"    runs-on: $Runner"
         ) ++ jobLimit(graph) ++ List(
           "    permissions:",
@@ -1078,7 +1079,7 @@ object Workflow:
       case _ =>
         List(
           "  test:"
-        ) ++ afterCompile(graph) ++ verifyNeeds ++ List(
+        ) ++ afterCompile(graph) ++ verifyIf ++ List(
           s"    runs-on: $Runner"
         ) ++ jobLimit(graph) ++ List(
           "    permissions:",
@@ -1427,12 +1428,9 @@ object Workflow:
       MatrixScope.Whole,
       NpmInstall.Off,
     )
-    val format = graph.formatting match
-      case Formatting.Off         => Nil
-      case Formatting.Scalafmt(_) => List("format")
     (List(
       s"  $compileJobName:"
-    ) ++ afterAffected(format) ++ verifyNeeds ++ List(
+    ) ++ afterAffected(formatJobName(graph).toList) ++ verifyIf ++ List(
       s"    runs-on: $Runner"
     ) ++ jobLimit(graph) ++ List(
       "    permissions:",
@@ -1529,11 +1527,13 @@ object Workflow:
 
   /** Format, then compile. Empty when this graph has neither. */
   private[workflow] def compileGate(graph: ProjectGraph): List[String] =
-    val format = graph.formatting match
-      case Formatting.Off         => Nil
-      case Formatting.Scalafmt(_) => List("format")
     val compiled = if compiles(graph) then List(compileJobName) else Nil
-    format ++ compiled
+    formatJobName(graph).toList ++ compiled
+
+  private def formatJobName(graph: ProjectGraph): Option[String] =
+    graph.formatting match
+      case Formatting.Off         => None
+      case Formatting.Scalafmt(_) => Some("format")
 
   private[workflow] val compileJobName = "compile"
 
@@ -1545,9 +1545,12 @@ object Workflow:
   private def verifyJob(graph: ProjectGraph, task: VerifyTask, cells: Option[histos.testrun.TestCellPlan])(using
       RenderingShip
   ): String =
+    val needs = task.run match
+      case histos.VerifyRun.Tests(_)                                => afterCompile(graph)
+      case histos.VerifyRun.BuiltIn(_) | histos.VerifyRun.Plugin(_) => afterAffected(Nil)
     val lines = List(
       s"  ${task.name.value}:"
-    ) ++ verifyIf ++ afterAffected(Nil) ++ List(
+    ) ++ verifyIf ++ needs ++ List(
       s"    runs-on: $Runner"
     ) ++ jobLimit(graph) ++ List(
       "    permissions:",
