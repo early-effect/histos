@@ -6,7 +6,7 @@ import histos.publish.DistLayout
 import histos.resolve.ArtifactName
 import histos.schedule.{CacheConfig, CacheNamespace}
 import histos.Promote
-import histos.version.{Catalog, Ship}
+import histos.version.Ship
 import histos.workspace.{IoFailure, IoFault}
 import histos.{
   Aggregate,
@@ -22,12 +22,14 @@ import histos.{
   Module,
   NodeFloor,
   Platform,
+  PluginGraphFault,
   ProjectGraph,
   ProjectName,
   Publishing,
   Resolution,
   RunnerTools,
   ToolRevision,
+  VerifyRun,
   VerifyTask,
 }
 
@@ -233,9 +235,9 @@ object Workflow:
     for
       _       <- axes(graph)
       _       <- limits(graph)
-      _       <- reserved(graph)
       _       <- llvmPinned(graph)
       planned <- JobYaml.render(graph, branch.name)
+      _       <- linkedVerifyTasks(graph)
       jobs    <- plan(graph, CiEvent.Other)
       verify  <- graph.verify
         .foldLeft[Either[histos.testrun.TestSelectionError, List[(VerifyTask, Option[histos.testrun.TestCellPlan])]]](
@@ -244,18 +246,22 @@ object Workflow:
           for
             previous <- acc
             cells    <- task.run match
-              case histos.VerifyRun.Tests(selection) => histos.testrun.TestCells.plan(graph, selection).map(Some(_))
-              case histos.VerifyRun.BuiltIn(_) | histos.VerifyRun.Plugin(_) => Right(None)
+              case VerifyRun.Tests(selection) => histos.testrun.TestCells.plan(graph, selection).map(Some(_))
+              case VerifyRun.BuiltIn(_) | VerifyRun.Plugin(_) | VerifyRun.PluginBeforeTests(_) => Right(None)
           yield previous :+ (task, cells)
     yield (document(graph, jobs, planned, branch.name, lock, verify), planned.files)
 
-  private def reserved(graph: ProjectGraph): Either[CiError, Unit] =
-    val compatibility = histos.plugin.JobName("compatibility")
-    val taken         = graph.verify.exists(_.name == compatibility) || graph.plugins.exists(
-      _.contribution.jobs.exists(_.name == compatibility)
-    )
-    if graph.catalog.ships.nonEmpty && taken then Left(CiError.Fault(histos.CiFault.RenderedJob(compatibility)))
-    else Right(())
+  /** Service-backed tasks attach after the build declares its graph. */
+  private def linkedVerifyTasks(graph: ProjectGraph): Either[BuildError, Unit] =
+    val declared = graph.plugins
+      .flatMap(plugin => plugin.contribution.tasks.map(task => histos.plugin.PluginTaskId(plugin.id, task.name)))
+      .toSet
+    graph.verify
+      .collectFirst {
+        case VerifyTask(_, VerifyRun.PluginBeforeTests(id), _) if !declared.contains(id) =>
+          BuildError.PluginGraph(PluginGraphFault.UnknownPluginTask(id.plugin, id.name))
+      }
+      .toLeft(())
 
   private def limits(graph: ProjectGraph): Either[CiError, Unit] =
     graph.ci.timeout match
@@ -371,11 +377,8 @@ object Workflow:
     val test    = jobs match
       case Nil => Nil
       case _   => testJob(jobs, graph, lock)
-    val versions = graph.catalog match
-      case Catalog.Empty => Nil
-      case _             =>
-        val proof = if graph.catalog.ships.nonEmpty then List(compatibilityJob(graph)) else Nil
-        List(versionsJob(graph)) ++ proof
+    val versions =
+      if graph.catalog.ships.nonEmpty then List(versionsJob(graph), compatibilityJob(graph)) else Nil
     val doc = graph.docCheck match
       case DocCheck.Off => Nil
       case DocCheck.On  => List(docJob(graph))
@@ -1066,7 +1069,7 @@ object Workflow:
       case aggregate :: Nil =>
         List(
           "  test:"
-        ) ++ afterCompile(graph) ++ verifyIf ++ List(
+        ) ++ testPrerequisites(graph) ++ verifyIf ++ List(
           s"    runs-on: $Runner"
         ) ++ jobLimit(graph) ++ List(
           "    permissions:",
@@ -1079,7 +1082,7 @@ object Workflow:
       case _ =>
         List(
           "  test:"
-        ) ++ afterCompile(graph) ++ verifyIf ++ List(
+        ) ++ testPrerequisites(graph) ++ verifyIf ++ List(
           s"    runs-on: $Runner"
         ) ++ jobLimit(graph) ++ List(
           "    permissions:",
@@ -1371,12 +1374,11 @@ object Workflow:
     )
     lines.mkString("\n")
 
-  /** No toolchain and no `needs`. Compile's condition refuses a failed format, so the compile does not start. */
+  /** Affected needs format even on events that do not run verification. */
   private def formatJob(graph: ProjectGraph)(using RenderingShip): String =
     (List(
-      "  format:"
-    ) ++ verifyIf ++ List(
-      s"    runs-on: $Runner"
+      "  format:",
+      s"    runs-on: $Runner",
     ) ++ jobLimit(graph) ++ List(
       "    permissions:",
       "      contents: read",
@@ -1525,6 +1527,11 @@ object Workflow:
   private def afterCompile(graph: ProjectGraph): List[String] =
     afterAffected(compileGate(graph))
 
+  private def testPrerequisites(graph: ProjectGraph): List[String] =
+    val versions = if graph.catalog.ships.nonEmpty then List("versions") else Nil
+    val plugin   = graph.verify.collect { case VerifyTask(name, VerifyRun.PluginBeforeTests(_), _) => name.value }
+    afterAffected(compileGate(graph) ++ versions ++ List("workflow", graph.supply.checkName.value) ++ plugin)
+
   /** Format, then compile. Empty when this graph has neither. */
   private[workflow] def compileGate(graph: ProjectGraph): List[String] =
     val compiled = if compiles(graph) then List(compileJobName) else Nil
@@ -1546,8 +1553,8 @@ object Workflow:
       RenderingShip
   ): String =
     val needs = task.run match
-      case histos.VerifyRun.Tests(_)                                => afterCompile(graph)
-      case histos.VerifyRun.BuiltIn(_) | histos.VerifyRun.Plugin(_) => afterAffected(Nil)
+      case VerifyRun.Tests(_)                                                          => testPrerequisites(graph)
+      case VerifyRun.BuiltIn(_) | VerifyRun.Plugin(_) | VerifyRun.PluginBeforeTests(_) => afterAffected(Nil)
     val lines = List(
       s"  ${task.name.value}:"
     ) ++ verifyIf ++ needs ++ List(
@@ -1573,9 +1580,9 @@ object Workflow:
       case ClientLink.Native if !need.llvm     => llvmStep(graph.runnerTools.llvm, MatrixScope.Whole)
       case ClientLink.Native | ClientLink.Skip => Nil
     val command = task.run match
-      case histos.VerifyRun.Tests(selection) => shellArgv(selectionArgv(selection))
-      case histos.VerifyRun.BuiltIn(name)    => s"./histos run ${name.value}"
-      case histos.VerifyRun.Plugin(id)       => s"./histos run ${id.render}"
+      case VerifyRun.Tests(selection) => shellArgv(selectionArgv(selection))
+      case VerifyRun.BuiltIn(_) | VerifyRun.Plugin(_) | VerifyRun.PluginBeforeTests(_) =>
+        s"./histos run ${task.run.command}"
     val run = List(s"      - run: ${quote(command)}")
     CiInstall.steps(graph) ++ selected ++ clang ++ run
 

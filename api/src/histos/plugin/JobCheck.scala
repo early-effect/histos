@@ -1,5 +1,6 @@
 package histos.plugin
 
+import histos.supply.Snapshot
 import histos.version.Catalog
 import histos.{
   BuildError,
@@ -35,16 +36,21 @@ enum CiExtra:
 /** Load and render checks for [[CiJob]]. The engine prints [[Placed]] and does not match a job class. */
 object JobCheck:
   def arrange(graph: ProjectGraph): Either[BuildError, List[Placed]] =
-    val items = renders(graph)
+    val items     = renders(graph)
+    val placed    = items.map(place)
+    val builtIn   = stock(graph)
+    val supply    = graph.supply.checkName
+    val occupied  = builtIn + supply
+    val generated = occupied ++ graph.verify.map(_.name)
     for
-      _      <- reserved(graph, items)
-      _      <- verifyTasks(graph)
-      _      <- sites(items)
-      _      <- needs(graph, items)
-      _      <- fold(items)(item => viewChecks(graph, view(item.render)))
-      placed <- Right(items.map(place))
-      _      <- ids(placed)
-      _      <- fold(grouped(placed)) { case (file, jobs) => fileChecks(graph, placed, file, jobs) }
+      _ <- supplyCheck(supply, builtIn, placed)
+      _ <- reserved(generated, items)
+      _ <- verifyTasks(graph, occupied)
+      _ <- sites(items)
+      _ <- needs(generated, items)
+      _ <- fold(items)(item => viewChecks(graph, view(item.render)))
+      _ <- ids(placed)
+      _ <- fold(grouped(placed)) { case (file, jobs) => fileChecks(graph, placed, file, jobs) }
     yield placed
 
   def header(placed: List[Placed]): CiHeader =
@@ -58,31 +64,40 @@ object JobCheck:
     CiHeader(tags, extras, mergeInputs(events))
 
   def generated(graph: ProjectGraph): Set[JobName] =
-    stock(graph) ++ graph.verify.map(_.name)
+    stock(graph) + graph.supply.checkName ++ graph.verify.map(_.name)
 
-  /** Jobs this graph renders before any verify task. A verify name in this set is [[CiFault.VerifyJobTaken]]. */
   private def stock(graph: ProjectGraph): Set[JobName] =
-    val modules = graph.projects.collect { case module: Module => module }
-    val base    = List(JobName.trusted("workflow"), JobName.trusted("affected"))
-    val suite   =
-      if modules.nonEmpty then List(JobName.trusted("test"), JobName.trusted("cache-seed"), JobName.trusted("compile"))
-      else Nil
-    val doc      = if graph.docCheck == DocCheck.On then List(JobName.trusted("scaladoc")) else Nil
+    val modules  = graph.projects.collect { case module: Module => module }
+    val base     = List(JobName("workflow"), JobName("affected"))
+    val compiled = if modules.nonEmpty then List(JobName("cache-seed"), JobName("compile")) else Nil
+    val suite    = if modules.exists(_.lane == histos.TestLane.Suite) then List(JobName("test")) else Nil
+    val doc      = if graph.docCheck == DocCheck.On then List(JobName("scaladoc")) else Nil
     val coverage = graph.coverage match
       case CoverageJob.Off    => Nil
-      case CoverageJob.Ask(_) => List(JobName.trusted("coverage"))
+      case CoverageJob.Ask(_) => List(JobName("coverage"))
     val format = graph.formatting match
       case Formatting.Off         => Nil
-      case Formatting.Scalafmt(_) => List(JobName.trusted("format"))
-    val versions = if graph.catalog != Catalog.Empty then List(JobName.trusted("versions")) else Nil
-    (base ++ suite ++ doc ++ coverage ++ format ++ versions).toSet
+      case Formatting.Scalafmt(_) => List(JobName("format"))
+    val versions = if graph.catalog.ships.nonEmpty then List(JobName("versions"), JobName("compatibility")) else Nil
+    val snapshot = graph.supply.snapshot match
+      case Snapshot.Off                  => Nil
+      case Snapshot.OnPushToDefault(job) => List(job)
+    (base ++ compiled ++ suite ++ doc ++ coverage ++ format ++ versions ++ snapshot).toSet
 
-  private def verifyTasks(graph: ProjectGraph): Either[BuildError, Unit] =
+  private def supplyCheck(supply: JobName, builtIn: Set[JobName], placed: List[Placed]): Either[BuildError, Unit] =
+    val deploysInCi = placed.exists:
+      case Placed(WorkflowFile.Ci, _, JobRender.Site(_, SiteShape.DeployOnPush)) => true
+      case _                                                                     => false
+    if builtIn.contains(supply) || (supply == JobName("pages") && deploysInCi) then
+      Left(BuildError.Ci(CiFault.RenderedJob(supply)))
+    else Right(())
+
+  private def verifyTasks(graph: ProjectGraph, occupied: Set[JobName]): Either[BuildError, Unit] =
     val names = graph.verify.map(_.name)
     duplicate(names) match
       case Some(name) => Left(BuildError.Ci(CiFault.DuplicateVerify(name)))
       case None       =>
-        names.find(stock(graph).contains) match
+        names.find(occupied.contains) match
           case Some(name) => Left(BuildError.Ci(CiFault.VerifyJobTaken(name)))
           case None       => Right(())
 
@@ -94,8 +109,7 @@ object JobCheck:
         job.render.map(render => Item(plugin.id, job, render))
 
   /** A static reserved name stays reserved. A name this graph renders, including a verify task, is taken too. */
-  private def reserved(graph: ProjectGraph, items: List[Item]): Either[BuildError, Unit] =
-    val taken = generated(graph)
+  private def reserved(taken: Set[JobName], items: List[Item]): Either[BuildError, Unit] =
     val names = items.map(item => nameOf(item.render))
     names.find(_.isReserved) match
       case Some(name) => Left(BuildError.PluginGraph(PluginGraphFault.ReservedJob(name)))
@@ -128,9 +142,9 @@ object JobCheck:
     if found.distinct.size != found.size || !legal then Left(BuildError.Ci(CiFault.IllegalSite(name)))
     else Right(())
 
-  private def needs(graph: ProjectGraph, items: List[Item]): Either[BuildError, Unit] =
+  private def needs(generated: Set[JobName], items: List[Item]): Either[BuildError, Unit] =
     val known     = items.map(item => nameOf(item.render)).toSet
-    val available = known ++ generated(graph)
+    val available = known ++ generated
     fold(items): item =>
       val name   = nameOf(item.render)
       val listed = needsOf(item.render)
