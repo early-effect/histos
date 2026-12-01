@@ -1,18 +1,7 @@
 package histos.workflow
 
 import histos.*
-import histos.plugin.{
-  Cond,
-  JobName,
-  JobPermissions,
-  PluginId,
-  RepoPath,
-  Site,
-  SiteArrange,
-  SiteShape,
-  TaskName,
-  WorkflowFile,
-}
+import histos.plugin.{Cond, JobName, JobPermissions, PluginId, RepoPath, Site, SiteArrange, SiteShape, TaskName}
 import histos.suite.HistosSpec
 
 import zio.ZIO
@@ -77,7 +66,6 @@ object WorkflowPolicySpec extends HistosSpec:
             PluginId("site"),
             site.copy(needs = List(JobName("Compile"))),
             SiteShape.DeployOnPush,
-            WorkflowFile.Ci,
             List("browser-check", "docs"),
           )
           .map(_.mkString("\n"))

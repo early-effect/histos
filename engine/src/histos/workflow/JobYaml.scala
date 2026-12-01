@@ -72,7 +72,7 @@ object JobYaml:
     val body = item.render match
       case JobRender.Task(job)        => List(task(graph, item.plugin, job, None))
       case JobRender.Fan(job, rows)   => List(fan(graph, item.plugin, job, rows))
-      case JobRender.Site(job, shape) => site(graph, item.plugin, job, shape, item.file, checks)
+      case JobRender.Site(job, shape) => site(graph, item.plugin, job, shape, checks)
       case JobRender.Schedule(_, _)   => Nil
     body.map(_.mkString("\n"))
 
@@ -108,7 +108,8 @@ object JobYaml:
         case JobRender.Schedule(_, job) => List(task(graph, item.plugin, job, None).mkString("\n"))
         case JobRender.Task(job)        => List(task(graph, item.plugin, job, None).mkString("\n"))
         case JobRender.Fan(job, rows)   => List(fan(graph, item.plugin, job, rows).mkString("\n"))
-        case JobRender.Site(job, shape) => site(graph, item.plugin, job, shape, item.file, Nil).map(_.mkString("\n"))
+        case JobRender.Site(job, shape) =>
+          siteInFile(graph, item.plugin, job, shape, item.file, Nil).map(_.mkString("\n"))
     val lines = List(s"name: ${name.stripSuffix(".yml")}", "on:") ++ onLines(events, cron, defaultBranch) ++ List(
       "permissions:",
       "  contents: read",
@@ -127,6 +128,15 @@ object JobYaml:
     s"./histos run ${PluginTaskId(plugin, task).render}"
 
   private[workflow] def site(
+      graph: ProjectGraph,
+      plugin: PluginId,
+      job: SiteArrange,
+      shape: SiteShape,
+      checks: List[String] = Nil,
+  )(using RenderingShip): List[List[String]] =
+    siteInFile(graph, plugin, job, shape, WorkflowFile.Ci, checks)
+
+  private def siteInFile(
       graph: ProjectGraph,
       plugin: PluginId,
       job: SiteArrange,
