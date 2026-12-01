@@ -19,8 +19,8 @@ private[histos] object GraphContracts:
     val modules = graph.projects.collect { case module: Module => module }
     val problem = graph.verify.flatMap: task =>
       task.run match
-        case VerifyRun.BuiltIn(_) | VerifyRun.Plugin(_) => Nil
-        case VerifyRun.Tests(selection)                 =>
+        case VerifyRun.BuiltIn(_) | VerifyRun.Plugin(_) | VerifyRun.PluginBeforeTests(_) => Nil
+        case VerifyRun.Tests(selection)                                                  =>
           selection.targets match
             case TestTargets.All | TestTargets.Filtered(_) => Nil
             case TestTargets.Named(first, rest)            =>

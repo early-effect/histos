@@ -6,7 +6,7 @@ import histos.publish.DistLayout
 import histos.resolve.ArtifactName
 import histos.schedule.{CacheConfig, CacheNamespace}
 import histos.Promote
-import histos.version.{Catalog, Ship}
+import histos.version.Ship
 import histos.workspace.{IoFailure, IoFault}
 import histos.{
   Aggregate,
@@ -22,12 +22,14 @@ import histos.{
   Module,
   NodeFloor,
   Platform,
+  PluginGraphFault,
   ProjectGraph,
   ProjectName,
   Publishing,
   Resolution,
   RunnerTools,
   ToolRevision,
+  VerifyRun,
   VerifyTask,
 }
 
@@ -233,9 +235,9 @@ object Workflow:
     for
       _       <- axes(graph)
       _       <- limits(graph)
-      _       <- reserved(graph)
       _       <- llvmPinned(graph)
       planned <- JobYaml.render(graph, branch.name)
+      _       <- linkedVerifyTasks(graph)
       jobs    <- plan(graph, CiEvent.Other)
       verify  <- graph.verify
         .foldLeft[Either[histos.testrun.TestSelectionError, List[(VerifyTask, Option[histos.testrun.TestCellPlan])]]](
@@ -244,18 +246,22 @@ object Workflow:
           for
             previous <- acc
             cells    <- task.run match
-              case histos.VerifyRun.Tests(selection) => histos.testrun.TestCells.plan(graph, selection).map(Some(_))
-              case histos.VerifyRun.BuiltIn(_) | histos.VerifyRun.Plugin(_) => Right(None)
+              case VerifyRun.Tests(selection) => histos.testrun.TestCells.plan(graph, selection).map(Some(_))
+              case VerifyRun.BuiltIn(_) | VerifyRun.Plugin(_) | VerifyRun.PluginBeforeTests(_) => Right(None)
           yield previous :+ (task, cells)
     yield (document(graph, jobs, planned, branch.name, lock, verify), planned.files)
 
-  private def reserved(graph: ProjectGraph): Either[CiError, Unit] =
-    val compatibility = histos.plugin.JobName("compatibility")
-    val taken         = graph.verify.exists(_.name == compatibility) || graph.plugins.exists(
-      _.contribution.jobs.exists(_.name == compatibility)
-    )
-    if graph.catalog.ships.nonEmpty && taken then Left(CiError.Fault(histos.CiFault.RenderedJob(compatibility)))
-    else Right(())
+  /** Service-backed tasks attach after the build declares its graph. */
+  private def linkedVerifyTasks(graph: ProjectGraph): Either[BuildError, Unit] =
+    val declared = graph.plugins
+      .flatMap(plugin => plugin.contribution.tasks.map(task => histos.plugin.PluginTaskId(plugin.id, task.name)))
+      .toSet
+    graph.verify
+      .collectFirst {
+        case VerifyTask(_, VerifyRun.PluginBeforeTests(id), _) if !declared.contains(id) =>
+          BuildError.PluginGraph(PluginGraphFault.UnknownPluginTask(id.plugin, id.name))
+      }
+      .toLeft(())
 
   private def limits(graph: ProjectGraph): Either[CiError, Unit] =
     graph.ci.timeout match
@@ -371,11 +377,8 @@ object Workflow:
     val test    = jobs match
       case Nil => Nil
       case _   => testJob(jobs, graph, lock)
-    val versions = graph.catalog match
-      case Catalog.Empty => Nil
-      case _             =>
-        val proof = if graph.catalog.ships.nonEmpty then List(compatibilityJob(graph)) else Nil
-        List(versionsJob(graph)) ++ proof
+    val versions =
+      if graph.catalog.ships.nonEmpty then List(versionsJob(graph), compatibilityJob(graph)) else Nil
     val doc = graph.docCheck match
       case DocCheck.Off => Nil
       case DocCheck.On  => List(docJob(graph))
@@ -747,6 +750,7 @@ object Workflow:
   private val NoneFailed: String =
     "!cancelled() && !contains(needs.*.result, 'failure')"
 
+  /** With no explicit status check, GitHub also requires successful dependencies. */
   private def verifyIf: List[String] =
     List(s"    if: ${quote(OnVerify)}")
 
@@ -830,12 +834,10 @@ object Workflow:
     * from `~/.cache/chekhov`. An unset `PLAYWRIGHT_BROWSERS_PATH` is `~/.cache/ms-playwright` on this runner. A
     * Playwright revision installs the browser even when no module is Firefox, because a JVM suite can launch it.
     * `npm install` and `install firefox` run when that cache misses. The step still runs on a hit, checks the package,
-    * and runs `install-deps firefox`: it is apt, and a runner does not keep those packages. The runner's Azure Ubuntu
-    * mirror hangs that apt with no output, so the step rewrites `azure.archive.ubuntu.com` to `archive.ubuntu.com`
-    * first and gives the command three minutes. A step `if` that skips the download leaves a job that did not run.
-    * Coursier is the Linux default of `Resolve.coursier` when `COURSIER_CACHE` is unset. `hashFiles` names the build
-    * file while the build resolves, and the pin while it is locked. No step sets `restore-keys`. Every job that runs
-    * `./histos` installs Histos the way the build chose and does not install a JDK or the `cs` binary.
+    * and runs `install-deps`: the runner does not cache system packages with the browsers. Coursier is the Linux
+    * default of `Resolve.coursier` when `COURSIER_CACHE` is unset. `hashFiles` names the build file while the build
+    * resolves, and the pin while it is locked. No step sets `restore-keys`. Every job that runs `./histos` installs
+    * Histos the way the build chose and does not install a JDK or the `cs` binary.
     */
   private def steps(
       tools: RunnerTools,
@@ -978,17 +980,68 @@ object Workflow:
           List(s"~/.cache/chekhov/playwright/$version", PlaywrightBrowsers),
           toolKey("playwright", version),
           cell,
-        ) ++ List(
-          "      - run: |",
-          s"          dir=\"$$HOME/.cache/chekhov/playwright/$version\"",
-          "          if [ \"${{ steps.playwright.outputs.cache-hit }}\" != \"true\" ]; then",
-          "            mkdir -p \"$dir\"",
-          s"            npm install --prefix \"$$dir\" --no-fund --no-audit --no-progress playwright@$version",
-          s"            node \"$$dir/node_modules/playwright/cli.js\" install $named",
-          "          fi",
-          "          test -d \"$dir/node_modules/playwright\"",
-          "          find /etc/apt -type f -print0 | xargs -0 -r sudo sed -i 's|azure.archive.ubuntu.com|archive.ubuntu.com|g'",
-          s"          timeout 180s node \"$$dir/node_modules/playwright/cli.js\" install-deps $named",
+        ) ++ script(
+          raw"""dir="$$HOME/.cache/chekhov/playwright/$version"
+               |if [ "$${{ steps.playwright.outputs.cache-hit }}" != "true" ]; then
+               |  mkdir -p "$$dir"
+               |  npm install --prefix "$$dir" --no-fund --no-audit --no-progress playwright@$version
+               |  node "$$dir/node_modules/playwright/cli.js" install $named
+               |fi
+               |test -d "$$dir/node_modules/playwright"
+               |
+               |apt=$$(mktemp -d)
+               |trap 'rm -rf "$$apt"' EXIT
+               |sudo_path=$$(command -v sudo)
+               |sourceparts=
+               |# Playwright elevates only apt. Match its request without executing its shell text as root.
+               |cat > "$$apt/sudo" <<'SUDO'
+               |#!/bin/bash
+               |prefix='apt-get update&& apt-get install -y --no-install-recommends '
+               |package='[a-z0-9]([a-z0-9.+-]*[a-z0-9])?'
+               |if [[ $$# != 4 || $$1 != -- || $$2 != sh || $$3 != -c || $$4 != "$$prefix"* ]]; then
+               |  echo 'Unexpected Playwright sudo request' >&2
+               |  exit 1
+               |fi
+               |names=$${4#"$$prefix"}
+               |if [[ ! $$names =~ ^$$package(\ $$package)*$$ ]]; then
+               |  echo 'Unexpected Playwright apt package list' >&2
+               |  exit 1
+               |fi
+               |IFS=' ' read -r -a packages <<< "$$names"
+               |exec "$$HISTOS_PLAYWRIGHT_SUDO" -n -- /usr/bin/timeout --kill-after=5s 180s /bin/bash -c '
+               |  opts=(-o Acquire::Retries=1 -o Acquire::http::Timeout=10 -o Acquire::https::Timeout=10
+               |        -o APT::Update::Error-Mode=any)
+               |  if [[ -n $$1 ]]; then opts+=(-o "Dir::Etc::sourceparts=$$1"); fi
+               |  shift
+               |  apt-get "$${opts[@]}" update && apt-get "$${opts[@]}" install -y --no-install-recommends "$$@"
+               |' histos-playwright "$$HISTOS_PLAYWRIGHT_SOURCEPARTS" "$${packages[@]}"
+               |SUDO
+               |chmod +x "$$apt/sudo"
+               |install_deps() {
+               |  PATH="$$apt:$$PATH" HISTOS_PLAYWRIGHT_SUDO="$$sudo_path" HISTOS_PLAYWRIGHT_SOURCEPARTS="$$sourceparts" \
+               |    node "$$dir/node_modules/playwright/cli.js" install-deps $named
+               |}
+               |if install_deps; then
+               |  exit 0
+               |else
+               |  status=$$?
+               |fi
+               |
+               |# Bypass the runner's mirror list without editing the installed sources or their signing keys.
+               |sourceparts="$$apt/sources.list.d"
+               |cp -R /etc/apt/sources.list.d "$$sourceparts"
+               |cp "$$sourceparts/ubuntu.sources" "$$apt/ubuntu.sources"
+               |for mirror in azure.archive.ubuntu.com archive.ubuntu.com; do
+               |  echo "Playwright dependency install exited $$status; retrying with https://$$mirror/ubuntu" >&2
+               |  sed -E "/^URIs:/ s#(mirror\+file:/etc/apt/apt-mirrors\.txt|https?://(azure\.archive|archive|security)\.ubuntu\.com/ubuntu/?)([[:space:]]|$$)#https://$$mirror/ubuntu/\3#g" \
+               |    "$$apt/ubuntu.sources" > "$$apt/sources.list.d/ubuntu.sources"
+               |  if install_deps; then
+               |    exit 0
+               |  else
+               |    status=$$?
+               |  fi
+               |done
+               |exit "$$status"""".stripMargin
         ) ++ cell.toList.map(text => s"        if: $text")
 
   /** PR base, else the last successful push on this branch, else `all`. A failed ancestor check keeps `all`. */
@@ -1011,7 +1064,7 @@ object Workflow:
     )
     (List(
       "  affected:"
-    ) ++ List(
+    ) ++ formatJobName(graph).map(name => s"    needs: [$name]").toList ++ List(
       s"    runs-on: $Runner"
     ) ++ jobLimit(graph) ++ List(
       "    permissions:",
@@ -1065,7 +1118,7 @@ object Workflow:
       case aggregate :: Nil =>
         List(
           "  test:"
-        ) ++ afterCompile(graph) ++ verifyNeeds ++ List(
+        ) ++ testPrerequisites(graph) ++ verifyIf ++ List(
           s"    runs-on: $Runner"
         ) ++ jobLimit(graph) ++ List(
           "    permissions:",
@@ -1078,7 +1131,7 @@ object Workflow:
       case _ =>
         List(
           "  test:"
-        ) ++ afterCompile(graph) ++ verifyNeeds ++ List(
+        ) ++ testPrerequisites(graph) ++ verifyIf ++ List(
           s"    runs-on: $Runner"
         ) ++ jobLimit(graph) ++ List(
           "    permissions:",
@@ -1370,12 +1423,11 @@ object Workflow:
     )
     lines.mkString("\n")
 
-  /** No toolchain and no `needs`. Compile's condition refuses a failed format, so the compile does not start. */
+  /** Affected needs format even on events that do not run verification. */
   private def formatJob(graph: ProjectGraph)(using RenderingShip): String =
     (List(
-      "  format:"
-    ) ++ verifyIf ++ List(
-      s"    runs-on: $Runner"
+      "  format:",
+      s"    runs-on: $Runner",
     ) ++ jobLimit(graph) ++ List(
       "    permissions:",
       "      contents: read",
@@ -1427,12 +1479,9 @@ object Workflow:
       MatrixScope.Whole,
       NpmInstall.Off,
     )
-    val format = graph.formatting match
-      case Formatting.Off         => Nil
-      case Formatting.Scalafmt(_) => List("format")
     (List(
       s"  $compileJobName:"
-    ) ++ afterAffected(format) ++ verifyNeeds ++ List(
+    ) ++ afterAffected(formatJobName(graph).toList) ++ verifyIf ++ List(
       s"    runs-on: $Runner"
     ) ++ jobLimit(graph) ++ List(
       "    permissions:",
@@ -1527,13 +1576,20 @@ object Workflow:
   private def afterCompile(graph: ProjectGraph): List[String] =
     afterAffected(compileGate(graph))
 
+  private def testPrerequisites(graph: ProjectGraph): List[String] =
+    val versions = if graph.catalog.ships.nonEmpty then List("versions") else Nil
+    val plugin   = graph.verify.collect { case VerifyTask(name, VerifyRun.PluginBeforeTests(_), _) => name.value }
+    afterAffected(compileGate(graph) ++ versions ++ List("workflow", graph.supply.checkName.value) ++ plugin)
+
   /** Format, then compile. Empty when this graph has neither. */
   private[workflow] def compileGate(graph: ProjectGraph): List[String] =
-    val format = graph.formatting match
-      case Formatting.Off         => Nil
-      case Formatting.Scalafmt(_) => List("format")
     val compiled = if compiles(graph) then List(compileJobName) else Nil
-    format ++ compiled
+    formatJobName(graph).toList ++ compiled
+
+  private def formatJobName(graph: ProjectGraph): Option[String] =
+    graph.formatting match
+      case Formatting.Off         => None
+      case Formatting.Scalafmt(_) => Some("format")
 
   private[workflow] val compileJobName = "compile"
 
@@ -1545,9 +1601,12 @@ object Workflow:
   private def verifyJob(graph: ProjectGraph, task: VerifyTask, cells: Option[histos.testrun.TestCellPlan])(using
       RenderingShip
   ): String =
+    val needs = task.run match
+      case VerifyRun.Tests(_)                                                          => testPrerequisites(graph)
+      case VerifyRun.BuiltIn(_) | VerifyRun.Plugin(_) | VerifyRun.PluginBeforeTests(_) => afterAffected(Nil)
     val lines = List(
       s"  ${task.name.value}:"
-    ) ++ verifyIf ++ afterAffected(Nil) ++ List(
+    ) ++ verifyIf ++ needs ++ List(
       s"    runs-on: $Runner"
     ) ++ jobLimit(graph) ++ List(
       "    permissions:",
@@ -1570,9 +1629,9 @@ object Workflow:
       case ClientLink.Native if !need.llvm     => llvmStep(graph.runnerTools.llvm, MatrixScope.Whole)
       case ClientLink.Native | ClientLink.Skip => Nil
     val command = task.run match
-      case histos.VerifyRun.Tests(selection) => shellArgv(selectionArgv(selection))
-      case histos.VerifyRun.BuiltIn(name)    => s"./histos run ${name.value}"
-      case histos.VerifyRun.Plugin(id)       => s"./histos run ${id.render}"
+      case VerifyRun.Tests(selection) => shellArgv(selectionArgv(selection))
+      case VerifyRun.BuiltIn(_) | VerifyRun.Plugin(_) | VerifyRun.PluginBeforeTests(_) =>
+        s"./histos run ${task.run.command}"
     val run = List(s"      - run: ${quote(command)}")
     CiInstall.steps(graph) ++ selected ++ clang ++ run
 

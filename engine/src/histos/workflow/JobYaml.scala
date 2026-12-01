@@ -108,7 +108,8 @@ object JobYaml:
         case JobRender.Schedule(_, job) => List(task(graph, item.plugin, job, None).mkString("\n"))
         case JobRender.Task(job)        => List(task(graph, item.plugin, job, None).mkString("\n"))
         case JobRender.Fan(job, rows)   => List(fan(graph, item.plugin, job, rows).mkString("\n"))
-        case JobRender.Site(job, shape) => site(graph, item.plugin, job, shape).map(_.mkString("\n"))
+        case JobRender.Site(job, shape) =>
+          siteInFile(graph, item.plugin, job, shape, item.file, Nil).map(_.mkString("\n"))
     val lines = List(s"name: ${name.stripSuffix(".yml")}", "on:") ++ onLines(events, cron, defaultBranch) ++ List(
       "permissions:",
       "  contents: read",
@@ -133,11 +134,23 @@ object JobYaml:
       shape: SiteShape,
       checks: List[String] = Nil,
   )(using RenderingShip): List[List[String]] =
+    siteInFile(graph, plugin, job, shape, WorkflowFile.Ci, checks)
+
+  private def siteInFile(
+      graph: ProjectGraph,
+      plugin: PluginId,
+      job: SiteArrange,
+      shape: SiteShape,
+      file: WorkflowFile,
+      checks: List[String],
+  )(using RenderingShip): List[List[String]] =
+    val buildGate = if file == WorkflowFile.Ci then Workflow.compileGate(graph).map(JobName.trusted) else Nil
     shape match
       case SiteShape.Dispatch     => Nil
-      case SiteShape.Build        => List(taskLike(graph, plugin, job, upload = false))
+      case SiteShape.Build        => List(taskLike(graph, plugin, job, buildGate, upload = false))
       case SiteShape.DeployOnPush =>
-        List(taskLike(graph, plugin, job, upload = true), pages(graph, job.name, checks))
+        val deployGate = if file == WorkflowFile.Ci then Workflow.requiredJobs(graph) ++ checks else Nil
+        List(taskLike(graph, plugin, job, buildGate, upload = true), pages(graph, job.name, deployGate))
 
   private def task(
       graph: ProjectGraph,
@@ -196,12 +209,13 @@ object JobYaml:
       graph: ProjectGraph,
       plugin: PluginId,
       job: SiteArrange,
+      buildGate: List[JobName],
       upload: Boolean,
   )(using RenderingShip): List[String] =
     val grants =
       if upload then job.permissions.copy(grants = job.permissions.grants + Grant.ActionsWrite)
       else job.permissions
-    val needs = (Workflow.compileGate(graph).map(histos.plugin.JobName.trusted) ++ job.needs).distinct
+    val needs = (buildGate ++ job.needs).distinctBy(_.key)
     stepJob(
       graph,
       plugin,
@@ -264,10 +278,10 @@ object JobYaml:
       List(s"      - run: ${quote(runOf(plugin, task))}") ++
       upload.toList.flatMap(uploadStep)
 
-  private def pages(graph: ProjectGraph, name: JobName, checks: List[String]): List[String] =
+  private def pages(graph: ProjectGraph, name: JobName, gate: List[String]): List[String] =
     List(
       "  pages:",
-      s"    needs: [${(name.value :: (Workflow.requiredJobs(graph) ++ checks)).distinct.mkString(", ")}]",
+      s"    needs: [${(name.value :: gate).distinct.mkString(", ")}]",
       s"    if: ${quote(s"($OnDefaultPush) && !cancelled() && !contains(needs.*.result, 'failure') && !contains(needs.*.result, 'cancelled')")}",
       "    runs-on: ubuntu-26.04",
     ) ++ Workflow.jobLimit(graph) ++ List(

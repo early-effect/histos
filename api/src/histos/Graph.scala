@@ -900,10 +900,6 @@ object Projects:
         registered.flatMap(_.contribution.commands.map(_.name)),
         name => BuildError.PluginGraph(PluginGraphFault.DuplicateCommand(name)),
       )
-      _ <- uniqueNames(
-        registered.flatMap(_.contribution.jobs.map(_.name)),
-        name => BuildError.PluginGraph(PluginGraphFault.DuplicateJob(name)),
-      )
     yield ()
 
   private def uniquePlugins(

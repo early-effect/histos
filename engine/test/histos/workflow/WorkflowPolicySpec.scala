@@ -61,7 +61,13 @@ object WorkflowPolicySpec extends HistosSpec:
       yield
         given RenderingShip = pin
         val blocks          = JobYaml
-          .site(graph, PluginId("site"), site, SiteShape.DeployOnPush, List("browser-check", "docs"))
+          .site(
+            graph,
+            PluginId("site"),
+            site.copy(needs = List(JobName("Compile"))),
+            SiteShape.DeployOnPush,
+            List("browser-check", "docs"),
+          )
           .map(_.mkString("\n"))
         assertTrue(
           blocks.exists(body =>

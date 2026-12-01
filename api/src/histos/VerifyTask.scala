@@ -19,10 +19,14 @@ enum VerifyRun:
   /** `./histos run plugin/task`. */
   case Plugin(id: PluginTaskId)
 
+  /** Runs the plugin task after affected detection and requires its success before CI test jobs. */
+  case PluginBeforeTests(id: PluginTaskId)
+
   def command: String = this match
-    case BuiltIn(name)    => name.value
-    case Plugin(id)       => id.render
-    case Tests(selection) =>
+    case BuiltIn(name)         => name.value
+    case Plugin(id)            => id.render
+    case PluginBeforeTests(id) => id.render
+    case Tests(selection)      =>
       val modules = selection.targets match
         case TestTargets.All                => Nil
         case TestTargets.Named(first, rest) => (first :: rest).map(_.value).distinct
