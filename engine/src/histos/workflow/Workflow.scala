@@ -834,12 +834,10 @@ object Workflow:
     * from `~/.cache/chekhov`. An unset `PLAYWRIGHT_BROWSERS_PATH` is `~/.cache/ms-playwright` on this runner. A
     * Playwright revision installs the browser even when no module is Firefox, because a JVM suite can launch it.
     * `npm install` and `install firefox` run when that cache misses. The step still runs on a hit, checks the package,
-    * and runs `install-deps firefox`: it is apt, and a runner does not keep those packages. The runner's Azure Ubuntu
-    * mirror hangs that apt with no output, so the step rewrites `azure.archive.ubuntu.com` to `archive.ubuntu.com`
-    * first and gives the command three minutes. A step `if` that skips the download leaves a job that did not run.
-    * Coursier is the Linux default of `Resolve.coursier` when `COURSIER_CACHE` is unset. `hashFiles` names the build
-    * file while the build resolves, and the pin while it is locked. No step sets `restore-keys`. Every job that runs
-    * `./histos` installs Histos the way the build chose and does not install a JDK or the `cs` binary.
+    * and runs `install-deps`: the runner does not cache system packages with the browsers. Coursier is the Linux
+    * default of `Resolve.coursier` when `COURSIER_CACHE` is unset. `hashFiles` names the build file while the build
+    * resolves, and the pin while it is locked. No step sets `restore-keys`. Every job that runs `./histos` installs
+    * Histos the way the build chose and does not install a JDK or the `cs` binary.
     */
   private def steps(
       tools: RunnerTools,
@@ -982,17 +980,51 @@ object Workflow:
           List(s"~/.cache/chekhov/playwright/$version", PlaywrightBrowsers),
           toolKey("playwright", version),
           cell,
-        ) ++ List(
-          "      - run: |",
-          s"          dir=\"$$HOME/.cache/chekhov/playwright/$version\"",
-          "          if [ \"${{ steps.playwright.outputs.cache-hit }}\" != \"true\" ]; then",
-          "            mkdir -p \"$dir\"",
-          s"            npm install --prefix \"$$dir\" --no-fund --no-audit --no-progress playwright@$version",
-          s"            node \"$$dir/node_modules/playwright/cli.js\" install $named",
-          "          fi",
-          "          test -d \"$dir/node_modules/playwright\"",
-          "          find /etc/apt -type f -print0 | xargs -0 -r sudo sed -i 's|azure.archive.ubuntu.com|archive.ubuntu.com|g'",
-          s"          timeout 180s node \"$$dir/node_modules/playwright/cli.js\" install-deps $named",
+        ) ++ script(
+          raw"""dir="$$HOME/.cache/chekhov/playwright/$version"
+               |if [ "$${{ steps.playwright.outputs.cache-hit }}" != "true" ]; then
+               |  mkdir -p "$$dir"
+               |  npm install --prefix "$$dir" --no-fund --no-audit --no-progress playwright@$version
+               |  node "$$dir/node_modules/playwright/cli.js" install $named
+               |fi
+               |test -d "$$dir/node_modules/playwright"
+               |
+               |apt=$$(mktemp -d)
+               |config=/etc/apt/apt.conf.d/99-histos-playwright
+               |trap 'sudo rm -f "$$config"; rm -rf "$$apt"' EXIT
+               |# Playwright invokes apt through sudo, and update must fail rather than reuse stale indexes.
+               |cat > "$$apt/config" <<'APT'
+               |Acquire::Retries "1";
+               |Acquire::http::Timeout "10";
+               |Acquire::https::Timeout "10";
+               |APT::Update::Error-Mode "any";
+               |APT
+               |sudo install -m 0644 "$$apt/config" "$$config"
+               |install_deps() {
+               |  timeout --kill-after=5s 180s node "$$dir/node_modules/playwright/cli.js" install-deps $named
+               |}
+               |if install_deps; then
+               |  exit 0
+               |else
+               |  status=$$?
+               |fi
+               |
+               |# Bypass the runner's mirror list without editing the installed sources or their signing keys.
+               |cp -R /etc/apt/sources.list.d "$$apt/sources.list.d"
+               |cp "$$apt/sources.list.d/ubuntu.sources" "$$apt/ubuntu.sources"
+               |printf 'Dir::Etc::sourceparts "%s";\n' "$$apt/sources.list.d" >> "$$apt/config"
+               |sudo install -m 0644 "$$apt/config" "$$config"
+               |for mirror in azure.archive.ubuntu.com archive.ubuntu.com; do
+               |  echo "Playwright dependency install exited $$status; retrying with https://$$mirror/ubuntu" >&2
+               |  sed -E "/^URIs:/ s#(mirror\+file:/etc/apt/apt-mirrors\.txt|https?://(azure\.archive|archive|security)\.ubuntu\.com/ubuntu/?)([[:space:]]|$$)#https://$$mirror/ubuntu/\3#g" \
+               |    "$$apt/ubuntu.sources" > "$$apt/sources.list.d/ubuntu.sources"
+               |  if install_deps; then
+               |    exit 0
+               |  else
+               |    status=$$?
+               |  fi
+               |done
+               |exit "$$status"""".stripMargin
         ) ++ cell.toList.map(text => s"        if: $text")
 
   /** PR base, else the last successful push on this branch, else `all`. A failed ancestor check keeps `all`. */
