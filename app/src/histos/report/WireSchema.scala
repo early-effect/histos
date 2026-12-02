@@ -572,7 +572,9 @@ private object WireSchemaCall extends WireSchemaSupport:
 
   given Schema[TestProvider] = Schema.derived
 
-  given Schema[PackMainError] = Schema.derived
+  given Schema[PackMainError]                                              = Schema.derived
+  given Schema[histos.MainClassError]                                      = Schema.derived
+  given deploymentIdErrorSchema: Schema[histos.central.DeploymentId.Error] = Schema.derived
 
   given Schema[StampError] = Schema.derived
 

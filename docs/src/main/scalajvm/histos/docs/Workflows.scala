@@ -38,6 +38,10 @@ Do this for a release and for a snapshot. A line pointer can keep the same text 
 `histos workflow --check` against the Histos the pin resolves to. Files written by an
 older Histos fail that check.
 
+Over MCP, call `update` with `{"yes": true, "workflow": true}` to run the same sequence
+with the selected toolchain. Use `workflow` with `{"action": "update"}` when the pin is
+already correct and only the generated files need refreshing.
+
 Changing Histos itself is the extra case. Publish that snapshot before `histos update`,
 so the update installs the jar that contains the workflow change. Every other project
 starts at `histos update`.

@@ -180,7 +180,7 @@ object Help:
     Entry(
       "update",
       "toolchain",
-      "histos update",
+      "histos update [--stable] [--freeze | --follow] [--make-default] [--client | --no-client]",
       "Move the selected Histos version. The installed shim runs this. Inside a project it runs version on the pin it just wrote. HISTOS_PIN is ignored. A server recorded for another toolchain is stopped, and the server that starts records this one. That rewrites the BSP connection.",
     ),
     Entry("self", "toolchain", "histos self update", "Replace the shim when the published hash differs."),

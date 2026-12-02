@@ -5,7 +5,7 @@ import heddle.endpoint.{Schema, SchemaDoc}
 import heddle.mcp.{Mcp, McpBuildError}
 import heddle.mcp.protocol.ToolName
 import histos.cache.{CacheCleanMode, ContentStore}
-import histos.cli.{Appearance, Cli, Depth, Ink, Paint, TruecolorChoice}
+import histos.cli.{AffectedChoice, Appearance, Cli, Depth, Ink, Paint, TruecolorChoice}
 import histos.client.{ClientJson, Session}
 import histos.format.{FormatMode, FormatTargets}
 import histos.report.{BuildFault, Rejection, Stored, WireSchema}
@@ -35,13 +35,19 @@ import zio.json.JsonCodec
 /** MCP tools. Each call reads `.histos/server.json` and sends [[histos.server.Call]] when it matches.
   */
 object HistosMcp:
-  /** Where `publish` writes. `local` is the Ivy repository. `snapshots` is the snapshot coordinate. */
+  /** The publish operation exposed by the CLI and MCP. */
   enum PublishPlace:
-    case Local, Snapshots
+    case Local, Snapshots, Check, Withdraw, Release, Assets, Promote, Drop
 
     def token: String = this match
       case Local     => "local"
       case Snapshots => "snapshots"
+      case Check     => "check"
+      case Withdraw  => "withdraw"
+      case Release   => "release"
+      case Assets    => "assets"
+      case Promote   => "promote"
+      case Drop      => "drop"
   end PublishPlace
 
   enum PublishPlaceError:
@@ -119,6 +125,7 @@ object HistosMcp:
       directory: Option[String] = None,
       args: List[String] = Nil,
       scala: Option[String] = None,
+      main: Option[String] = None,
   ) derives Schema,
         JsonCodec
   final case class CancelArgs(id: String) derives Schema, JsonCodec
@@ -137,6 +144,8 @@ object HistosMcp:
       tests: List[String] = Nil,
       tags: List[String] = Nil,
       ignoreTags: List[String] = Nil,
+      suite: Option[List[String]] = None,
+      affected: Option[List[String]] = None,
       mode: TestMode = TestMode.Run,
       color: Boolean = false,
       truecolor: Option[Boolean] = None,
@@ -144,7 +153,14 @@ object HistosMcp:
       scala: List[String] = Nil,
   ) derives Schema,
         JsonCodec
-  final case class PublishArgs(place: PublishPlace, tokens: List[String] = Nil) derives Schema, JsonCodec
+  final case class PublishArgs(
+      place: PublishPlace,
+      tokens: List[String] = Nil,
+      base: Option[String] = None,
+      automatic: Boolean = false,
+      deployment: Option[String] = None,
+  ) derives Schema,
+        JsonCodec
   final case class AssemblyArgs(modules: List[String] = Nil) derives Schema, JsonCodec
   final case class CleanArgs(
       projects: List[String] = Nil,
@@ -154,6 +170,7 @@ object HistosMcp:
   final case class ResolveArgs(
       action: ResolveAction = ResolveAction.Verify,
       selectors: List[String] = Nil,
+      lock: Option[String] = None,
   ) derives Schema,
         JsonCodec
   final case class WorkflowArgs(action: WorkflowAction = WorkflowAction.Check) derives Schema, JsonCodec
@@ -165,17 +182,24 @@ object HistosMcp:
         JsonCodec
   final case class CacheCleanArgs(mode: Option[String] = None) derives Schema, JsonCodec
   final case class CacheForgetArgs(target: String) derives Schema, JsonCodec
+  final case class CachePromoteArgs(from: String, to: String) derives Schema, JsonCodec
   final case class CacheVerifyArgs(projects: List[String] = Nil) derives Schema, JsonCodec
-  final case class WatchArgs(args: List[String] = Nil) derives Schema, JsonCodec
+  final case class WatchArgs(args: List[String] = Nil, restart: Boolean = false) derives Schema, JsonCodec
   final case class PreviewArgs(
       operation: PreviewOp,
-      id: String,
+      id: String = "",
       projects: List[String] = Nil,
       patterns: List[String] = Nil,
       mode: TestMode = TestMode.Run,
       extent: CleanExtent = CleanExtent.Products,
       platform: List[String] = Nil,
       scala: List[String] = Nil,
+      main: Option[String] = None,
+      tests: List[String] = Nil,
+      tags: List[String] = Nil,
+      ignoreTags: List[String] = Nil,
+      suite: Option[List[String]] = None,
+      affected: Option[List[String]] = None,
   ) derives Schema,
         JsonCodec
   final case class DoctorArgs(
@@ -195,11 +219,15 @@ object HistosMcp:
   enum ServeError:
     case Build(errors: NonEmptyChunk[McpBuildError])
     case Stdio
+    case LauncherConfig
 
     def message: String = this match
-      case Build(errors) => errors.map(_.message).mkString("\n")
-      case Stdio         => "the mcp pipe failed"
+      case Build(errors)  => errors.map(_.message).mkString("\n")
+      case Stdio          => "the mcp pipe failed"
+      case LauncherConfig => "HISTOS_HOME or HOME must name an absolute directory"
   end ServeError
+
+  private[mcp] type Env = Loader & Scope & Resolve & ContentStore & IvyRoot & DoctorSurface.Reads
 
   def serve(
       repo: Path,
@@ -207,16 +235,26 @@ object HistosMcp:
       pipe: LinePipe,
       machine: Machine,
   ): ZIO[Loader & Scope & Resolve & ContentStore & IvyRoot & DoctorSurface.Reads, ServeError, Unit] =
+    serveWith(repo, apiJar, pipe, machine)
+      .provideSomeLayer[Env](LauncherUpdate.live.mapError(_ => ServeError.LauncherConfig))
+
+  private def serveWith(
+      repo: Path,
+      apiJar: Path,
+      pipe: LinePipe,
+      machine: Machine,
+  ): ZIO[Env & LauncherUpdate, ServeError, Unit] =
     for
-      desk <- Session.desk
-      _    <- ZIO.addFinalizer(
+      update <- ZIO.service[LauncherUpdate]
+      desk   <- Session.desk
+      _      <- ZIO.addFinalizer(
         desk.held.get.flatMap {
           case Some(held) => held.scope.close(Exit.unit)
           case None       => ZIO.unit
         }
       )
       mcp <- ZIO
-        .fromEither(tools(repo, apiJar, machine, desk))
+        .fromEither(tools(repo, apiJar, machine, desk, update))
         .mapError(ServeError.Build(_))
       _ <- mcp.stdio(pipe).mapError(_ => ServeError.Stdio)
     yield ()
@@ -224,30 +262,40 @@ object HistosMcp:
   /** Names passed to `tool`. `tools/list` must equal this set. */
   val toolNames: Set[ToolName] = Names.all
 
-  private object Names:
-    inline val graph       = "graph"
-    inline val run         = "run"
-    inline val cancel      = "cancel"
-    inline val compile     = "compile"
-    inline val test        = "test"
-    inline val publish     = "publish"
-    inline val version     = "version"
-    inline val assembly    = "assembly"
-    inline val clean       = "clean"
-    inline val resolve     = "resolve"
-    inline val workflow    = "workflow"
-    inline val fmt         = "fmt"
-    inline val reload      = "reload"
-    inline val reboot      = "reboot"
-    inline val cachePath   = "cachePath"
-    inline val cacheList   = "cacheList"
-    inline val cacheClean  = "cacheClean"
-    inline val cacheForget = "cacheForget"
-    inline val cacheVerify = "cacheVerify"
-    inline val watch       = "watch"
-    inline val preview     = "preview"
-    inline val observe     = "observe"
-    inline val doctor      = "doctor"
+  private[histos] object Names:
+    inline val graph            = "graph"
+    inline val run              = "run"
+    inline val cancel           = "cancel"
+    inline val compile          = "compile"
+    inline val test             = "test"
+    inline val publish          = "publish"
+    inline val version          = "version"
+    inline val assembly         = "assembly"
+    inline val clean            = "clean"
+    inline val resolve          = "resolve"
+    inline val workflow         = "workflow"
+    inline val fmt              = "fmt"
+    inline val reload           = "reload"
+    inline val reboot           = "reboot"
+    inline val cachePath        = "cachePath"
+    inline val cacheList        = "cacheList"
+    inline val cacheClean       = "cacheClean"
+    inline val cacheForget      = "cacheForget"
+    inline val cacheVerify      = "cacheVerify"
+    inline val watch            = "watch"
+    inline val preview          = "preview"
+    inline val observe          = "observe"
+    inline val doctor           = "doctor"
+    inline val update           = "update"
+    inline val coverage         = "coverage"
+    inline val affected         = "affected"
+    inline val bump             = "bump"
+    inline val newProject       = "new"
+    inline val init             = "init"
+    inline val deps             = "deps"
+    inline val explain          = "explain"
+    inline val setupSupplyChain = "setupSupplyChain"
+    inline val cachePromote     = "cachePromote"
 
     val all: Set[ToolName] =
       Set(
@@ -274,17 +322,28 @@ object HistosMcp:
         ToolName(preview),
         ToolName(observe),
         ToolName(doctor),
+        ToolName(update),
+        ToolName(coverage),
+        ToolName(affected),
+        ToolName(bump),
+        ToolName(newProject),
+        ToolName(init),
+        ToolName(deps),
+        ToolName(explain),
+        ToolName(setupSupplyChain),
+        ToolName(cachePromote),
       )
   end Names
 
-  def tools(
+  private[histos] def tools(
       repo: Path,
       apiJar: Path,
       machine: Machine,
       desk: Session.Desk,
+      update: LauncherUpdate,
   ): Either[
     NonEmptyChunk[McpBuildError],
-    Mcp[Loader & Scope & Resolve & ContentStore & IvyRoot & DoctorSurface.Reads],
+    Mcp[Env],
   ] =
     val ask     = (call: Call) => Session.deliver(Session.perform(repo, apiJar, machine, desk, call))
     val refused = (reason: Rejection) => Session.CallProblem.Fault(BuildFault.Rejected(reason))
@@ -293,7 +352,7 @@ object HistosMcp:
       listed  <- base.tool[NoArgs](Names.graph, "Show the project graph")(_ => ask(Call.Graph))
       running <- listed.tool[RunArgs](
         Names.run,
-        "Run a main, or inspect, versions, or a plugin task. platform is jvm, js, or native. scala is one series (2.13 or 3) or one full version. A module run starts one process. texts and flags are the plugin arguments. env overlays the server environment and is omitted as empty. directory must already exist inside the repo, and an omitted directory stays under .histos/run. args are the program arguments. stdin is not attached.",
+        "Run a main, or inspect, versions, or a plugin task. platform is jvm, js, or native. scala is one series (2.13 or 3) or one full version. A module run starts one process. texts and flags are the plugin arguments. env overlays the server environment and is omitted as empty. directory must already exist inside the repo, and an omitted directory stays under .histos/run. args are the program arguments. main names one entry point. stdin is not attached.",
       )(args =>
         val asked = arguments(args.texts, args.flags).left
           .map(BuildFault.Rejected(_))
@@ -305,7 +364,7 @@ object HistosMcp:
             directory match
               case None =>
                 ZIO
-                  .fromEither(Session.runCall(args.id, args.platform, parsed, env, None, argv, args.scala))
+                  .fromEither(Session.runCall(args.id, args.platform, parsed, env, None, argv, args.scala, args.main))
                   .mapError(Session.CallProblem.Fault(_))
               case Some(path) =>
                 histos.program.RunDirectory
@@ -315,7 +374,9 @@ object HistosMcp:
                   )
                   .flatMap(real =>
                     ZIO
-                      .fromEither(Session.runCall(args.id, args.platform, parsed, env, Some(real), argv, args.scala))
+                      .fromEither(
+                        Session.runCall(args.id, args.platform, parsed, env, Some(real), argv, args.scala, args.main)
+                      )
                       .mapError(Session.CallProblem.Fault(_))
                   )
           }
@@ -337,7 +398,7 @@ object HistosMcp:
       )
       testing <- compiling.tool[TestArgs](
         Names.test,
-        "Test modules. An empty list tests every module. An aggregate name tests its modules. patterns are suite name globs. tests are label substrings, tags and ignoreTags are exact tag names. mode is run or quick, and an absent mode is run. platform and scala narrow the cells. Empty lists keep every declared platform and version. A named module refuses a series that matches two versions.",
+        "Test modules. An empty list tests every module. An aggregate name tests its modules. patterns are suite name globs. tests are label substrings, tags and ignoreTags are exact tag names. mode is run or quick, and an absent mode is run. platform and scala narrow the cells. Empty lists keep every declared platform and version. A named module refuses a series that matches two versions. suite limits whole-suite eligibility; affected intersects the selection.",
       )(args =>
         depthOf(args.color, args.truecolor).flatMap { depth =>
           ZIO
@@ -351,6 +412,8 @@ object HistosMcp:
                 args.ignoreTags,
                 args.platform,
                 args.scala,
+                args.suite,
+                args.affected,
               )
             )
             .mapError(refused)
@@ -361,8 +424,8 @@ object HistosMcp:
       )
       publishing <- testing.tool[PublishArgs](
         Names.publish,
-        "local installs into Coursier's ivy2Local. snapshots publishes the snapshot coordinate. A token is a ship, an aggregate, or a module. An empty list publishes every ship.",
-      )(args => ZIO.fromEither(publishCall(args.place, args.tokens)).mapError(refused).flatMap(ask))
+        "Choose check, local, withdraw, snapshots, release, assets, promote, or drop. base scopes check and local. automatic enables automatic release. promote and drop require deployment. Tokens name ships, aggregates, or modules.",
+      )(args => publishRequest(repo, apiJar, args).mapError(refused).flatMap(ask))
       version  <- publishing.tool[NoArgs](Names.version, "Show the histos version")(_ => ask(Call.Version))
       assembly <- version.tool[AssemblyArgs](
         Names.assembly,
@@ -374,12 +437,29 @@ object HistosMcp:
       )(args => ZIO.fromEither(cleanCall(args.projects, args.extent)).mapError(refused).flatMap(ask))
       resolving <- cleaning.tool[ResolveArgs](
         Names.resolve,
-        "verify, update, or check dependencies. update stages plugin cells, loads that generation, then commits once.",
-      )(args => ZIO.fromEither(resolveCall(args.action, args.selectors)).mapError(refused).flatMap(ask))
-      flowing <- resolving.tool[WorkflowArgs](
+        "Verify, update, check, or refresh dependencies. refresh takes selectors and accepts lock offer (default) or update. update stages plugin cells, loads that generation, then commits once.",
+      )(args =>
+        val request = for
+          call <- resolveCall(args.action, args.selectors)
+          lock <- args.lock match
+            case None       => Right(None)
+            case Some(mode) =>
+              histos.lock.LockPrecedence.fromToken(mode).left.map(_ => Rejection.ResolveAction(mode)).map(Some(_))
+        yield (call, lock)
+        ZIO
+          .fromEither(request)
+          .mapError(refused)
+          .flatMap: (call, lock) =>
+            Session.deliver(Session.perform(repo, apiJar, machine, desk, call, lock = lock))
+      )
+      updating <- resolving.tool[LauncherUpdate.Request](
+        Names.update,
+        "Advance histos.version and report oldPin and newPin. yes confirms writes, security requests security-only (unavailable for launcher pins), stable accepts a stable release, pin is Keep, Freeze, or Follow, and workflow regenerates files with the selected toolchain after a successful update.",
+      )(args => update.run(repo, args).mapError(error => Session.CallProblem.Fault(BuildFault.Launcher(error))))
+      flowing <- updating.tool[WorkflowArgs](
         Names.workflow,
-        "check or update workflow files. The launcher pin is not advanced.",
-      )(args => ask(Call.Workflow(args.action)))
+        "Check or regenerate workflow files. Use update to advance the launcher pin, or update with workflow=true to do both.",
+      )(args => update.workflow(repo, args.action)(ask(Call.Workflow(args.action))))
       formatting <- flowing.tool[FmtArgs](
         Names.fmt,
         "Format with the locked scalafmt the build declares. An empty projects and files list is every module and histos.scala. projects names modules. files names repository-relative files. mode is Write or Check, and an absent mode is Write. Check writes no source and rewrites .histos/format/ledger.",
@@ -404,7 +484,10 @@ object HistosMcp:
         Names.cacheClean,
         "Remove old content store entries. mode is remove or dry-run. An absent mode removes them. dry-run lists them and deletes nothing.",
       )(args => ZIO.fromEither(cacheCall(args.mode)).mapError(refused).flatMap(ask))
-      cacheForget <- cacheClean.tool[CacheForgetArgs](
+      promoting <- cacheClean
+        .tool[CachePromoteArgs](Names.cachePromote, "Copy the remote cache namespace from into to."): args =>
+          ZIO.fromEither(cachePromotion(args)).mapError(refused).flatMap(ask)
+      cacheForget <- promoting.tool[CacheForgetArgs](
         Names.cacheForget,
         "Forget a remote namespace, or one module's local compile hit. A namespace is main, pr/<n>, or dev/<name>. Anything else is a module.",
       )(args => ZIO.fromEither(cacheForgetCall(args.target)).mapError(refused).flatMap(ask))
@@ -414,11 +497,17 @@ object HistosMcp:
       )(args => ZIO.fromEither(cacheVerifyCall(args.projects)).mapError(refused).flatMap(ask))
       ready <- cacheVerify.tool[WatchArgs](
         Names.watch,
-        "Run a command again after a source save. args are the histos command, without the tilde.",
-      )(args => Cli.watchCall(args.args, repo, apiJar).mapError(Session.CallProblem.Fault(_)).flatMap(ask))
+        "Run a command again after a source save. args are the histos command, without the tilde. restart replaces a running program on a source change.",
+      )(args =>
+        Cli
+          .watchCall(args.args, args.restart, repo, apiJar)
+          .mapError(Session.CallProblem.Fault(_))
+          .flatMap: (call, lock) =>
+            Session.deliver(Session.perform(repo, apiJar, machine, desk, call, lock = lock))
+      )
       previewed <- ready.tool[PreviewArgs](
         Names.preview,
-        "Say what compile, test, local, snapshots, clean, or run will do. id is required; run uses it and the others ignore it. An empty project list is the command's default. Writes nothing. Compile and test name stale sources from the last analysis.",
+        "Show the plan for compile, test, local, snapshots, clean, or run. Test takes the same selection and filters as test. Run takes id and optionally main. Writes nothing.",
       )(args =>
         ZIO
           .fromEither(previewCall(args))
@@ -463,7 +552,8 @@ object HistosMcp:
           }
         }
       )
-    yield diagnosed
+      all <- RepoTools.register(diagnosed, repo, apiJar, machine)
+    yield all
 
   /** Absent color stays plain. A set color follows `COLORTERM` unless `truecolor` says otherwise. */
   private def depthOf(color: Boolean, truecolor: Option[Boolean]): UIO[Option[Depth]] =
@@ -521,9 +611,12 @@ object HistosMcp:
       ignoreTags: List[String] = Nil,
       platforms: List[String] = Nil,
       versions: List[String] = Nil,
-  ): Either[Rejection, Call] =
+      suite: Option[List[String]] = None,
+      affected: Option[List[String]] = None,
+  ): Either[Rejection, Call.Test] =
     for
       found    <- names(projects)
+      choice   <- testScope(found, suite, affected)
       globs    <- suitePatterns(patterns)
       terms    <- terms(tests)
       kept     <- tagNames(tags)
@@ -531,11 +624,26 @@ object HistosMcp:
       selected <- manyPlatforms(platforms)
       asked    <- manyScalas(versions)
     yield Call.Test(
-      histos.TestSelection.named(found, selected, asked),
+      AffectedChoice.selection(found, choice, selected, asked),
       globs,
       mode,
       TestFilter(terms, kept, ignored),
     )
+
+  private def testScope(
+      projects: List[ProjectName],
+      suite: Option[List[String]],
+      affected: Option[List[String]],
+  ): Either[Rejection, AffectedChoice] =
+    val chosen = affected match
+      case None                             => Right(AffectedChoice.Unset)
+      case Some(Nil)                        => Right(AffectedChoice.NoneSelected)
+      case Some(raw) if raw.contains("all") => Right(AffectedChoice.Everything)
+      case Some(raw)                        => names(raw).map(AffectedChoice.Only(_))
+    suite match
+      case None                         => chosen
+      case Some(_) if projects.nonEmpty => Left(Rejection.TestEligibility)
+      case Some(raw) => names(raw).flatMap(eligible => chosen.map(AffectedChoice.Within(eligible, _)))
 
   /** Projects and files are two scopes, so asking for both is refused. No scope is the build. */
   def fmtCall(args: FmtArgs): Either[Rejection, Call] =
@@ -562,12 +670,44 @@ object HistosMcp:
             case None       => Left(Rejection.FormatPath(token))
       .flatMap(found => NonEmptyChunk.fromIterableOption(found).toRight(Rejection.FormatTargets))
 
+  private def publishRequest(repo: Path, apiJar: Path, args: PublishArgs): ZIO[Env, Rejection, Call] =
+    ZIO
+      .fromEither(publishCall(args))
+      .flatMap:
+        case Call.PublishCheck(tokens, _) => Cli.proofScope(repo, apiJar, args.base).map(Call.PublishCheck(tokens, _))
+        case Call.PublishLocal(tokens, _) => Cli.proofScope(repo, apiJar, args.base).map(Call.PublishLocal(tokens, _))
+        case other                        => ZIO.succeed(other)
+
   def publishCall(place: PublishPlace, tokens: List[String]): Either[Rejection, Call] =
-    place match
-      case PublishPlace.Local =>
-        publishTokens(tokens).map(found => Call.PublishLocal(found, histos.publish.ProofScope.All))
-      case PublishPlace.Snapshots =>
-        Right(Call.PublishSnapshots(tokens))
+    publishCall(PublishArgs(place, tokens))
+
+  private[mcp] def publishCall(args: PublishArgs): Either[Rejection, Call] =
+    import histos.publish.ProofScope
+    import PublishPlace.*
+    val wrongForm =
+      (args.deployment.nonEmpty && args.place != Promote && args.place != Drop) ||
+        (args.automatic && args.place != Release) ||
+        (args.tokens.nonEmpty && Set[PublishPlace](Withdraw, Promote, Drop).contains(args.place)) ||
+        (args.base.nonEmpty && !Set[PublishPlace](Check, Local, Snapshots, Release).contains(args.place))
+    def deployment =
+      histos.central.DeploymentId.from(args.deployment.getOrElse("")).left.map(Rejection.PublishDeployment(_))
+    if wrongForm then Left(Rejection.PublishOptions(args.place.token))
+    else
+      args.place match
+        case Check     => publishTokens(args.tokens).map(Call.PublishCheck(_, ProofScope.All))
+        case Local     => publishTokens(args.tokens).map(Call.PublishLocal(_, ProofScope.All))
+        case Withdraw  => Right(Call.PublishWithdraw)
+        case Snapshots => Right(Call.PublishSnapshots(args.tokens))
+        case Release   => Right(Call.PublishRelease(args.tokens, args.automatic))
+        case Assets    => Right(Call.PublishAssets(args.tokens))
+        case Promote   => deployment.map(Call.PublishPromote(_))
+        case Drop      => deployment.map(Call.PublishDrop(_))
+
+  private[mcp] def cachePromotion(args: CachePromoteArgs): Either[Rejection, Call] =
+    for
+      from <- histos.schedule.CacheNamespace.from(args.from).left.map(Rejection.Namespace(_))
+      to   <- histos.schedule.CacheNamespace.from(args.to).left.map(Rejection.Namespace(_))
+    yield Call.CachePromote(from, to)
 
   def cleanCall(projects: List[String], extent: CleanExtent): Either[Rejection, Call] =
     if extent == CleanExtent.Full && projects.nonEmpty then Left(Rejection.PreviewProjects)
@@ -603,12 +743,19 @@ object HistosMcp:
           asked    <- manyScalas(args.scala)
         yield Call.PreviewCompile(found, selected, asked)
       case PreviewOp.Test =>
-        for
-          found    <- names(args.projects)
-          globs    <- suitePatterns(args.patterns)
-          selected <- manyPlatforms(args.platform)
-          asked    <- manyScalas(args.scala)
-        yield Call.PreviewTest(histos.TestSelection.named(found, selected, asked), globs, args.mode, TestFilter.empty)
+        testCall(
+          args.projects,
+          args.patterns,
+          args.mode,
+          args.tests,
+          args.tags,
+          args.ignoreTags,
+          args.platform,
+          args.scala,
+          args.suite,
+          args.affected,
+        ).map:
+          case Call.Test(selection, patterns, mode, filter) => Call.PreviewTest(selection, patterns, mode, filter)
       case PreviewOp.Local =>
         publishTokens(args.projects).map(Call.PreviewPublishLocal(_))
       case PreviewOp.Snapshots =>
@@ -622,12 +769,14 @@ object HistosMcp:
           val task = args.id.contains("/") || TaskId.from(args.id).toOption.exists(_.builtIn)
           if task && args.platform.nonEmpty then Left(Rejection.TaskPlatform(args.id))
           else if task && args.scala.nonEmpty then Left(Rejection.TaskScala(args.id))
+          else if task && args.main.nonEmpty then Left(Rejection.TaskMain(args.id))
           else if task then Right(Call.PreviewRun(args.id, None))
           else
             for
               selected <- onePlatform(args.platform)
               asked    <- oneScala(args.scala)
-            yield Call.PreviewRun(args.id, selected, scala = asked)
+              main     <- Session.parseMain(args.main)
+            yield Call.PreviewRun(args.id, selected, main = main, scala = asked)
 
   private def manyPlatforms(raw: List[String]): Either[Rejection, PlatformSelection] =
     if raw.isEmpty then Right(PlatformSelection.All)
@@ -663,7 +812,7 @@ object HistosMcp:
       case "cleanFull"                   => Some(Rejection.Retired("cleanFull", "clean --full"))
       case "publishLocal"                => Some(Rejection.Retired("publishLocal", "publish local"))
       case "client"                      => Some(Rejection.Retired("client", "publish"))
-      case "launcher" | "launcherUpdate" => Some(Rejection.Retired(name, "update"))
+      case "launcher" | "launcherUpdate" => Some(Rejection.Retired(name, Names.update))
       case "toolchain"                   => Some(Rejection.Retired("toolchain", "doctor"))
       case _                             => None
 
