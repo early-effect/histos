@@ -37,7 +37,7 @@ operations are `cachePath`, `cacheList`, `cacheClean`, `cachePromote`, `cacheFor
 
 | CLI surface | MCP equivalent |
 | --- | --- |
-| `publish check/local/withdraw/snapshots/release/assets/promote/drop` | `publish` with `place`. `base` scopes check and local; snapshots and release always compare every published JVM member. `automatic` opts into automatic release; promote and drop take `deployment`. CLI credentials and release-session requirements still apply. Withdraw removes the local revisions and toolchain for HEAD. |
+| `publish check/local/withdraw/snapshots/release/assets/promote/drop` | `publish` with `place`. `base` scopes only check and local, and a scoping failure refuses the publish. Snapshots and release always compare every published JVM member. `automatic` opts into automatic release; promote and drop take `deployment`. CLI credentials and release-session requirements still apply. Withdraw removes the local revisions and toolchain for HEAD. |
 | `deps check/update/audit/pr/alert/snapshot` | `deps` with `operation` (`Check`, `Update`, `Audit`, `Pr`, `Alert`, or `Snapshot`). `yes` applies an update, `security` limits update or PR, `report` writes an audit report, `open` opens a PR, and `submit` submits a snapshot. |
 | `setup supply-chain` | `setupSupplyChain` previews by default; `fix` writes, `from` takes `zipx` or a relative directory, and `yes` confirms the import. |
 | `new`, `init` | `new` takes `name`; both take `bare` and `branch`. Calls are non-interactive and default to a full scaffold. `init` can import from `sbt` or `zipx`. |

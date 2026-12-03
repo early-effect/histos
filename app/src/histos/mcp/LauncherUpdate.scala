@@ -71,30 +71,20 @@ private[histos] object LauncherUpdate:
   trait Shim:
     def run(repo: Path, step: Step): UIO[Execution]
 
-  private final case class Settings(shim: Path)
-
-  private def absolute(key: String): Config[Path] =
-    Config
-      .string(key)
-      .mapOrFail: raw =>
-        if raw.isEmpty then Left(Config.Error.MissingData(Chunk.empty, "expected a directory"))
-        else
-          scala.util
-            .Try(Path.of(raw))
-            .toOption
-            .filter(_.isAbsolute)
-            .toRight(Config.Error.InvalidData(Chunk.empty, "expected an absolute path"))
-
-  private val settings: Config[Settings] =
-    absolute("HISTOS_HOME")
-      .orElseIf(_.isMissingDataOnly)(absolute("HOME").map(_.resolve(".histos")))
-      .map(home => Settings(home.resolve("bin/histos")))
-
-  val live: ZLayer[Any, Config.Error, LauncherUpdate] =
-    ZLayer.fromZIO(ConfigProvider.envProvider.load(settings).flatMap(config => make(LiveShim(config.shim))))
+  def live(env: Map[String, String], userHome: String): UIO[LauncherUpdate] =
+    val configured =
+      env
+        .get("HISTOS_HOME")
+        .map(_.trim)
+        .filter(_.nonEmpty)
+        .flatMap(raw => scala.util.Try(Path.of(raw)).toOption)
+    val home = configured.getOrElse(Path.of(userHome, ".histos"))
+    make(LiveShim(home.resolve("bin/histos")))
 
   def make(shim: Shim): UIO[LauncherUpdate] =
-    Semaphore.make(1).zipWith(Ref.make(false))((serial, switched) => LauncherUpdate(shim, serial, switched))
+    Semaphore
+      .make(1)
+      .zipWith(Ref.make(Option.empty[Path]))((serial, switched) => LauncherUpdate(shim, serial, switched))
 
   private final class LiveShim(shim: Path) extends Shim:
     def run(repo: Path, step: Step): UIO[Execution] =
@@ -124,7 +114,7 @@ end LauncherUpdate
 private[histos] final class LauncherUpdate private (
     shim: LauncherUpdate.Shim,
     serial: Semaphore,
-    switched: Ref[Boolean],
+    switched: Ref[Option[Path]],
 ):
   import LauncherUpdate.*
 
@@ -138,8 +128,8 @@ private[histos] final class LauncherUpdate private (
           else if !request.yes then ZIO.succeed(Result(oldPin, oldPin, Status.Confirm))
           else
             for
-              _      <- switched.set(true)
               update <- shim.run(repo, Step.Update(request.stable, request.pin))
+              _      <- ZIO.when(update.succeeded)(switched.set(Some(repo.toAbsolutePath.normalize)))
               after  <- LauncherPin.read(repo)
               status = if oldPin == after.version then Status.Unchanged else Status.Updated
               result <-
@@ -162,7 +152,7 @@ private[histos] final class LauncherUpdate private (
   def workflow[R, E](repo: Path, action: WorkflowAction)(current: => ZIO[R, E, Report]): ZIO[R, E, Report] =
     serial.withPermit:
       switched.get.flatMap: active =>
-        if !active then current
+        if !active.contains(repo.toAbsolutePath.normalize) then current
         else
           shim
             .run(repo, Step.Workflow(action))

@@ -157,14 +157,27 @@ object LauncherUpdateSpec extends HistosSpec:
       ZIO.scoped:
         for
           f      <- fixture(newPin, updateCode = 1)
+          before <- f.updater.workflow(f.repo, WorkflowAction.Check)(ZIO.succeed(Report.empty))
           result <- f.updater.run(f.repo, Request(yes = true, workflow = true))
+          after  <- f.updater.workflow(f.repo, WorkflowAction.Check)(ZIO.succeed(Report.empty))
           steps  <- f.steps.get
         yield assertTrue(
+          before == Report.empty,
           result.status == Status.UpdateFailed,
           result.oldPin == oldPin,
           result.newPin == newPin,
+          after == Report.empty,
           steps == List(Step.Update(false, PinForm.Keep)),
         )
+    ,
+    test("launcher config cannot fail MCP startup"):
+      ZIO.scoped:
+        for
+          repo   <- Workspace.work("mcp-launcher-config")
+          _      <- Workspace.writeString(repo.resolve(LauncherPin.file), s"histos.version=$oldPin\n")
+          update <- LauncherUpdate.live(Map("HISTOS_HOME" -> "relative/home"), "/tmp/mcp-home")
+          result <- update.run(repo, Request())
+        yield assertTrue(result.status == Status.Confirm)
     ,
     test("workflow failure leaves the new pin in place and reports the failed stage"):
       ZIO.scoped:

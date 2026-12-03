@@ -3,6 +3,7 @@ package histos.cli
 import heddle.mcp.protocol.ToolName
 import histos.mcp.{CommandParity, HistosMcp}
 import histos.report.Rejection
+import histos.server.ResolveAction
 import histos.suite.HistosSpec
 import histos.testrun.TestMode
 
@@ -10,6 +11,21 @@ import zio.test.*
 
 object McpParitySpec extends HistosSpec:
   def spec = suite("CLI / MCP parity")(
+    test("publish rejects a base its place would ignore"):
+      assertTrue(
+        HistosMcp.publishCall(HistosMcp.PublishArgs(HistosMcp.PublishPlace.Snapshots, base = Some("main"))) ==
+          Left(Rejection.PublishOptions("snapshots")),
+        HistosMcp.publishCall(HistosMcp.PublishArgs(HistosMcp.PublishPlace.Release, base = Some("main"))) ==
+          Left(Rejection.PublishOptions("release")),
+      )
+    ,
+    test("an unknown lock token is a lock rejection"):
+      assertTrue(
+        HistosMcp.resolveRequest(ResolveAction.Refresh(Nil), Nil, Some("bogus")) ==
+          Left(Rejection.LockMode("bogus")),
+        HistosMcp.resolveRequest(ResolveAction.Refresh(Nil), Nil, Some("update")).isRight,
+      )
+    ,
     test("every grammar leaf is a registered MCP name or has a reason for exclusion"):
       val grammar    = Grammar.commandPaths
       val tools      = HistosMcp.toolNames
