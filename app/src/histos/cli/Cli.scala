@@ -366,13 +366,14 @@ object Cli:
     }
 
   /** `new` and `init` write a project. They do not talk to the server. Full also loads the graph it just wrote. */
-  private def fresh(
+  private[histos] def fresh(
       parent: Path,
       apiJar: Path,
       name: Option[String],
       choice: ScaffoldChoice,
       source: Option[ImportSource],
       branch: Option[String],
+      runner: ULayer[histos.supply.CommandRunner] = histos.supply.CommandRunner.attached,
   ): URIO[Loader & ContentStore & Machine & Resolve & Stdio, Completed] =
     ZIO.environmentWithZIO[Machine & Stdio]: services =>
       val machine = services.get[Machine]
@@ -393,9 +394,7 @@ object Cli:
                       case None          => Provision.init(parent, version, apiJar, machine, request)
                   }
                 written
-                  .provideSomeLayer[Loader & Resolve & Stdio](
-                    histos.supply.DoctorSurface.reads ++ histos.supply.CommandRunner.attached
-                  )
+                  .provideSomeLayer[Loader & Resolve & Stdio](histos.supply.DoctorSurface.reads ++ runner)
                   .fold(
                     error => Completed(CliExit.Usage, "", error.message, Playback.Held),
                     report => Completed(CliExit.Success, report.out, "", Playback.Held),
@@ -430,7 +429,7 @@ object Cli:
           .map(answer => if answer.trim.isEmpty then Provision.DefaultBranch else answer.trim)
       case (None, _, _) => ZIO.succeed(Provision.DefaultBranch)
 
-  private def explain(raw: String): Completed =
+  private[histos] def explain(raw: String): Completed =
     histos.doctor.ToolchainExplain.text(raw) match
       case Some(body) => Completed(CliExit.Success, body, "", Playback.Held)
       case None       =>
@@ -444,18 +443,22 @@ object Cli:
   private def stamped: UIO[Long] =
     Clock.currentTime(java.util.concurrent.TimeUnit.MILLISECONDS)
 
-  private def cover(
+  private[histos] def cover(
       repo: Path,
       apiJar: Path,
       machine: histos.jdk.Machine,
       asked: Command.Coverage,
       at: Long,
+      lines: histos.coverage.CoverageLines = histos.coverage.CoverageLines(
+        out = line => Console.printLine(line).ignore,
+        err = line => Console.printLineError(line).ignore,
+      ),
   )(using choice: LockChoice): URIO[Loader & Scope & ContentStore & Resolve, Completed] =
     choice.mode match
       case Some(mode) =>
         ZIO.succeed(held("", CallResult.Fault(BuildFault.Resolve(LockDisposition.refused(mode)))))
       case None =>
-        coverMeasured(repo, apiJar, machine, asked, at)
+        coverMeasured(repo, apiJar, machine, asked, at, lines)
 
   private def coverMeasured(
       repo: Path,
@@ -463,6 +466,7 @@ object Cli:
       machine: histos.jdk.Machine,
       asked: Command.Coverage,
       at: Long,
+      lines: histos.coverage.CoverageLines,
   ): URIO[Loader & Scope & ContentStore & Resolve, Completed] =
     ZIO
       .serviceWithZIO[Loader](_.load(repo, apiJar))
@@ -498,10 +502,7 @@ object Cli:
                               at,
                               asked.scala,
                             ),
-                            histos.coverage.CoverageLines(
-                              out = line => Console.printLine(line).ignore,
-                              err = line => Console.printLineError(line).ignore,
-                            ),
+                            lines,
                             Some(loaded.plugins),
                           )
                           .fold(
@@ -535,7 +536,7 @@ object Cli:
   /** Rewrite `.next` past the newest stable. The pin in `build.properties` stays. A formatting build then formats the
     * file.
     */
-  private def bump(
+  private[histos] def bump(
       repo: Path,
       apiJar: Path,
       part: histos.version.BumpPart,
@@ -657,7 +658,7 @@ object Cli:
                   val exit = if code == 0 then CliExit.Success else CliExit.Failed
                   Completed(exit, text, "", Playback.Held)
 
-  private def deps(
+  private[histos] def deps(
       repo: Path,
       apiJar: Path,
       action: DepsAction,
@@ -713,7 +714,7 @@ object Cli:
           }
 
   /** The surface reads the build and the zipx files and writes the build on the calling thread. */
-  private def setup(
+  private[histos] def setup(
       repo: Path,
       from: Option[histos.supply.SetupSource],
       write: histos.supply.PolicyWrite,
@@ -2020,7 +2021,7 @@ object Cli:
       workflowLocal(repo, apiJar, action),
     )
 
-  private def affected(
+  private[histos] def affected(
       repo: Path,
       apiJar: Path,
       base: String,
@@ -2067,7 +2068,7 @@ object Cli:
 
   /** No base and `--base all` compare every published JVM member. A diff is resolved here. The engine does not run git.
     */
-  private def proofScope(
+  private[histos] def proofScope(
       repo: Path,
       apiJar: Path,
       base: Option[String],
@@ -2690,49 +2691,38 @@ object Cli:
                 attach(repo, Call.Watch(task, WatchPolicy.After), watchLocal(repo, apiJar, task, WatchPolicy.After))
               else attach(repo, task, locally(repo, apiJar, task))
 
-  /** MCP watch. Tokens are the inner command, with no leading tilde. The grammar and, for an unknown root,
-    * [[PluginCommands]] run once.
-    */
   private[histos] def watchCall(
       tokens: List[String],
+      restart: Boolean,
       repo: Path,
       apiJar: Path,
-  ): ZIO[Loader & Scope & ContentStore & Resolve, BuildFault, Call] =
-    tokens match
-      case Nil =>
-        ZIO.fail(
-          BuildFault.Rejected(Rejection.Watch(CliParseError.WatchCommand("watch needs a command").message))
-        )
-      case _ =>
-        Grammar
-          .parse(tokens)
-          .either
-          .flatMap:
-            case Left(CliParseError.UnknownRoot(_)) =>
-              ZIO
-                .serviceWithZIO[Loader](_.load(repo, apiJar))
-                .mapError(error => BuildFault.Load(error))
-                .flatMap: loaded =>
-                  taskFrom(loaded, tokens) match
-                    case TaskParsed.Usage(message) =>
-                      ZIO.fail(BuildFault.Rejected(Rejection.Watch(message)))
-                    case TaskParsed.Ready(task) => ZIO.succeed(Call.Watch(task, WatchPolicy.After))
-            case Left(error) =>
-              ZIO.fail(BuildFault.Rejected(Rejection.Watch(error.message)))
-            case Right(command) =>
-              ZIO
-                .fromEither(
-                  Operation
-                    .operation(command)
-                    .left
-                    .map(error => BuildFault.Rejected(Rejection.Watch(error.message)))
-                )
-                .flatMap(pending =>
-                  Operation
-                    .seal(pending)
-                    .flatMap(sealedCall => retarget(repo, apiJar, command, sealedCall))
-                    .map(call => Call.Watch(call, WatchPolicy.After))
-                )
+  ): ZIO[Loader & Scope & ContentStore & Resolve, BuildFault, (Call, Option[histos.lock.LockMode])] =
+    def rejected(error: CliParseError): BuildFault = BuildFault.Rejected(Rejection.Watch(error.message))
+    val words                                      = List("~") ++ Option.when(restart)("--restart") ++ tokens
+    Grammar
+      .parseLine(words)
+      .either
+      .flatMap:
+        case Left(CliParseError.UnknownRoot(_)) if !restart =>
+          for
+            lifted <- Grammar.pluginLine(tokens).mapError(rejected)
+            loaded <- ZIO.serviceWithZIO[Loader](_.load(repo, apiJar)).mapError(BuildFault.Load(_))
+            task   <- taskFrom(loaded, lifted._1) match
+              case TaskParsed.Usage(message) => ZIO.fail(BuildFault.Rejected(Rejection.Watch(message)))
+              case TaskParsed.Ready(call)    => ZIO.succeed(call)
+          yield (Call.Watch(task, WatchPolicy.After), lifted._2)
+        case Left(error)                                               => ZIO.fail(rejected(error))
+        case Right(InvocationLine(Command.Watch(command, args), lock)) =>
+          ZIO
+            .fromEither(Operation.operation(command))
+            .mapError(rejected)
+            .flatMap:
+              case Operation.Pending.Program(id, platform, argv, main, versions) =>
+                val tool = histos.server.RunLaunch.Tool(Map.empty, None)
+                ZIO.succeed((Call.Watch(Call.Run(id, platform, tool, argv, main, versions), policyOf(args)), lock))
+              case Operation.Pending.Ready(call) =>
+                retarget(repo, apiJar, command, call).map(sealedCall => (Call.Watch(sealedCall, policyOf(args)), lock))
+        case Right(_) => ZIO.fail(rejected(CliParseError.Rejected))
 
   private def taskFrom(
       loaded: histos.load.LoadedBuild,

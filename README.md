@@ -1,8 +1,10 @@
 # Histos
 
-Histos is a Scala build tool. The build is a Scala program that returns a graph. The work is a ZIO effect. A person, an editor, and an agent ask for the same operations and read the same results.
+**Histos 0.8.0 — three clients, one graph.** Histos is a Scala build tool. The build is a Scala program that returns a graph, and the work is a ZIO effect.
 
-The manual, the command reference, and the design are at [early-effect.github.io/histos](https://early-effect.github.io/histos/).
+Use the `histos` CLI from a terminal, the [Metals integration](https://www.earlyeffect.rocks/histos/metals.html) from your editor, or [Model Context Protocol (MCP)](https://www.earlyeffect.rocks/histos/mcp.html) from a coding agent. All three work from the same build graph. Point your MCP client at `histos mcp` to call operations such as compile and test and read structured results.
+
+The manual, command reference, and design are in the [Histos docs](https://www.earlyeffect.rocks/histos/).
 
 ## Install
 

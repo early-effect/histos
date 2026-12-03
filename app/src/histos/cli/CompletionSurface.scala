@@ -421,6 +421,13 @@ object CompletionSurface:
 
   val command: CliCommand[Unit] = commandOf(root)
 
+  // The shim and shell completion forms are outside zio-cli's parse tree.
+  private[cli] def commandPaths: Set[String] =
+    def leaves(node: Node): List[String] =
+      if node.children.isEmpty then List(node.token)
+      else node.children.flatMap(leaves).map(suffix => s"${node.token} $suffix")
+    (commands.flatMap(leaves) ++ leaves(completion) :+ completion.token :+ "completion install").toSet
+
   /** Flags are sibling commands. zio-cli's completion derivative desugars optional options into a permutation. */
   private def commandOf(node: Node): CliCommand[Unit] =
     val self  = leaf(node)

@@ -171,6 +171,11 @@ enum Rejection:
   case FormatPath(raw: String)
   case Path(raw: String)
   case Retired(word: String, use: String)
+  case InvalidMain(error: histos.MainClassError)
+  case TaskMain(id: String)
+  case TestEligibility
+  case PublishOptions(place: String)
+  case PublishDeployment(error: histos.central.DeploymentId.Error)
   case PublishToken(error: histos.publish.PublishToken.Error)
 
   def message: String = this match
@@ -208,8 +213,13 @@ enum Rejection:
     case Path(raw)             => s"'$raw' is not a path"
     case CommandHelp(names)    =>
       if names.isEmpty then "unknown command" else s"unknown command: ${names.mkString(", ")}"
-    case Retired(word, use)  => s"$word was removed\nuse $use"
-    case PublishToken(error) => error.message
+    case Retired(word, use)       => s"$word was removed\nuse $use"
+    case InvalidMain(error)       => error.message
+    case TaskMain(id)             => s"task '$id' does not take a main class"
+    case TestEligibility          => "suite cannot be combined with named projects"
+    case PublishOptions(place)    => s"arguments do not apply to publish $place"
+    case PublishDeployment(error) => error.message
+    case PublishToken(error)      => error.message
 
   def diagnose: Finding = this match
     case CommandHelp(names) =>

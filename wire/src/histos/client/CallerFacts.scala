@@ -51,7 +51,10 @@ object CallerFacts:
     observed(cli, call, prompts, lock)
 
   def mcp(call: Call): UIO[InvocationEnvelope] =
-    observed(mcp, call, prompts = false, None)
+    mcpLock(call, None)
+
+  def mcpLock(call: Call, lock: Option[LockMode]): UIO[InvocationEnvelope] =
+    observed(mcp, call, prompts = false, lock)
 
   def bsp(call: Call): UIO[InvocationEnvelope] =
     observed(bsp, call, prompts = false, None)

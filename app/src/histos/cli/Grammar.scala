@@ -281,6 +281,18 @@ object Grammar:
   /** The root commands. Each one's word is in `CommandName.reserved`, so no plugin command can take it. */
   private[cli] val builtIns: CliCommand[?] = commands
 
+  private[histos] def commandPaths: Set[String] =
+    def leafPaths(command: CliCommand[?]): Set[List[String]] = command match
+      case CliCommand.Single(name, _, _, _)      => Set(List(name))
+      case CliCommand.Map(inner, _)              => leafPaths(inner)
+      case CliCommand.OrElse(left, right)        => leafPaths(left) ++ leafPaths(right)
+      case CliCommand.Subcommands(parent, child) =>
+        for
+          prefix <- leafPaths(parent)
+          suffix <- leafPaths(child)
+        yield prefix ++ suffix
+    leafPaths(builtIns).map(_.mkString(" ")) ++ CompletionSurface.commandPaths ++ Set("--explain", "complete", "~")
+
   /** Reserved root words never fall through to plugin dispatch, including a word held for a later surface.
     */
   private val roots: Set[String] = CommandName.reserved.map(_.value)
@@ -956,7 +968,7 @@ object Grammar:
     val confirm = if yes then ZipxConfirm.Delete else ZipxConfirm.Ask
     setupSource(from).map(source => Command.Setup(source, write, confirm))
 
-  private def setupSource(raw: Option[String]): IO[CliParseError, Option[SetupSource]] =
+  private[histos] def setupSource(raw: Option[String]): IO[CliParseError, Option[SetupSource]] =
     raw match
       case None         => ZIO.succeed(None)
       case Some("zipx") => ZIO.succeed(Some(SetupSource.Zipx))

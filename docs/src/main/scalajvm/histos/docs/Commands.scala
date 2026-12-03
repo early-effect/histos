@@ -481,7 +481,12 @@ just selected. `--make-default` also writes `~/.histos/default`. A release pin m
 the newest release. A pin that ends in `-SNAPSHOT`, including a commit coordinate,
 defaults to `--follow`, which writes the newest line pointer. `--freeze` writes the
 timestamp that pointer's channel file names now. A timestamp pin defaults to `--freeze`.
-`--follow` and `--freeze` are opposites.
+`--follow` and `--freeze` are opposites. `--stable` accepts an available stable release
+when the pin was on a snapshot. Security-only dependency updates use `histos deps update
+--security`.
+
+Over MCP, `update` takes `yes: true` to confirm and returns `oldPin` and `newPin`. Set
+`workflow: true` to regenerate workflows with the selected toolchain in the same call.
 
 A project that commits generated workflows runs `histos workflow --update` next and
 commits what it writes. That follows a release update and a snapshot update. The CI
