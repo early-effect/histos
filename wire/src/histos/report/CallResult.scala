@@ -175,8 +175,10 @@ enum Rejection:
   case TaskMain(id: String)
   case TestEligibility
   case PublishOptions(place: String)
+  case PublishBase(detail: String)
   case PublishDeployment(error: histos.central.DeploymentId.Error)
   case PublishToken(error: histos.publish.PublishToken.Error)
+  case LockMode(raw: String)
 
   def message: String = this match
     case ResolveAction(raw)     => s"'$raw' is not a resolve action"
@@ -218,8 +220,10 @@ enum Rejection:
     case TaskMain(id)             => s"task '$id' does not take a main class"
     case TestEligibility          => "suite cannot be combined with named projects"
     case PublishOptions(place)    => s"arguments do not apply to publish $place"
+    case PublishBase(detail)      => s"could not scope publish to the changed modules: $detail"
     case PublishDeployment(error) => error.message
     case PublishToken(error)      => error.message
+    case LockMode(raw)            => s"'$raw' is not a lock mode"
 
   def diagnose: Finding = this match
     case CommandHelp(names) =>

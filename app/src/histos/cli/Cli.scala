@@ -2038,13 +2038,19 @@ object Cli:
             Completed(CliExit.Success, s"${Affected.report(loaded.graph, base, found)}\n", "", Playback.Held)
 
   /** Why `git diff` named no files. `affected` then selects the whole suite. */
-  private[cli] enum DiffFault:
+  private[histos] enum DiffFault:
     case Start
     case Read
     case Status(code: Int)
 
+    def message: String = this match
+      case Start        => "could not start git diff"
+      case Read         => "could not read git diff"
+      case Status(code) => s"git diff exited with status $code"
+  end DiffFault
+
   /** The files `git diff --name-only <base>...HEAD` names in `repo`. */
-  private[cli] def changed(repo: Path, base: String): IO[DiffFault, List[String]] =
+  private[histos] def changed(repo: Path, base: String): IO[DiffFault, List[String]] =
     for
       running <- ZIO
         .attemptBlocking(
@@ -2076,19 +2082,24 @@ object Cli:
     base match
       case None | Some("all") => ZIO.succeed(histos.publish.ProofScope.All)
       case Some(sha)          =>
-        ZIO
-          .serviceWithZIO[Loader](_.load(repo, apiJar))
-          .either
-          .flatMap:
-            case Left(_)       => ZIO.succeed(histos.publish.ProofScope.All)
-            case Right(loaded) =>
-              changed(repo, sha).either.map:
-                case Left(_)      => histos.publish.ProofScope.All
-                case Right(paths) =>
-                  Affected.decide(loaded.graph, paths) match
-                    case Affected.Selection.Everything     => histos.publish.ProofScope.All
-                    case Affected.Selection.Modules(names) =>
-                      histos.publish.ProofScope.Selected(names.toSet)
+        proofScopeRequired(repo, apiJar, sha).orElseSucceed(histos.publish.ProofScope.All)
+
+  /** MCP uses this strict form. A scoping failure must not broaden a publish. */
+  private[histos] def proofScopeRequired(
+      repo: Path,
+      apiJar: Path,
+      base: String,
+  ): ZIO[Loader & Scope & ContentStore & Resolve, DiffFault | LoadError, histos.publish.ProofScope] =
+    if base == "all" then ZIO.succeed(histos.publish.ProofScope.All)
+    else
+      ZIO
+        .serviceWithZIO[Loader](_.load(repo, apiJar))
+        .flatMap: loaded =>
+          changed(repo, base).map: paths =>
+            Affected.decide(loaded.graph, paths) match
+              case Affected.Selection.Everything     => histos.publish.ProofScope.All
+              case Affected.Selection.Modules(names) =>
+                histos.publish.ProofScope.Selected(names.toSet)
 
   /** A sealed publish call carries `All`. Replace it when this command named a base. */
   private def retarget(

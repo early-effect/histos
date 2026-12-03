@@ -11,7 +11,7 @@ import histos.format.{FormatMode, FormatTargets}
 import histos.report.{BuildFault, Rejection, Stored, WireSchema}
 import WireSchema.given
 import histos.jdk.Machine
-import histos.load.Loader
+import histos.load.{LoadError, Loader}
 import histos.plugin.{FlagName, NamedText, ParamName, PluginArgs}
 import histos.publish.{IvyRoot, PublishToken}
 import histos.resolve.Resolve
@@ -219,12 +219,10 @@ object HistosMcp:
   enum ServeError:
     case Build(errors: NonEmptyChunk[McpBuildError])
     case Stdio
-    case LauncherConfig
 
     def message: String = this match
-      case Build(errors)  => errors.map(_.message).mkString("\n")
-      case Stdio          => "the mcp pipe failed"
-      case LauncherConfig => "HISTOS_HOME or HOME must name an absolute directory"
+      case Build(errors) => errors.map(_.message).mkString("\n")
+      case Stdio         => "the mcp pipe failed"
   end ServeError
 
   private[mcp] type Env = Loader & Scope & Resolve & ContentStore & IvyRoot & DoctorSurface.Reads
@@ -234,20 +232,19 @@ object HistosMcp:
       apiJar: Path,
       pipe: LinePipe,
       machine: Machine,
-  ): ZIO[Loader & Scope & Resolve & ContentStore & IvyRoot & DoctorSurface.Reads, ServeError, Unit] =
-    serveWith(repo, apiJar, pipe, machine)
-      .provideSomeLayer[Env](LauncherUpdate.live.mapError(_ => ServeError.LauncherConfig))
+  ): ZIO[Env, ServeError, Unit] =
+    LauncherUpdate.live(machine.env, machine.userHome).flatMap(serveWith(repo, apiJar, pipe, machine, _))
 
   private def serveWith(
       repo: Path,
       apiJar: Path,
       pipe: LinePipe,
       machine: Machine,
-  ): ZIO[Env & LauncherUpdate, ServeError, Unit] =
+      update: LauncherUpdate,
+  ): ZIO[Env, ServeError, Unit] =
     for
-      update <- ZIO.service[LauncherUpdate]
-      desk   <- Session.desk
-      _      <- ZIO.addFinalizer(
+      desk <- Session.desk
+      _    <- ZIO.addFinalizer(
         desk.held.get.flatMap {
           case Some(held) => held.scope.close(Exit.unit)
           case None       => ZIO.unit
@@ -439,15 +436,8 @@ object HistosMcp:
         Names.resolve,
         "Verify, update, check, or refresh dependencies. refresh takes selectors and accepts lock offer (default) or update. update stages plugin cells, loads that generation, then commits once.",
       )(args =>
-        val request = for
-          call <- resolveCall(args.action, args.selectors)
-          lock <- args.lock match
-            case None       => Right(None)
-            case Some(mode) =>
-              histos.lock.LockPrecedence.fromToken(mode).left.map(_ => Rejection.ResolveAction(mode)).map(Some(_))
-        yield (call, lock)
         ZIO
-          .fromEither(request)
+          .fromEither(resolveRequest(args.action, args.selectors, args.lock))
           .mapError(refused)
           .flatMap: (call, lock) =>
             Session.deliver(Session.perform(repo, apiJar, machine, desk, call, lock = lock))
@@ -671,24 +661,37 @@ object HistosMcp:
       .flatMap(found => NonEmptyChunk.fromIterableOption(found).toRight(Rejection.FormatTargets))
 
   private def publishRequest(repo: Path, apiJar: Path, args: PublishArgs): ZIO[Env, Rejection, Call] =
+    def scoped(base: String, build: histos.publish.ProofScope => Call): ZIO[Env, Rejection, Call] =
+      Cli
+        .proofScopeRequired(repo, apiJar, base)
+        .mapBoth(
+          error =>
+            Rejection.PublishBase(error match
+              case fault: Cli.DiffFault => fault.message
+              case fault: LoadError     => fault.message),
+          build,
+        )
     ZIO
       .fromEither(publishCall(args))
       .flatMap:
-        case Call.PublishCheck(tokens, _) => Cli.proofScope(repo, apiJar, args.base).map(Call.PublishCheck(tokens, _))
-        case Call.PublishLocal(tokens, _) => Cli.proofScope(repo, apiJar, args.base).map(Call.PublishLocal(tokens, _))
-        case other                        => ZIO.succeed(other)
+        case Call.PublishCheck(tokens, _) =>
+          args.base match
+            case None | Some("all") => ZIO.succeed(Call.PublishCheck(tokens, histos.publish.ProofScope.All))
+            case Some(base)         => scoped(base, Call.PublishCheck(tokens, _))
+        case Call.PublishLocal(tokens, _) =>
+          args.base match
+            case None | Some("all") => ZIO.succeed(Call.PublishLocal(tokens, histos.publish.ProofScope.All))
+            case Some(base)         => scoped(base, Call.PublishLocal(tokens, _))
+        case other => ZIO.succeed(other)
 
-  def publishCall(place: PublishPlace, tokens: List[String]): Either[Rejection, Call] =
-    publishCall(PublishArgs(place, tokens))
-
-  private[mcp] def publishCall(args: PublishArgs): Either[Rejection, Call] =
+  def publishCall(args: PublishArgs): Either[Rejection, Call] =
     import histos.publish.ProofScope
     import PublishPlace.*
     val wrongForm =
       (args.deployment.nonEmpty && args.place != Promote && args.place != Drop) ||
         (args.automatic && args.place != Release) ||
         (args.tokens.nonEmpty && Set[PublishPlace](Withdraw, Promote, Drop).contains(args.place)) ||
-        (args.base.nonEmpty && !Set[PublishPlace](Check, Local, Snapshots, Release).contains(args.place))
+        (args.base.nonEmpty && !Set[PublishPlace](Check, Local).contains(args.place))
     def deployment =
       histos.central.DeploymentId.from(args.deployment.getOrElse("")).left.map(Rejection.PublishDeployment(_))
     if wrongForm then Left(Rejection.PublishOptions(args.place.token))
@@ -822,6 +825,23 @@ object HistosMcp:
         have <- acc
         one  <- PublishToken.from(token).left.map(Rejection.PublishToken(_))
       yield have :+ one
+
+  private[histos] def resolveRequest(
+      action: ResolveAction,
+      selectors: List[String],
+      lock: Option[String],
+  ): Either[Rejection, (Call, Option[histos.lock.LockMode])] =
+    for
+      call <- resolveCall(action, selectors)
+      mode <- lock match
+        case None      => Right(None)
+        case Some(raw) =>
+          histos.lock.LockPrecedence
+            .fromToken(raw)
+            .left
+            .map(_ => Rejection.LockMode(raw))
+            .map(Some(_))
+    yield (call, mode)
 
   def resolveCall(action: ResolveAction, selectors: List[String]): Either[Rejection, Call] =
     (action, selectors) match

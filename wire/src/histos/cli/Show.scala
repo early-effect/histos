@@ -44,16 +44,25 @@ object Show:
       case Attendance.Held | Attendance.Quiet => lines
 
   /** `Layout` in the chunk is the column. A chunk without one leaves names unpadded. Escapes are not added. */
-  def transcript(repo: Path, events: Chunk[BuildEvent]): (Chunk[String], Chunk[String]) =
+  def transcript(
+      repo: Path,
+      events: Chunk[BuildEvent],
+      attendance: Attendance = Attendance.Quiet,
+  ): (Chunk[String], Chunk[String]) =
     val column = events.collectFirst { case BuildEvent.Layout(width) => width }.getOrElse(0)
-    val lines  = events.flatMap(apply(repo, _, column))
+    val lines  = events.flatMap(apply(repo, _, column, attendance = attendance))
     (
       lines.collect { case line: CompileConsole.Line.Out => line.text },
       lines.collect { case line: CompileConsole.Line.Err => line.text },
     )
 
   /** The same transcript, painted with the theme events in the chunk. */
-  def colored(repo: Path, events: Chunk[BuildEvent], depth: Depth): (Chunk[String], Chunk[String]) =
+  def colored(
+      repo: Path,
+      events: Chunk[BuildEvent],
+      depth: Depth,
+      attendance: Attendance = Attendance.Quiet,
+  ): (Chunk[String], Chunk[String]) =
     val appearance    = Appearance(Ink.Colour, depth)
     val (_, out, err) =
       events.foldLeft((start, Chunk.empty[String], Chunk.empty[String])):
@@ -62,7 +71,7 @@ object Show:
             case BuildEvent.Layout(width) => (shown.copy(column = width), out, err)
             case BuildEvent.Theme(value)  => (shown.copy(theme = value.orElse(Theme.standard)), out, err)
             case other                    =>
-              val lines = apply(repo, other, shown.column)
+              val lines = apply(repo, other, shown.column, attendance = attendance)
               val next  = lines.foldLeft((out, err)):
                 case ((outLines, errLines), line: CompileConsole.Line.Out) =>
                   (outLines :+ Paint.paint(line.spans, shown.theme, appearance), errLines)

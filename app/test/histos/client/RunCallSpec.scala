@@ -1,9 +1,10 @@
 package histos.client
 
 import histos.{MainClass, Platform}
+import histos.build.BuildEvent
 import histos.plugin.PluginArgs
 import histos.report.{CallResult, Report}
-import histos.server.{Call, Feed, RunLaunch}
+import histos.server.{Attendance, Call, Feed, RunLaunch}
 import histos.suite.HistosSpec
 
 import java.nio.charset.StandardCharsets
@@ -43,10 +44,24 @@ object RunCallSpec extends HistosSpec:
         call == Right(Call.Run("app", None, RunLaunch.Tool(Map.empty, None), Nil, Some(MainClass("example.Main"))))
       )
     ,
-    test("split program bytes are returned as text inside the MCP report"):
+    test("program stdout is the report output and build lines stay out of it"):
       val bytes  = Chunk.fromArray("café\n".getBytes(StandardCharsets.UTF_8))
       val done   = CallResult.Reported(Report.empty)
       val report =
-        Session.spoken(Path.of("."), List(Feed.Output(bytes.take(4)), Feed.Output(bytes.drop(4)), Feed.Done(done)))
-      assertTrue(report == Right(CallResult.Reported(Report.empty.copy(out = Chunk("café"))))),
+        Session.spoken(
+          Path.of("."),
+          List(
+            Feed.Event(BuildEvent.Out("compiled app")),
+            Feed.Event(BuildEvent.Err("warning")),
+            Feed.Output(bytes.take(4)),
+            Feed.Output(bytes.drop(4)),
+            Feed.Done(done),
+          ),
+          attendance = Attendance.Program,
+        )
+      assertTrue(
+        report == Right(
+          CallResult.Reported(Report.empty.copy(out = Chunk("café"), err = Chunk("compiled app", "warning")))
+        )
+      ),
   )

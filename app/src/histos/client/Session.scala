@@ -12,6 +12,7 @@ import histos.publish.LauncherError
 import histos.lock.ExecutionKind
 import histos.server.{
   Attach,
+  Attendance,
   Call,
   Calls,
   ConsentDesk,
@@ -177,7 +178,7 @@ object Session:
               locally(repo, apiJar, machine, desk, call, shown, paint)
             case other => ZIO.fail(TransportError.Remote(other))
           },
-          beats => ZIO.fromEither(spoken(repo, beats.map(Build.feed).toList, paint)),
+          beats => ZIO.fromEither(spoken(repo, beats.map(Build.feed).toList, paint, call.attendance)),
         )
     }
 
@@ -244,14 +245,19 @@ object Session:
     case Some(text) => MainClass.from(text).left.map(Rejection.InvalidMain(_)).map(Some(_))
 
   /** The terminal frame is the result. Live lines already on that report are not copied again. */
-  def spoken(repo: Path, feeds: List[Feed], paint: Option[Depth] = None): Either[TransportError, CallResult] =
+  def spoken(
+      repo: Path,
+      feeds: List[Feed],
+      paint: Option[Depth] = None,
+      attendance: Attendance = Attendance.Quiet,
+  ): Either[TransportError, CallResult] =
     val events  = Chunk.fromIterable(feeds.collect { case Feed.Event(event) => event })
     val program = feeds.collect { case Feed.Output(bytes) => bytes }.foldLeft(Chunk.empty[Byte])(_ ++ _)
     val stdout  =
       Chunk.fromIterable(String(program.toArray, java.nio.charset.StandardCharsets.UTF_8).linesIterator.toList)
     val (out, errLines) = paint match
-      case None        => Show.transcript(repo, events)
-      case Some(depth) => Show.colored(repo, events, depth)
+      case None        => Show.transcript(repo, events, attendance)
+      case Some(depth) => Show.colored(repo, events, depth, attendance)
     feeds.reverse.collectFirst { case Feed.Done(result) => result } match
       case None                              => Left(TransportError.DidNotFinish)
       case Some(fault @ CallResult.Fault(_)) => Right(fault)
@@ -293,7 +299,7 @@ object Session:
           envelope = call => CallerFacts.mcpLock(call, choice.mode),
         )
       build.perform(call).runCollect.mapError(TransportError.Remote(_)).flatMap { beats =>
-        ZIO.fromEither(spoken(repo, beats.map(Build.feed).toList, paint))
+        ZIO.fromEither(spoken(repo, beats.map(Build.feed).toList, paint, call.attendance))
       }
     }
 
