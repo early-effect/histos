@@ -143,7 +143,9 @@ object WorkflowPolicySpec extends HistosSpec:
           blocks.exists(body =>
             body.contains(
               "needs: [docs, affected, compile, verify, test, format"
-            ) && body.contains("github.event_name == 'push'") && body.contains("needs.*.result") && body.contains(
+            ) && body.contains("github.event_name == 'push'") && body.contains(
+              "needs.merge-tree.outputs.skip-verify == 'true'"
+            ) && body.contains(
               "actions/deploy-pages"
             ) && body.contains("browser-check")
           ),

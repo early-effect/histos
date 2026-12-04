@@ -70,8 +70,8 @@ object JobYaml:
 
   private def jobBlock(graph: ProjectGraph, item: Placed, checks: List[String])(using RenderingShip): List[String] =
     val body = item.render match
-      case JobRender.Task(job)        => List(task(graph, item.plugin, job, None))
-      case JobRender.Fan(job, rows)   => List(fan(graph, item.plugin, job, rows))
+      case JobRender.Task(job)        => List(task(graph, item.plugin, job, onCi = true))
+      case JobRender.Fan(job, rows)   => List(fan(graph, item.plugin, job, rows, onCi = true))
       case JobRender.Site(job, shape) => site(graph, item.plugin, job, shape, checks)
       case JobRender.Schedule(_, _)   => Nil
     body.map(_.mkString("\n"))
@@ -105,8 +105,8 @@ object JobYaml:
       case Placed(_, _, render) => eventsOf(render)
     val blocks = jobs.flatMap: item =>
       item.render match
-        case JobRender.Schedule(_, job) => List(task(graph, item.plugin, job, None).mkString("\n"))
-        case JobRender.Task(job)        => List(task(graph, item.plugin, job, None).mkString("\n"))
+        case JobRender.Schedule(_, job) => List(task(graph, item.plugin, job).mkString("\n"))
+        case JobRender.Task(job)        => List(task(graph, item.plugin, job).mkString("\n"))
         case JobRender.Fan(job, rows)   => List(fan(graph, item.plugin, job, rows).mkString("\n"))
         case JobRender.Site(job, shape) =>
           siteInFile(graph, item.plugin, job, shape, item.file, Nil).map(_.mkString("\n"))
@@ -144,47 +144,50 @@ object JobYaml:
       file: WorkflowFile,
       checks: List[String],
   )(using RenderingShip): List[List[String]] =
-    val buildGate = if file == WorkflowFile.Ci then Workflow.buildGate(graph).map(JobName.trusted) else Nil
+    val onCi      = file == WorkflowFile.Ci
+    val buildGate = if onCi then Workflow.buildGate(graph).map(JobName.trusted) else Nil
     shape match
       case SiteShape.Dispatch     => Nil
-      case SiteShape.Build        => List(taskLike(graph, plugin, job, buildGate, upload = false))
+      case SiteShape.Build        => List(taskLike(graph, plugin, job, buildGate, upload = false, onCi = onCi))
       case SiteShape.DeployOnPush =>
-        val deployGate = if file == WorkflowFile.Ci then Workflow.requiredJobs(graph) ++ checks else Nil
-        List(taskLike(graph, plugin, job, buildGate, upload = true), pages(graph, job.name, deployGate))
+        val deployGate = if onCi then Workflow.requiredJobs(graph) ++ checks else Nil
+        List(
+          taskLike(graph, plugin, job, buildGate, upload = true, onCi = onCi),
+          pages(graph, job.name, deployGate, onCi),
+        )
 
   private def task(
       graph: ProjectGraph,
       plugin: PluginId,
       job: TaskArrange,
-      rows: Option[List[Target]],
+      onCi: Boolean = false,
   )(using RenderingShip): List[String] =
-    rows match
-      case Some(targets) => fan(graph, plugin, job, targets)
-      case None          =>
-        stepJob(
-          graph,
-          plugin,
-          job.name,
-          job.task,
-          job.permissions,
-          job.needs,
-          job.cond,
-          job.needsPolicy,
-          job.runner,
-          job.env,
-          job.environment,
-          job.pre,
-          job.graphSecrets,
-          job.concurrency,
-          upload = None,
-          matrix = Nil,
-        )
+    stepJob(
+      graph,
+      plugin,
+      job.name,
+      job.task,
+      job.permissions,
+      job.needs,
+      job.cond,
+      job.needsPolicy,
+      job.runner,
+      job.env,
+      job.environment,
+      job.pre,
+      job.graphSecrets,
+      job.concurrency,
+      upload = None,
+      matrix = Nil,
+      onCi = onCi,
+    )
 
   private def fan(
       graph: ProjectGraph,
       plugin: PluginId,
       job: TaskArrange,
       rows: List[Target],
+      onCi: Boolean = false,
   )(using RenderingShip): List[String] =
     stepJob(
       graph,
@@ -203,6 +206,7 @@ object JobYaml:
       job.concurrency,
       upload = None,
       matrix = rows,
+      onCi = onCi,
     )
 
   private def taskLike(
@@ -211,6 +215,7 @@ object JobYaml:
       job: SiteArrange,
       buildGate: List[JobName],
       upload: Boolean,
+      onCi: Boolean,
   )(using RenderingShip): List[String] =
     val grants =
       if upload then job.permissions.copy(grants = job.permissions.grants + Grant.ActionsWrite)
@@ -234,6 +239,7 @@ object JobYaml:
       upload = if upload then Some(job.site.dir.value) else None,
       matrix = Nil,
       store = Workflow.compiles(graph),
+      onCi = onCi,
     )
 
   private def stepJob(
@@ -254,14 +260,19 @@ object JobYaml:
       upload: Option[String],
       matrix: List[Target],
       store: Boolean = false,
+      onCi: Boolean = false,
   )(using RenderingShip): List[String] =
     val thirdParty = pre.nonEmpty
     val keys       = matrix.flatMap(_.env.map(_._1)).distinct
     val own        = jobEnv(graph, env, secrets, thirdParty).filterNot { case (key, _) => keys.contains(key) }
     val matrixEnv  = keys.map(key => s"      ${key.value}: $${{ matrix.${key.value} }}")
+    val verify     = JobName("verify")
+    val afterCheck = onCi && (needs.exists(_.key == verify) || JobCheck.defaultPushOnly(cond))
+    val required   = if afterCheck then (needs ++ List(verify, JobCheck.MergeTreeJob)).distinctBy(_.key) else needs
+    val condition  = if afterCheck then whenVerified(cond, required, policy) else when(cond, needs, policy)
     List(s"  ${name.value}:") ++
-      needsLine(needs) ++
-      when(cond, needs, policy) ++
+      needsLine(required) ++
+      condition ++
       List(s"    runs-on: ${runsOn(runner, graph.ci)}") ++
       Workflow.jobLimit(graph) ++
       matrixBlock(matrix) ++
@@ -278,11 +289,15 @@ object JobYaml:
       List(s"      - run: ${quote(runOf(plugin, task))}") ++
       upload.toList.flatMap(uploadStep)
 
-  private def pages(graph: ProjectGraph, name: JobName, gate: List[String]): List[String] =
+  private def pages(graph: ProjectGraph, name: JobName, gate: List[String], onCi: Boolean): List[String] =
+    val needs = (List(name.value) ++ gate ++ Option.when(onCi)(Workflow.mergeTree)).distinct
+    val okay  = if onCi then
+      s"${Workflow.succeeded(List(name.value))} && ${Workflow.verified} && ${noneFailed(needs.filterNot(isVerifyNeed))}"
+    else s"!cancelled() && ${noneFailed(needs)}"
     List(
       "  pages:",
-      s"    needs: [${(name.value :: gate).distinct.mkString(", ")}]",
-      s"    if: ${quote(s"($OnDefaultPush) && !cancelled() && !contains(needs.*.result, 'failure') && !contains(needs.*.result, 'cancelled')")}",
+      s"    needs: [${needs.mkString(", ")}]",
+      s"    if: ${quote(s"($OnDefaultPush) && $okay")}",
       "    runs-on: ubuntu-26.04",
     ) ++ Workflow.jobLimit(graph) ++ List(
       "    environment:",
@@ -358,6 +373,21 @@ object JobYaml:
       case Nil         => Nil
       case name :: Nil => List(s"    needs: ${name.value}")
       case many        => List(s"    needs: [${many.map(_.value).mkString(", ")}]")
+
+  private def isVerifyNeed(name: String): Boolean =
+    name.equalsIgnoreCase("verify") || name.equalsIgnoreCase(Workflow.mergeTree)
+
+  private def noneFailed(names: List[String]): String =
+    ("true" :: names.flatMap(name => List(s"needs.$name.result != 'failure'", s"needs.$name.result != 'cancelled'")))
+      .mkString(" && ")
+
+  private def whenVerified(cond: Cond, needs: List[JobName], policy: NeedsPolicy): List[String] =
+    val other = needs.map(_.value).filterNot(isVerifyNeed)
+    val ready = policy match
+      case NeedsPolicy.AllSucceeded => s"${Workflow.succeeded(other)} && ${Workflow.verified}"
+      case NeedsPolicy.NoneFailed   =>
+        s"!cancelled() && ${noneFailed(other)} && (($OnDefaultPush && ${Workflow.verified}) || (!($OnDefaultPush) && needs.verify.result != 'failure'))"
+    Expr.combine(Expr.render(cond), Some(ready)).toList.map(text => s"    if: ${quote(text)}")
 
   private def when(cond: Cond, needs: List[JobName], policy: NeedsPolicy): List[String] =
     val upstream =

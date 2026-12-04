@@ -84,6 +84,28 @@ not upload artifacts that a runner could install.
       cite[histos.workflow.CiInstall.type](_.ActionPath),
       cite[histos.workflow.Workflow.type](_.requiredJobs),
     ),
+    section("Reusing verification on the default branch")(
+      md"""
+On a push to the default branch, `merge-tree` looks for a merged pull request whose
+merge commit is the pushed SHA. It compares the Git tree of that commit with the PR
+head tree and looks for a successful `verify` check on the PR head SHA. GitHub attaches
+the check to the PR head even when Actions checks out a synthetic merge commit. The
+PR job records its checked-out tree in the check, so the gate can confirm that it
+actually verified the tree being pushed.
+
+Reuse is automatic. The gate has `contents: read`, `pull-requests: read`, and
+`checks: read`. A direct or forced push, a tree mismatch, a missing or unsuccessful
+check, or an API error falls back to verification. An admin merge follows the same
+rule: review does not change the tree, but a merge that incorporates unverified
+base-branch changes runs `verify`. Pull requests, manual dispatch, and tag pushes run
+verification as before. Keep `verify` as the required PR check.
+
+Main-branch Pages, dependency snapshots, cache seeding when emitted, and default-push
+plugin jobs accept either successful verification or an explicit tree match backed by
+successful PR verification. Snapshot publication still waits for successful CI in its
+separate `workflow_run` workflow.
+"""
+    ),
     section("Project task dependencies and job projection")(
       md"""
 Use `ProjectNeed` to declare a prerequisite. By default tasks share the `verify`
@@ -133,8 +155,8 @@ transport; workflows that request that backend fail generation today.
     section("Job timeout")(
       md"""
 A build that does not call `jobTimeout` writes no `timeout-minutes`. GitHub then
-applies its own default, 360 minutes. `jobTimeout` is how a generated job gets a
-shorter cap, and that cap is written on every job.
+applies its own default, 360 minutes. `jobTimeout` caps generated jobs. The
+`merge-tree` gate has a three-minute cap or the configured cap if shorter.
 
 ```scala
 Projects.jobTimeout(JobTimeout.minutes(90))
@@ -158,11 +180,11 @@ default on a Histos site, when a plugin does not choose, is both.
     section("Histos's own CI")(
       md"""
 Histos declares the full suite last in an explicit `Together` projection. Its `ci.yml`
-runs `verify`, `docs`, `pages`, and `dependency-snapshot`. Require only `verify` in
-branch protection. Formatting and compile-cache seeding happen in `verify`, and the
-full suite removes the need for affected-module detection.
+runs `merge-tree`, `verify`, `docs`, `pages`, and `dependency-snapshot`. Require only
+`verify` in branch protection. When `verify` runs, it also checks formatting and seeds
+the compile cache. The full suite removes the need for affected-module detection.
 
-`docs` builds the site after `verify`, including on pull requests. On a push to the
+`docs` builds after verification, including on pull requests and when main reuses verification. On a push to the
 default branch, `pages` deploys the built site and `dependency-snapshot` submits the
 dependency graph to GitHub. For the first deploy, set GitHub Pages to deploy from
 GitHub Actions.
