@@ -44,7 +44,7 @@ jobs:
           path: dist-in
       - run: |
           set -eu
-          version=0.8.0
+          version=0.8.1
           group=rocks.earlyeffect
           artifact=histos
           kit=dist-in/client-kit/client-kit.zip
