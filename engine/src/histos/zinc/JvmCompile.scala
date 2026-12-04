@@ -608,6 +608,15 @@ object JvmCompile:
       _ => (),
     )
 
+  /** Swoval extracts its native library once. Initialize Zinc's file tree while the private scratch root exists. */
+  private[histos] def prepareDaemonFileTree(scratch: Path): IO[IoFailure, Unit] =
+    ZIO
+      .attemptBlocking {
+        val _ = java.lang.System.setProperty("swoval.tmpdir", scratch.toString)
+        val _ = sbt.nio.file.FileTreeView.default
+      }
+      .mapError(IoFailure.causedBy(scratch, IoFault.Temp))
+
   /** Scala reads logical virtual names. Java keeps a physical reader for javac. */
   private def checkoutSources(request: CompileRequest): Array[xsbti.VirtualFile] =
     SourceRef.files(request).toArray

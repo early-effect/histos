@@ -22,7 +22,7 @@ object DaemonScratchSpec extends HistosSpec:
                         |""".stripMargin
 
   def spec = suite("daemon scratch")(
-    test("a running server reloads and compiles after its JVM launch directory is removed") {
+    test("a running server reloads and compiles without recreating its JVM launch temp directory") {
       ZIO.scoped:
         for
           repo <- Workspace.work("histos-daemon-proof-").orDieWith(error => new IOException(error.message))
@@ -61,11 +61,10 @@ object DaemonScratchSpec extends HistosSpec:
       ZIO.scoped:
         for
           home   <- Workspace.work("histos-daemon-home-").orDieWith(error => new IOException(error.message))
-          opened <- ManagedRoots.withDaemonScratch(home):
+          opened <- ManagedRoots.withDaemonScratch(home): current =>
             for
-              current <- ManagedRoots.daemonScratch.someOrFail(new IOException("daemon scratch is absent"))
-              _       <- Workspace.delete(current.getParent)
-              lease   <- ZIO.scoped(
+              _     <- Workspace.delete(current.getParent)
+              lease <- ZIO.scoped(
                 Workspace
                   .work("host-compiler-")
                   .flatMap: path =>
@@ -100,7 +99,10 @@ object DaemonScratchSpec extends HistosSpec:
       ) ++ command
       val builder =
         new ProcessBuilder(args*).directory(repo.toFile).redirectErrorStream(true).redirectOutput(log.toFile)
-      val _ = builder.environment().put("HISTOS_VERSION", toolchain)
+      val env = builder.environment()
+      val _   = env.put("HISTOS_VERSION", toolchain)
+      val _   = env.put("XDG_CACHE_HOME", repo.resolve("cache").toString)
+      val _   = env.remove("HISTOS_CACHE_URI")
       builder.start()
 
   private def compile(socket: Path, call: Call): IO[IOException, Unit] =

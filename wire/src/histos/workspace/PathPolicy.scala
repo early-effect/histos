@@ -89,12 +89,12 @@ object ManagedRoots:
   private val privateAttributes  = PosixFilePermissions.asFileAttribute(privatePermissions)
 
   /** The daemon and its fibers share one lease. A new allocation re-establishes its root if it disappeared. */
-  private[histos] def withDaemonScratch[R, E, A](home: Path)(run: ZIO[R, E, A]): ZIO[R, E | IoFailure, A] =
+  private[histos] def withDaemonScratch[R, E, A](home: Path)(run: Path => ZIO[R, E, A]): ZIO[R, E | IoFailure, A] =
     ZIO.scopedWith: scope =>
       for
         base <- scratchIo(home)(Files.createDirectories(home).toRealPath().resolve("scratch"))
         root <- scope.extend(ZIO.acquireRelease(allocate(Some(base), "daemon-"))(_.deleteTree.ignore))
-        out  <- scratch.locally(Some(root.path))(run)
+        out  <- scratch.locally(Some(root.path))(ZIO.suspendSucceed(run(root.path)))
       yield out
 
   private[histos] def daemonScratch: IO[IoFailure, Option[Path]] =

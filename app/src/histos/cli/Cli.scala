@@ -57,8 +57,8 @@ import histos.testrun.{
   TestStatus,
   TestTermError,
 }
-import histos.workspace.{IoFailure, IoFault, ProjectRoot}
-import histos.zinc.{GraphCompile, GraphCompileError}
+import histos.workspace.{IoFailure, IoFault, ManagedRoots, ProjectRoot}
+import histos.zinc.{GraphCompile, GraphCompileError, JvmCompile}
 import histos.{Platform, PlatformError, ProjectName, ProjectNameError}
 
 import java.nio.file.{Files, Path}
@@ -2488,8 +2488,10 @@ object Cli:
       apiJar: Path,
   ): URIO[Local, Completed] =
     ZIO.serviceWithZIO[Machine]: machine =>
-      histos.workspace.ManagedRoots
-        .withDaemonScratch(machine.histosHome)(ZIO.scoped(boot(repo, apiJar)))
+      ManagedRoots
+        .withDaemonScratch(machine.histosHome)(scratch =>
+          JvmCompile.prepareDaemonFileTree(scratch) *> ZIO.scoped(boot(repo, apiJar))
+        )
         .fold(
           error => loadFailed(LoadError.Io(error)),
           {
