@@ -46,7 +46,7 @@ import histos.resolve.{
 import histos.schedule.RemoteCache
 import histos.suite.HistosSpec
 import histos.version.{ReleaseVersion, ShipNumber}
-import histos.workspace.Workspace
+import histos.workspace.{ManagedRoots, Workspace}
 import histos.zinc.{
   CellCapture,
   CompilationCapture,
@@ -632,7 +632,7 @@ object PluginPublicationSpec extends HistosSpec:
   private def hasTasty(root: Path): Boolean =
     if !Files.isDirectory(root) then false
     else
-      val walk = Files.walk(root)
+      val walk = ManagedRoots.walkDirectory(ManagedRoots.Origin.Fixture, root)
       try
         walk.iterator.asScala.exists(path => Files.isRegularFile(path) && path.getFileName.toString.endsWith(".tasty"))
       finally walk.close()

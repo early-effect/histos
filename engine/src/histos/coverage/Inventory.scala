@@ -1,10 +1,9 @@
 package histos.coverage
 
-import histos.workspace.{IoFailure, IoFault, Workspace}
+import histos.workspace.{IoFailure, IoFault, ManagedRoots, Workspace}
+import histos.workspace.ManagedRoots.Origin
 
 import java.nio.file.{Files, Path}
-
-import scala.jdk.CollectionConverters.*
 
 import zio.{IO, ZIO}
 
@@ -158,17 +157,14 @@ object Measurements:
       .flatMap:
         case false => ZIO.succeed(Nil)
         case true  =>
-          ZIO.scoped:
-            for
-              stream <- ZIO.acquireRelease(
-                ZIO.attemptBlocking(Files.list(dir)).mapError(_ => IoFailure(dir, IoFault.Walk))
-              )(open => ZIO.attemptBlocking(open.close()).ignore)
-              paths <- ZIO
-                .attemptBlocking(
-                  stream.iterator.asScala.filter(path => fileName(path).exists(_.startsWith(Prefix))).toList
-                )
-                .mapError(_ => IoFailure(dir, IoFault.Walk))
-            yield paths
+          ManagedRoots
+            .directoryIO(Origin.BuildProducts, dir)
+            .flatMap(_.list)
+            .map: entries =>
+              entries.collect {
+                case entry if entry.attributes.isRegularFile && fileName(entry.path).exists(_.startsWith(Prefix)) =>
+                  entry.path
+              }
 
   private def fileName(path: Path): Option[String] =
     Option(path.getFileName).map(_.toString)

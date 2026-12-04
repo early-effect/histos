@@ -1,7 +1,6 @@
 package histos.watch
 
-import java.nio.file.{FileVisitResult, Files, LinkOption, Path, SimpleFileVisitor}
-import java.nio.file.attribute.BasicFileAttributes
+import java.nio.file.{Files, Path}
 import java.security.MessageDigest
 
 import scala.util.control.NonFatal
@@ -10,6 +9,7 @@ import histos.{Cell, CompilationStage, Module, ProjectGraph}
 import histos.plugin.SourceSet
 import histos.build.{BuildDag, BuildDagError, BuildNode, ExecutionPlan}
 import histos.plugin.{DeclaredInput, OutputKind, PluginTaskId}
+import histos.workspace.{IoFailure, IoFault, ManagedRoots, ProjectRoot}
 import histos.zinc.{StageOrigin, StageRoot, StageRootError, StageRoots}
 import histos.jdk.Sha256
 
@@ -33,7 +33,13 @@ object SourceWatch:
         case OutputKind.File      => candidate == base
         case OutputKind.Directory => candidate.startsWith(base)
 
-  final case class Projection(inputs: List[Root], excluded: List[Root])
+  final case class Projection private[SourceWatch] (repo: Path, inputs: List[Root], excluded: List[Root]):
+    private[SourceWatch] def managed: IO[IoFailure, ManagedRoots] =
+      val (files, directories) = inputs.partition(_.extent == OutputKind.File)
+      ManagedRoots.project(repo, files.map(_.path).toSet, directories.map(_.path).toSet + repo.resolve(".histos"))
+
+  def definitions(repo: Path): Projection =
+    Projection(repo, definitionRoots(repo), Nil)
 
   /** The same closure drives compilation, source ownership and producer input invalidation. */
   def project(
@@ -94,12 +100,11 @@ object SourceWatch:
           }
         }
     yield
-      val definitions = List("histos.scala", "histos.plugins.scala", "histos.strategies.scala")
-        .map(name => Root(repo.resolve(name), OutputKind.File))
       val outputs =
         tasks.values.toList.flatMap(_.outputs.map(output => Root(repo.resolve(output.path.value), output.kind)))
       Projection(
-        (definitions ++ roots).distinct,
+        repo,
+        (definitionRoots(repo) ++ roots).distinct,
         (Root(repo.resolve(".histos"), OutputKind.Directory) :: outputs ::: unmanaged).distinct,
       )
 
@@ -139,9 +144,12 @@ object SourceWatch:
     yield expanded
 
   def take(projection: Projection): IO[WatchError, Snapshot] =
-    ZIO
-      .foreach(projection.inputs)(root => one(root, projection.excluded))
-      .map(found => Snapshot(found.flatten.distinct.sortBy(_.path)))
+    projection.managed
+      .mapError(watchError)
+      .flatMap: managed =>
+        ZIO
+          .foreach(projection.inputs)(root => one(managed, root, projection.excluded))
+          .map(found => Snapshot(found.flatten.distinct.sortBy(_.path)))
 
   def since(projection: Projection, start: Snapshot): IO[WatchError, List[Path]] =
     def settle(seen: Snapshot): IO[WatchError, Snapshot] =
@@ -150,74 +158,37 @@ object SourceWatch:
       ZIO.sleep(Poll) *> take(projection).flatMap(now => if now == start then poll else settle(now))
     poll.map(done => woke(start, done))
 
-  private def one(root: Root, excluded: List[Root]): IO[WatchError, List[Entry]] =
-    ZIO
-      .attemptBlocking {
-        def skipped(path: Path): Boolean = excluded.exists(_.contains(path))
-        if skipped(root.path) || !Files.exists(root.path, LinkOption.NOFOLLOW_LINKS) then Right(Nil)
-        else
-          val paths = root.extent match
-            case OutputKind.File      => List(root.path)
-            case OutputKind.Directory =>
-              val found = List.newBuilder[Path]
-              Files.walkFileTree(
-                root.path,
-                new SimpleFileVisitor[Path]:
-                  override def preVisitDirectory(path: Path, attributes: BasicFileAttributes): FileVisitResult =
-                    if skipped(path) then FileVisitResult.SKIP_SUBTREE else FileVisitResult.CONTINUE
-                  override def visitFile(path: Path, attributes: BasicFileAttributes): FileVisitResult =
-                    if !skipped(path) then found += path
-                    FileVisitResult.CONTINUE,
-              )
-              found.result()
-          paths.find(Files.isSymbolicLink(_)) match
-            case Some(path) => Left(WatchError.Link(path))
-            case None       => Right(paths.flatMap(entry))
-      }
-      .mapError(_ => WatchError.Read(root.path))
-      .flatMap(ZIO.fromEither)
+  private def one(managed: ManagedRoots, root: Root, excluded: List[Root]): IO[WatchError, List[Entry]] =
+    def read(path: ManagedRoots.ManagedPath): IO[IoFailure, List[ManagedRoots.Entry]] =
+      def skipped(child: Path): Boolean =
+        val original = root.path.toAbsolutePath.normalize.resolve(path.path.relativize(child))
+        excluded.exists(_.contains(original))
+      root.extent match
+        case OutputKind.File      => if skipped(path.path) then ZIO.succeed(Nil) else path.stat.map(_.toList)
+        case OutputKind.Directory => path.walk(skipped)
+    for
+      path  <- ZIO.fromEither(managed.at(root.path)).mapError(watchError)
+      files <- read(path).mapError(watchError)
+      found <- files.find(_.attributes.isSymbolicLink) match
+        case Some(link) => ZIO.fail(WatchError.Link(link.path))
+        case None       =>
+          ZIO
+            .attemptBlocking(
+              files
+                .collect { case file if file.attributes.isRegularFile => file.path }
+                .flatMap(entry)
+            )
+            .mapError(_ => WatchError.Read(path.path))
+    yield found
 
-  def roots(repo: Path, modules: List[Module]): List[Path] =
-    val graph  = ProjectGraph.trusted(modules)
-    val stages = modules.flatMap(module =>
-      for
-        version  <- module.versions.all
-        platform <- module.platforms.all
-        scope    <- List(SourceSet.Main, SourceSet.Test)
-      yield BuildNode.Compile(CompilationStage(Cell(module.name, version, platform), scope))
-    )
-    project(repo, graph, stages).fold(
-      _ =>
-        List(
-          repo.resolve("histos.scala"),
-          repo.resolve("histos.plugins.scala"),
-          repo.resolve("histos.strategies.scala"),
-        ),
-      projection => projection.inputs.map(_.path).distinct,
-    )
+  private def watchError(failure: IoFailure): WatchError = failure.fault match
+    case IoFault.Link    => WatchError.Link(failure.path)
+    case IoFault.Refused => WatchError.Refused(failure)
+    case _               => WatchError.Read(failure.path)
 
-  def take(roots: List[Path]): IO[WatchError, Snapshot] =
-    take(roots, Set.empty)
-
-  /** Legacy path lists have subtree extent. Typed callers retain the declared File/Directory distinction. */
-  def take(roots: List[Path], excluded: Set[Path]): IO[WatchError, Snapshot] =
-    take(legacy(roots, excluded))
-
-  private def legacy(roots: List[Path], excluded: Set[Path]): Projection =
-    Projection(roots.map(Root(_, OutputKind.Directory)), excluded.toList.map(Root(_, OutputKind.Directory)))
-
-  /** Wait until a snapshot differs from one taken now, and until a burst of writes has settled. */
-  def changed(roots: List[Path]): IO[WatchError, List[Path]] =
-    take(roots).flatMap(since(roots, _))
-
-  /** Wait until a snapshot differs from `start`, and until a burst of writes has settled. The paths are the ones that
-    * differ from `start`.
-    */
-  def since(roots: List[Path], start: Snapshot): IO[WatchError, List[Path]] =
-    since(roots, start, Set.empty)
-
-  def since(roots: List[Path], start: Snapshot, excluded: Set[Path]): IO[WatchError, List[Path]] =
-    since(legacy(roots, excluded), start)
+  private def definitionRoots(repo: Path): List[Root] =
+    List(ProjectRoot.Marker, "histos.plugins.scala", "histos.strategies.scala", ProjectRoot.Pin)
+      .map(name => Root(repo.resolve(name), OutputKind.File))
 
   private def woke(before: Snapshot, after: Snapshot): List[Path] =
     val previous = before.entries.map(entry => entry.path -> entry).toMap

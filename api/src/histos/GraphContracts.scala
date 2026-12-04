@@ -17,8 +17,11 @@ private[histos] object GraphContracts:
 
   def verify(graph: ProjectGraph): Either[BuildError, Unit] =
     val modules = graph.projects.collect { case module: Module => module }
-    val problem = graph.verify.flatMap: task =>
-      task.run match
+    val checks  = graph.verify.map(_.run) ++ graph.projectTasks.collect {
+      case ProjectTask(_, ProjectAction.Check(run), _, _) => run
+    }
+    val problem = checks.flatMap: run =>
+      run match
         case VerifyRun.BuiltIn(_) | VerifyRun.Plugin(_) | VerifyRun.PluginBeforeTests(_) => Nil
         case VerifyRun.Tests(selection)                                                  =>
           selection.targets match

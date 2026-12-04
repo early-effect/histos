@@ -6,12 +6,12 @@ import histos.{
   BuildError,
   CiFault,
   CoverageJob,
-  DocCheck,
   Formatting,
   Module,
   PluginGraphFault,
   ProjectGraph,
   ProjectName,
+  ProjectTaskPlan,
 }
 
 /** One rendered job, the plugin that contributed it, and the workflow file it belongs in. */
@@ -41,10 +41,11 @@ object JobCheck:
     val (ci, separate) = placed.partition(_.file == WorkflowFile.Ci)
     val files          = (WorkflowFile.Ci, ci) :: grouped(separate)
     for
-      _ <- reserved(items)
-      _ <- sites(items)
-      _ <- fold(files) { case (file, jobs) => fileChecks(graph, placed, file, jobs) }
-      _ <- fold(items)(item => viewChecks(graph, view(item.render)))
+      plan <- ProjectTaskPlan(graph)
+      _    <- reserved(items)
+      _    <- sites(items)
+      _    <- fold(files) { case (file, jobs) => fileChecks(graph, placed, file, jobs, plan) }
+      _    <- fold(items)(item => viewChecks(graph, view(item.render)))
     yield placed
 
   def header(placed: List[Placed]): CiHeader =
@@ -58,25 +59,31 @@ object JobCheck:
     CiHeader(tags, extras, mergeInputs(events))
 
   def generated(graph: ProjectGraph): Set[JobName] =
-    (stock(graph) ++ graph.verify.map(_.name)).toSet
+    ProjectTaskPlan(graph).toOption.toList.flatMap { plan =>
+      stock(graph, plan, usesAffected(graph)) ++ plan.separateJobs
+    }.toSet
 
-  private def stock(graph: ProjectGraph): List[JobName] =
+  private[histos] def usesAffected(graph: ProjectGraph): Boolean =
+    renders(graph).map(place).exists(job => job.file == WorkflowFile.Ci && needsAffected(job))
+
+  private def needsAffected(job: Placed): Boolean = needsOf(job.render).exists(_.key == JobName("affected"))
+
+  private def stock(graph: ProjectGraph, plan: ProjectTaskPlan, usesAffected: Boolean): List[JobName] =
     val modules  = graph.projects.collect { case module: Module => module }
-    val base     = List(JobName("workflow"), JobName("affected"))
-    val compiled = if modules.nonEmpty then List(JobName("cache-seed"), JobName("compile")) else Nil
-    val suite    = if modules.exists(_.lane == histos.TestLane.Suite) then List(JobName("test")) else Nil
-    val doc      = if graph.docCheck == DocCheck.On then List(JobName("scaladoc")) else Nil
+    val folded   = plan.foldsSuite(graph)
+    val base     = JobName("verify") :: Option.when(!folded || usesAffected)(JobName("affected")).toList
+    val compiled = if modules.nonEmpty && !folded then List(JobName("cache-seed"), JobName("compile")) else Nil
+    val suite    = if !folded && modules.exists(_.lane == histos.TestLane.Suite) then List(JobName("test")) else Nil
     val coverage = graph.coverage match
       case CoverageJob.Off    => Nil
       case CoverageJob.Ask(_) => List(JobName("coverage"))
     val format = graph.formatting match
       case Formatting.Off         => Nil
-      case Formatting.Scalafmt(_) => List(JobName("format"))
-    val versions = if graph.catalog.ships.nonEmpty then List(JobName("versions"), JobName("compatibility")) else Nil
+      case Formatting.Scalafmt(_) => Option.unless(folded)(JobName("format")).toList
     val snapshot = graph.supply.snapshot match
       case Snapshot.Off                  => Nil
       case Snapshot.OnPushToDefault(job) => List(job)
-    base ++ compiled ++ suite ++ doc ++ coverage ++ format ++ versions ++ snapshot :+ graph.supply.checkName
+    base ++ compiled ++ suite ++ coverage ++ format ++ snapshot
 
   private def verifyIds(names: List[JobName], occupied: Set[JobName]): Either[BuildError, Unit] =
     duplicateBy(names)(_.key) match
@@ -212,10 +219,11 @@ object JobCheck:
       placed: List[Placed],
       file: WorkflowFile,
       jobs: List[Placed],
+      plan: ProjectTaskPlan,
   ): Either[BuildError, Unit] =
     val picture     = eventsFor(file, jobs)
-    val base        = if file == WorkflowFile.Ci then stock(graph) else Nil
-    val verify      = if file == WorkflowFile.Ci then graph.verify.map(_.name) else Nil
+    val base        = if file == WorkflowFile.Ci then stock(graph, plan, jobs.exists(needsAffected)) else Nil
+    val verify      = if file == WorkflowFile.Ci then plan.separateJobs else Nil
     val contributed = jobs.map(emittedId)
     val deploy      = jobs.collect { case Placed(_, _, JobRender.Site(_, SiteShape.DeployOnPush)) => pages }
     for

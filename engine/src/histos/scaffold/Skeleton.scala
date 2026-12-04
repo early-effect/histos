@@ -2,12 +2,11 @@ package histos.scaffold
 
 import histos.jdk.Sha256
 import histos.publish.LauncherScript
-import histos.workspace.{IoFailure, IoFault, Workspace}
+import histos.workspace.{IoFailure, IoFault, ManagedRoots, Workspace}
+import histos.workspace.ManagedRoots.Origin
 import histos.ProjectName
 
 import java.nio.file.{Files, Path}
-
-import scala.jdk.CollectionConverters.*
 
 import zio.{IO, ZIO}
 
@@ -78,19 +77,19 @@ object Skeleton:
     if stripped.nonEmpty then stripped else name
 
   private def empty(dir: Path): IO[SkeletonError, Unit] =
-    ZIO
-      .attemptBlocking {
-        if !Files.exists(dir) then Right(())
-        else if !Files.isDirectory(dir) then Left(SkeletonError.NotEmpty(dir))
-        else
-          val listed   = Files.list(dir)
-          val occupied =
-            try listed.iterator.asScala.nonEmpty
-            finally listed.close()
-          if occupied then Left(SkeletonError.NotEmpty(dir)) else Right(())
-      }
-      .mapError(_ => SkeletonError.Io(IoFailure(dir, IoFault.Stat)))
-      .flatMap(ZIO.fromEither) *> absent(dir)
+    for
+      directory <- ManagedRoots.directoryIO(Origin.Scaffold, dir).mapError(SkeletonError.Io(_))
+      entry     <- directory.stat.mapError(SkeletonError.Io(_))
+      _         <- entry match
+        case None                                        => ZIO.unit
+        case Some(found) if found.attributes.isDirectory =>
+          directory.list
+            .mapError(SkeletonError.Io(_))
+            .flatMap: children =>
+              ZIO.whenDiscard(children.nonEmpty)(ZIO.fail(SkeletonError.NotEmpty(dir)))
+        case Some(_) => ZIO.fail(SkeletonError.NotEmpty(dir))
+      _ <- absent(dir)
+    yield ()
 
   private def absent(dir: Path): IO[SkeletonError, Unit] =
     ZIO

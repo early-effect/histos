@@ -1,8 +1,8 @@
 package histos.load
 
-import histos.workspace.{IoFailure, IoFault}
+import histos.workspace.{IoFailure, IoFault, ManagedRoots}
 
-import java.nio.file.{Files, Path}
+import java.nio.file.{Files, LinkOption, Path}
 import java.util.zip.ZipFile
 
 import scala.jdk.CollectionConverters.*
@@ -39,13 +39,20 @@ private[load] object ClassHome:
       case None                                  => Set.empty
 
   private def packagesInTree(root: Path): Set[String] =
-    val walk = Files.walk(root)
+    val walk = ManagedRoots.walkDirectory(ManagedRoots.Origin.Classpath, root)
     try
-      walk.iterator.asScala.foldLeft(Set.empty[String]): (seen, path) =>
-        val classEntry = Files.isRegularFile(path) && Option(path.getFileName).exists(name => classFile(name.toString))
-        if classEntry then
-          seen + packageOf(root.relativize(path).toString.replace('\\', '/').stripSuffix(".class").replace('/', '.'))
-        else seen
+      val paths = walk.iterator.asScala
+      paths
+        .nextOption()
+        .fold(Set.empty[String]): base =>
+          paths.foldLeft(Set.empty[String]): (seen, path) =>
+            val classEntry = Files.isRegularFile(path, LinkOption.NOFOLLOW_LINKS) &&
+              Option(path.getFileName).exists(name => classFile(name.toString))
+            if classEntry then
+              seen + packageOf(
+                base.relativize(path).toString.replace('\\', '/').stripSuffix(".class").replace('/', '.')
+              )
+            else seen
     finally walk.close()
 
   private def packagesInJar(path: Path): Set[String] =

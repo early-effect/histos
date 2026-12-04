@@ -1,5 +1,8 @@
 package histos.pack
 
+import histos.workspace.ManagedRoots
+import histos.workspace.ManagedRoots.Origin
+
 import java.io.BufferedOutputStream
 import java.nio.file.{AtomicMoveNotSupportedException, Files, Path, StandardCopyOption}
 import java.util.zip.{ZipEntry, ZipOutputStream}
@@ -68,21 +71,27 @@ object ClassJar:
         if !Files.isDirectory(classes) then Left(JarError.NotADirectory(classes))
         else if dest.startsWith(base) then Left(JarError.DestinationInside(destination))
         else
-          val walk  = Files.walk(classes)
-          val files =
-            try walk.iterator.asScala.filter(path => Files.isRegularFile(path)).toList
-            finally walk.close()
-          files
-            .sortBy(_.toString)
-            .foldLeft[Either[JarError, List[(String, Path)]]](Right(Nil)): (acc, file) =>
-              acc.flatMap: seen =>
-                val absolute = file.toAbsolutePath.normalize
-                val relative = base.relativize(absolute)
-                val name     = relative.iterator.asScala.map(_.toString).mkString("/")
-                if !absolute.startsWith(base) || relative.startsWith("..") then Left(JarError.Escaped(name))
-                else Right(seen :+ (name, file))
-            .flatMap: named =>
-              if named.isEmpty then Left(JarError.Empty(classes)) else Right(named)
+          ManagedRoots
+            .directory(Origin.BuildProducts, classes)
+            .left
+            .map(_ => JarError.Io(JarIo.Read(classes)))
+            .flatMap: managed =>
+              managed
+                .walkEntries()
+                .left
+                .map(_ => JarError.Io(JarIo.Read(classes)))
+                .flatMap: entries =>
+                  entries
+                    .collect { case entry if entry.attributes.isRegularFile => entry.path }
+                    .sortBy(_.toString)
+                    .foldLeft[Either[JarError, List[(String, Path)]]](Right(Nil)): (acc, file) =>
+                      acc.flatMap: seen =>
+                        val relative = managed.path.relativize(file)
+                        val name     = relative.iterator.asScala.map(_.toString).mkString("/")
+                        if !file.startsWith(managed.path) || relative.startsWith("..") then Left(JarError.Escaped(name))
+                        else Right(seen :+ (name, file))
+                    .flatMap: named =>
+                      if named.isEmpty then Left(JarError.Empty(classes)) else Right(named)
       }
       .mapError(_ => JarError.Io(JarIo.Read(classes)))
       .flatMap(ZIO.fromEither)

@@ -1,14 +1,12 @@
 package histos.cache
 
 import histos.schedule.Digest
-import histos.workspace.{IoFailure, IoFault}
+import histos.workspace.{IoFailure, IoFault, ManagedRoots}
 import histos.zinc.CompileReplay
 import histos.{Platform, ProjectName, ScalaVersion}
 
 import java.io.IOException
 import java.nio.file.{Files, Path}
-
-import scala.jdk.CollectionConverters.*
 
 import zio.{IO, ZIO}
 
@@ -39,28 +37,24 @@ private[histos] object ReplayMarks:
       histos.resolve("analysis")      -> Kind.Main,
       histos.resolve("test-analysis") -> Kind.Test,
     ) ++ (if coverage then List(histos.resolve("coverage").resolve("analysis") -> Kind.Main) else Nil)
-    ZIO
-      .foreach(roots)((root, kind) => readRoot(root, kind))
-      .map: found =>
-        found.flatten.filter(mark => wanted.forall(_.contains(mark.module)))
+    for
+      managed <- ManagedRoots.project(repo, Set.empty, roots.map(_._1).toSet)
+      found   <- ZIO.foreach(roots)((root, kind) => readRoot(managed, root, kind))
+    yield found.flatten.filter(mark => wanted.forall(_.contains(mark.module)))
 
-  private def readRoot(root: Path, kind: Kind): IO[IoFailure, List[Mark]] =
-    ZIO.attemptBlocking(scan(root, kind)).mapError(_ => IoFailure(root, IoFault.Walk)).flatMap(ZIO.fromEither)
-
-  private def scan(root: Path, kind: Kind): Either[IoFailure, List[Mark]] =
-    if !Files.isDirectory(root) then Right(Nil)
-    else
-      val walk = Files.walk(root)
-      try
-        walk.iterator.asScala.foldLeft[Either[IoFailure, List[Mark]]](Right(Nil)):
-          case (Left(error), _)   => Left(error)
-          case (Right(acc), path) =>
-            val name = Option(path.getFileName).map(_.toString)
-            if name.contains(CompileReplay.Marker) && Files.isRegularFile(path) then
-              read(path, kind).map(found => found.fold(acc)(_ :: acc))
-            else Right(acc)
-      catch case _: IOException => Left(IoFailure(root, IoFault.Walk))
-      finally walk.close()
+  private def readRoot(managed: ManagedRoots, root: Path, kind: Kind): IO[IoFailure, List[Mark]] =
+    for
+      directory <- ZIO.fromEither(managed.at(root))
+      entries   <- directory.walk()
+      marks     <- ZIO.foreach(entries.collect {
+        case entry
+            if entry.attributes.isRegularFile && Option(entry.path.getFileName)
+              .exists(_.toString == CompileReplay.Marker) =>
+          entry.path
+      })(marker =>
+        ZIO.attemptBlocking(read(marker, kind)).mapError(_ => IoFailure(marker, IoFault.Read)).flatMap(ZIO.fromEither)
+      )
+    yield marks.flatten.reverse
 
   private def read(marker: Path, kind: Kind): Either[IoFailure, Option[Mark]] =
     val placed =

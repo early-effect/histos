@@ -47,7 +47,7 @@ object Affected:
     if base == "all" || paths.isEmpty then """["all"]"""
     else encode(decide(graph, paths.getOrElse(Nil)))
 
-  private def encode(selection: Selection): String = selection match
+  private[histos] def encode(selection: Selection): String = selection match
     case Selection.Everything     => """["all"]"""
     case Selection.Modules(names) => names.map(name => s"\"${name.value}\"").mkString("[", ",", "]")
 

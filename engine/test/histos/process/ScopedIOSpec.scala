@@ -1,6 +1,7 @@
 package histos.process
 
 import histos.suite.HistosSpec
+import histos.workspace.ManagedRoots
 
 import java.nio.charset.StandardCharsets.UTF_8
 import java.nio.file.{Files, Path}
@@ -96,7 +97,7 @@ object ScopedIOSpec extends HistosSpec:
     )(root =>
       ZIO.attemptBlocking {
         if Files.isDirectory(root) then
-          val entries = Files.list(root)
+          val entries = ManagedRoots.listDirectory(ManagedRoots.Origin.Fixture, root)
           try entries.forEach(path => Files.deleteIfExists(path))
           finally entries.close()
         Files.deleteIfExists(root)

@@ -13,6 +13,7 @@ import histos.doctor.{
   GitHubPut,
   HistosCommand,
   JobEnv,
+  Noted,
   Outcome,
   Probe,
   Render,
@@ -70,9 +71,11 @@ object DoctorSurface:
       request: Request,
       machine: histos.jdk.Machine,
       appearance: Appearance = Appearance.plain,
+      githubToken: Option[String] = None,
   ): URIO[Needs, (Int, String)] =
     for
-      env   <- zio.System.envs.orElseSucceed(Map.empty)
+      processEnv <- zio.System.envs.orElseSucceed(Map.empty)
+      env = githubToken.fold(processEnv)(token => processEnv.updated("GH_TOKEN", token))
       token <- ZIO.serviceWithZIO[GhAuth](gh => GitHubCredential.resolve(env, gh.token))
       net   <- ZIO.service[Net]
       feed  <- ZIO.service[ReleaseFeed]
@@ -201,9 +204,19 @@ object DoctorSurface:
       def area                    = Area.SupplyChain
       def needs                   = Set(Probe.Local)
       def run(ctx: DoctorContext) =
-        PinScan.faults(repo, graph) match
-          case Nil => ZIO.succeed(List(Outcome.Ok(id, "every uses is pinned")))
-          case _ => ZIO.succeed(List(Outcome.Found(SupplyDiagnostic.ShaPinPolicyOff(RepoName.trusted(repoName(repo))))))
+        PinScan
+          .faults(repo, graph)
+          .fold(
+            failure =>
+              List(
+                Outcome
+                  .Found(Noted.carry(id.value, failure.message, "The workflow pin scan failed.", "histos workflow"))
+              ),
+            {
+              case Nil => List(Outcome.Ok(id, "every uses is pinned"))
+              case _   => List(Outcome.Found(SupplyDiagnostic.ShaPinPolicyOff(RepoName.trusted(repoName(repo)))))
+            },
+          )
 
   private def githubCheck(
       repo: Path,

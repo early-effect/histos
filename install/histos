@@ -134,13 +134,6 @@ manifest_kind() {
     printf 'missing'
   fi
 }
-# Dry run of manifest_kind. No JDK, no fetch, no install.
-if [ "${1:-}" = --manifest-kind ]; then
-  [ "$#" -eq 2 ] || fail "usage: histos --manifest-kind <manifest>"
-  manifest_kind "$2"
-  printf '\n'
-  exit 0
-fi
 check_java() {
   java_bin=$(command -v java) || fail "java is not on PATH
 $java_guide"
@@ -284,23 +277,6 @@ snapshot_line() {
     }
   '
 }
-# One fetch, with the retry. No JDK.
-if [ "${1:-}" = --fetch ]; then
-  [ "$#" -eq 3 ] || fail "usage: histos --fetch <url> <dest>"
-  fetch "$2" "$3"
-  exit 0
-fi
-# Dry run of the update line. No JDK, no fetch.
-if [ "${1:-}" = --snapshot-line ]; then
-  [ "$#" -eq 2 ] || fail "usage: histos --snapshot-line <pin>"
-  snapshot_line "$2"
-  exit 0
-fi
-if [ "${1:-}" = --newest ]; then
-  [ "$#" -eq 3 ] || fail "usage: histos --newest <release|snapshot> <floor>"
-  newest "$2" "$3"
-  exit 0
-fi
 asset_names() {
   awk '
     {
@@ -408,7 +384,8 @@ no_default() {
 find_repo() {
   dir=$PWD
   while :; do
-    if [ -f "$dir/build.properties" ]; then
+    if { [ ! -L "$dir/histos.scala" ] && [ -f "$dir/histos.scala" ]; } ||
+       { [ ! -L "$dir/build.properties" ] && [ -f "$dir/build.properties" ]; }; then
       printf '%s' "$dir"
       return 0
     fi
@@ -1010,6 +987,20 @@ histos help toolchain" ;;
     ;;
 esac
 repo=$(find_repo || true)
+if [ -z "$repo" ]; then
+  project_command=
+  for arg in "$@"; do
+    case $arg in
+      --color|--no-color|--truecolor|--no-truecolor|--verbose) continue ;;
+      *) project_command=$arg; break ;;
+    esac
+  done
+  case $project_command in
+    complete) exit 0 ;;
+    ''|new|init|help|--help|-h|completion) ;;
+    *) fail "no histos project found from $PWD: expected histos.scala or build.properties in an ancestor" ;;
+  esac
+fi
 # update already exited. Every other command runs HISTOS_PIN when it is set.
 if use_pin; then
   exec_jar "$jar" "$repo" "$@"

@@ -8,25 +8,36 @@ import scala.util.Try
 import org.objectweb.asm.{ClassReader, Opcodes}
 import org.objectweb.asm.tree.{ClassNode, MethodNode}
 
-import histos.workspace.{IoFailure, IoFault}
+import histos.workspace.{IoFailure, IoFault, ManagedRoots}
+import histos.workspace.ManagedRoots.Origin
 
 import zio.ZIO
 
 /** Classes in a directory that declare `public static void main(String[])`. */
 object EntryPoints:
   def mains(root: Path): zio.IO[IoFailure, List[String]] =
-    ZIO.attemptBlocking(read(root)).mapError(_ => IoFailure(root, IoFault.Walk))
-
-  private def read(root: Path): List[String] =
-    if !Files.isDirectory(root) then Nil
-    else
-      val walk = Files.walk(root)
-      try walk.iterator.asScala.flatMap(file => mainOf(root, file)).toList.distinct.sorted
-      finally walk.close()
+    ZIO
+      .attemptBlocking {
+        if !Files.isDirectory(root) then Right(Nil)
+        else
+          ManagedRoots
+            .directory(Origin.BuildProducts, root)
+            .flatMap: managed =>
+              managed
+                .walkEntries()
+                .map: entries =>
+                  entries
+                    .filter(_.attributes.isRegularFile)
+                    .flatMap(entry => mainOf(managed.path, entry.path))
+                    .distinct
+                    .sorted
+      }
+      .mapError(_ => IoFailure(root, IoFault.Walk))
+      .flatMap(ZIO.fromEither)
 
   private def mainOf(root: Path, path: Path): Option[String] =
     Option(path.getFileName).map(_.toString) match
-      case Some(name) if Files.isRegularFile(path) && name.endsWith(".class") =>
+      case Some(name) if name.endsWith(".class") =>
         val binary = root.relativize(path).toString.replace('\\', '/').stripSuffix(".class").replace('/', '.')
         if binary.isEmpty || binary.contains("$$") then None
         else if hasMain(path) then Some(shown(binary))

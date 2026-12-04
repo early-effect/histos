@@ -144,7 +144,7 @@ object JobYaml:
       file: WorkflowFile,
       checks: List[String],
   )(using RenderingShip): List[List[String]] =
-    val buildGate = if file == WorkflowFile.Ci then Workflow.compileGate(graph).map(JobName.trusted) else Nil
+    val buildGate = if file == WorkflowFile.Ci then Workflow.buildGate(graph).map(JobName.trusted) else Nil
     shape match
       case SiteShape.Dispatch     => Nil
       case SiteShape.Build        => List(taskLike(graph, plugin, job, buildGate, upload = false))

@@ -4,7 +4,9 @@ import histos.*
 import histos.plugin.{Cond, JobName, JobPermissions, PluginId, RepoPath, Site, SiteArrange, SiteShape, TaskName}
 import histos.suite.HistosSpec
 
-import zio.ZIO
+import histos.version.CommitSha
+
+import zio.{ConfigProvider, ZIO}
 import zio.test.*
 
 object WorkflowPolicySpec extends HistosSpec:
@@ -23,6 +25,70 @@ object WorkflowPolicySpec extends HistosSpec:
   private def ship = RenderingShip.from("0123456789abcdef0123456789abcdef01234567")
 
   def spec = suite("workflow publishing policy")(
+    test("an explicit base and a PR base never query push history or git ancestry") {
+      val sha = CommitSha("0123456789abcdef0123456789abcdef01234567")
+      val env = ConfigProvider.fromMap(Map("GITHUB_EVENT_NAME" -> "pull_request", "PR_BASE" -> sha.value))
+      def resolve(base: Option[String]) =
+        DiffBase.resolve(
+          base,
+          env,
+          (_, _) => ZIO.dieMessage("unexpected push lookup"),
+          _ => ZIO.dieMessage("unexpected ancestry check"),
+        )
+      for
+        explicit <- resolve(Some("refs/heads/main"))
+        all      <- resolve(Some("all"))
+        inferred <- resolve(None)
+      yield assertTrue(
+        explicit == DiffBase.Explicit("refs/heads/main"),
+        all == DiffBase.All,
+        inferred == DiffBase.Commit(sha),
+      )
+    },
+    test("a push uses its branch's latest successful run only when it is an ancestor") {
+      val sha = CommitSha("0123456789abcdef0123456789abcdef01234567")
+      val env = ConfigProvider.fromMap(
+        Map(
+          "GITHUB_EVENT_NAME" -> "push",
+          "GITHUB_REPOSITORY" -> "early-effect/histos",
+          "GITHUB_REF_NAME"   -> "fix/verify",
+        )
+      )
+      def resolve(present: Boolean, ancestor: Boolean) =
+        DiffBase.resolve(
+          None,
+          env,
+          (repo, branch) =>
+            if repo.value == "early-effect/histos" && branch.value == "fix/verify" then
+              ZIO.succeed(Option.when(present)(sha))
+            else ZIO.dieMessage("unexpected push lookup"),
+          candidate =>
+            if present && candidate == sha then ZIO.succeed(ancestor) else ZIO.dieMessage("unexpected ancestry check"),
+        )
+      for
+        good    <- resolve(true, true)
+        stale   <- resolve(true, false)
+        missing <- resolve(false, false)
+      yield assertTrue(good == DiffBase.Commit(sha), stale == DiffBase.All, missing == DiffBase.All)
+    },
+    test("local, manual, and incomplete CI context select all without external reads") {
+      val contexts = List(
+        Map.empty[String, String],
+        Map("GITHUB_EVENT_NAME" -> "workflow_dispatch"),
+        Map("GITHUB_EVENT_NAME" -> "pull_request", "PR_BASE"   -> "bad-sha"),
+        Map("GITHUB_EVENT_NAME" -> "push", "GITHUB_REPOSITORY" -> "early-effect/histos"),
+      )
+      ZIO
+        .foreach(contexts)(env =>
+          DiffBase.resolve(
+            None,
+            ConfigProvider.fromMap(env),
+            (_, _) => ZIO.dieMessage("unexpected push lookup"),
+            _ => ZIO.dieMessage("unexpected ancestry check"),
+          )
+        )
+        .map(found => assertTrue(found.forall(_ == DiffBase.All)))
+    },
     test("snapshots require successful same-repository CI and current head plus snapshots label") {
       for
         graph    <- ZIO.fromEither(built)
@@ -76,7 +142,7 @@ object WorkflowPolicySpec extends HistosSpec:
           ),
           blocks.exists(body =>
             body.contains(
-              "needs: [docs, affected, compile, workflow, supply-chain, test, versions, compatibility, scaladoc, format"
+              "needs: [docs, affected, compile, verify, test, format"
             ) && body.contains("github.event_name == 'push'") && body.contains("needs.*.result") && body.contains(
               "actions/deploy-pages"
             ) && body.contains("browser-check")

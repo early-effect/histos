@@ -3,7 +3,8 @@ package histos.zinc
 import histos.cache.ContentStore
 import histos.jdk.Sha256
 import histos.schedule.{CacheError, Digest}
-import histos.workspace.{IoFailure, IoFault, Workspace}
+import histos.workspace.{IoFailure, IoFault, ManagedRoots, Workspace}
+import histos.workspace.ManagedRoots.Origin
 
 import java.io.{
   ByteArrayInputStream,
@@ -14,7 +15,7 @@ import java.io.{
   UncheckedIOException,
 }
 import java.nio.charset.StandardCharsets
-import java.nio.file.{Files, Path}
+import java.nio.file.{Files, LinkOption, Path}
 
 import scala.annotation.tailrec
 import scala.jdk.CollectionConverters.*
@@ -71,11 +72,11 @@ object CompileReplay:
   /** A store that dies with this process. A layer that took `Scope` would change every resolver input. */
   def processStore: ZLayer[Any, Nothing, ContentStore] =
     ZLayer.fromZIO(
-      ZIO.attemptBlocking {
-        val dir = Files.createTempDirectory("histos-compile-cas")
-        Runtime.getRuntime.addShutdownHook(new Thread(() => discard(dir)))
-        ContentStore.in(dir)
-      }.orDie
+      ManagedRoots.temporaryDirectory("histos-compile-cas").orDieWith(error => new IOException(error.message)).map {
+        lease =>
+          Runtime.getRuntime.addShutdownHook(new Thread(() => discard(lease.path)))
+          ContentStore.in(lease.path)
+      }
     )
 
   /** One call, one store. A later call of the same key misses, so Zinc still sees the analysis on disk. */
@@ -84,9 +85,7 @@ object CompileReplay:
   ): ZIO[R, E, A] =
     ZIO.scoped:
       for
-        dir <- ZIO.acquireRelease(
-          ZIO.attemptBlocking(Files.createTempDirectory("histos-compile-cas")).orDie
-        )(path => Workspace.delete(path).orDieWith(error => new java.io.IOException(error.message)))
+        dir    <- Workspace.work("histos-compile-cas").orDieWith(error => new IOException(error.message))
         starts <- Ref.make(0)
         out    <- effect.provideSomeLayer(
           ZLayer.succeed(ContentStore.in(dir)) ++ ZLayer.succeed(CompilerStarts(starts))
@@ -227,11 +226,7 @@ object CompileReplay:
 
   /** One directory entry is enough. A full walk is the data a hit does not use. */
   private def occupied(classes: Path): Boolean =
-    if !Files.isDirectory(classes) then false
-    else
-      val stream = Files.newDirectoryStream(classes)
-      try stream.iterator.hasNext
-      finally stream.close()
+    ManagedRoots.directory(Origin.BuildProducts, classes).flatMap(_.nonEmptyDirectory).getOrElse(false)
 
   private def stamp(
       request: CompileRequest,
@@ -438,8 +433,8 @@ object CompileReplay:
     parts.nonEmpty && parts.forall(part => part.nonEmpty && part != "." && part != "..")
 
   private def install(request: CompileRequest, decoded: Decoded): Either[CompileError, Unit] =
-    clear(request.analysis).flatMap: _ =>
-      clear(request.classes).flatMap: _ =>
+    clear(request.analysis, Origin.Cache).flatMap: _ =>
+      clear(request.classes, Origin.BuildProducts).flatMap: _ =>
         writeFile(request.analysis.resolve(AnalysisName), decoded.analysis).flatMap: _ =>
           decoded.classes.foldLeft[Either[CompileError, Unit]](Right(())):
             case (Left(error), _)             => Left(error)
@@ -502,27 +497,37 @@ object CompileReplay:
   private def filesOf(root: Path): Either[CompileError, List[Path]] =
     if !Files.isDirectory(root) then Left(CompileError.Io(IoFailure(root, IoFault.Stat)))
     else
-      try
-        val walk  = Files.walk(root)
-        val paths =
-          try walk.iterator.asScala.filter(Files.isRegularFile(_)).toList
-          finally walk.close()
-        Right(paths.sortBy(_.toString))
-      catch
-        case _: IOException | _: UncheckedIOException =>
-          Left(CompileError.Io(IoFailure(root, IoFault.Walk)))
+      ManagedRoots
+        .directory(Origin.BuildProducts, root)
+        .left
+        .map(CompileError.Io(_))
+        .flatMap: managed =>
+          managed
+            .walkEntries()
+            .left
+            .map(CompileError.Io(_))
+            .map: entries =>
+              entries
+                .collect {
+                  case entry if entry.attributes.isRegularFile => root.resolve(managed.path.relativize(entry.path))
+                }
+                .sortBy(_.toString)
 
-  private def clear(root: Path): Either[CompileError, Unit] =
+  private def clear(root: Path, origin: Origin): Either[CompileError, Unit] =
     try
-      if Files.exists(root) && !Files.isDirectory(root) then Left(CompileError.Io(IoFailure(root, IoFault.Stat)))
+      if Files.exists(root, LinkOption.NOFOLLOW_LINKS) && !Files.isDirectory(root, LinkOption.NOFOLLOW_LINKS) then
+        Left(CompileError.Io(IoFailure(root, IoFault.Stat)))
       else
-        Files.createDirectories(root)
-        val walk  = Files.walk(root)
-        val paths =
-          try walk.iterator.asScala.toList
-          finally walk.close()
-        paths.filter(_ != root).sortBy(_.getNameCount).reverse.foreach(path => Files.deleteIfExists(path))
-        Right(())
+        ManagedRoots
+          .directory(origin, root)
+          .left
+          .map(CompileError.Io(_))
+          .flatMap: managed =>
+            managed.walkPaths.left
+              .map(CompileError.Io(_))
+              .map: paths =>
+                Files.createDirectories(managed.path)
+                paths.filter(_ != managed.path).reverse.foreach(path => Files.deleteIfExists(path))
     catch
       case _: IOException | _: UncheckedIOException =>
         Left(CompileError.Io(IoFailure(root, IoFault.Write)))

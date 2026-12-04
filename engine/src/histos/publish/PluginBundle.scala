@@ -39,7 +39,8 @@ import histos.plugin.{
   StageContract,
   StageContractError,
 }
-import histos.workspace.{IoFailure, IoFault}
+import histos.workspace.{IoFailure, IoFault, ManagedRoots}
+import histos.workspace.ManagedRoots.Origin
 import histos.zinc.{CompilationCapture, CompilationSnapshot, CompileError, Sources}
 import histos.{
   Dep,
@@ -57,10 +58,8 @@ import histos.plugin.StageAssurance
 import histos.resolve.ArtifactName
 
 import java.io.{ByteArrayOutputStream, IOException}
-import java.nio.file.{Files, Path}
+import java.nio.file.{Files, LinkOption, Path}
 import java.util.zip.{ZipEntry, ZipOutputStream}
-
-import scala.jdk.CollectionConverters.*
 
 import zio.{Chunk, IO, ZIO}
 
@@ -573,21 +572,24 @@ object PluginBundle:
       .flatMap(ZIO.fromEither)
 
   private def tree(root: Path): Either[PluginPublishFault, List[EntryBytes]] =
-    if !Files.exists(root) then Right(Nil)
-    else if !Files.isDirectory(root) then Left(PluginPublishFault.Io(IoFailure(root, IoFault.Stat)))
+    if !Files.exists(root, LinkOption.NOFOLLOW_LINKS) then Right(Nil)
+    else if !Files.isDirectory(root, LinkOption.NOFOLLOW_LINKS) then
+      Left(PluginPublishFault.Io(IoFailure(root, IoFault.Stat)))
     else
-      val walk = Files.walk(root)
-      try
-        val found = walk.iterator.asScala.filter(Files.isRegularFile(_)).toList.sortBy(_.toString)
-        found.foldLeft[Either[PluginPublishFault, List[EntryBytes]]](Right(Nil)):
-          case (Left(error), _)   => Left(error)
-          case (Right(acc), path) =>
-            val name = root.relativize(path).toString.replace('\\', '/')
-            if rejected(name) then Left(PluginPublishFault.Entry(name))
-            else if histos.pack.ClassJar.semanticdb(name) then Right(acc)
-            else Right(acc :+ EntryBytes(name, Chunk.fromArray(Files.readAllBytes(path))))
-      catch case _: IOException => Left(PluginPublishFault.Io(IoFailure(root, IoFault.Walk)))
-      finally walk.close()
+      for
+        directory <- ManagedRoots.directory(Origin.BuildProducts, root).left.map(PluginPublishFault.Io(_))
+        entries   <- directory.walkEntries().left.map(PluginPublishFault.Io(_))
+        found     <- entries
+          .filter(_.attributes.isRegularFile)
+          .sortBy(_.path.toString)
+          .foldLeft[Either[PluginPublishFault, List[EntryBytes]]](Right(Nil)):
+            case (Left(error), _)    => Left(error)
+            case (Right(acc), entry) =>
+              val name = directory.path.relativize(entry.path).toString.replace('\\', '/')
+              if rejected(name) then Left(PluginPublishFault.Entry(name))
+              else if histos.pack.ClassJar.semanticdb(name) then Right(acc)
+              else Right(acc :+ EntryBytes(name, Chunk.fromArray(Files.readAllBytes(entry.path))))
+      yield found
 
   private def readNamed(files: List[(String, Path)]): IO[PluginPublishFault, List[EntryBytes]] =
     ZIO.foreach(files): (name, path) =>

@@ -70,11 +70,11 @@ object PluginPublicationTransactionSpec extends HistosSpec:
       ProductFixture.use: fixture =>
         for
           _           <- fixture.produce("old")
-          beforePaths <- PluginProductFiles.paths(fixture.root.resolve(".histos/products"))
+          beforePaths <- PluginProductFiles.paths(fixture.root, fixture.root.resolve(".histos/products"))
           failing     <- PluginProducts.make(ProductPublication(ZIO.fail(ProductError.Changed)))
           failed      <- fixture.copy(products = failing).produce("new").either
           after       <- complete(fixture)
-          afterPaths  <- PluginProductFiles.paths(fixture.root.resolve(".histos/products"))
+          afterPaths  <- PluginProductFiles.paths(fixture.root, fixture.root.resolve(".histos/products"))
         yield assertTrue(
           failed == Left(ProductError.Changed),
           after == List.fill(4)("old"),
@@ -85,7 +85,7 @@ object PluginPublicationTransactionSpec extends HistosSpec:
       ProductFixture.use: fixture =>
         for
           _          <- fixture.produce("old")
-          before     <- PluginProductFiles.paths(fixture.root.resolve(".histos/products"))
+          before     <- PluginProductFiles.paths(fixture.root, fixture.root.resolve(".histos/products"))
           reached    <- Promise.make[Nothing, Unit]
           hold       <- Promise.make[Nothing, Unit]
           publishing <- PluginProducts.make(ProductPublication(reached.succeed(()) *> hold.await))
@@ -93,7 +93,7 @@ object PluginPublicationTransactionSpec extends HistosSpec:
           _          <- reached.await
           result     <- fiber.interrupt
           after      <- complete(fixture)
-          paths      <- PluginProductFiles.paths(fixture.root.resolve(".histos/products"))
+          paths      <- PluginProductFiles.paths(fixture.root, fixture.root.resolve(".histos/products"))
         yield assertTrue(result.isInterrupted, after == List.fill(4)("old"), before.toSet == paths.toSet)
     },
     test("leased readers keep one complete tree during promotion and fresh public reads follow the new pointer") {
@@ -181,7 +181,7 @@ object PluginPublicationTransactionSpec extends HistosSpec:
 
   private def staging(fixture: ProductFixture): IO[ProductError, List[java.nio.file.Path]] =
     PluginProductFiles
-      .paths(fixture.root.resolve(".histos/products"))
+      .paths(fixture.root, fixture.root.resolve(".histos/products"))
       .map(_.filter(path => Option(path.getFileName).exists(_.toString.startsWith(".stage-"))))
 
   def spec = tests

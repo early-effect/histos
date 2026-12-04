@@ -7,7 +7,8 @@ import histos.jdk.{Sha256, Sha256Digest}
 import histos.resolve.LockedTools
 import histos.pack.MainClass
 import histos.process.{ChildClasspath, ChildProcess, ChildRequest}
-import histos.workspace.Workspace
+import histos.workspace.{IoFailure, IoFault, ManagedRoots, Workspace}
+import histos.workspace.ManagedRoots.Origin
 import histos.zinc.{
   CompileError,
   CompileOutput,
@@ -24,8 +25,6 @@ import java.nio.file.{Files, Path}
 import java.util.zip.ZipFile
 
 import scala.util.Try
-import scala.jdk.CollectionConverters.*
-
 import zio.{Chunk, IO, ZIO}
 
 object NativeKey:
@@ -255,17 +254,24 @@ object NativeLink:
   /** Ordered physical inputs include NIR, helper bodies, jars and declared resource bytes, not just ABI metadata. */
   private[histos] def inputDigests(classpath: List[Path]): IO[NativeError, List[Sha256]] =
     ZIO.foreach(classpath): path =>
-      val checked = ZIO.attemptBlocking:
-        if Files.isSymbolicLink(path) then Some(path)
-        else if Files.isDirectory(path) then
-          val walk = Files.walk(path)
-          try walk.iterator().asScala.find(Files.isSymbolicLink(_))
-          finally walk.close()
-        else None
+      val checked = ZIO
+        .attemptBlocking:
+          if Files.isSymbolicLink(path) then Right(Some(path))
+          else if Files.isDirectory(path) then
+            ManagedRoots
+              .directory(Origin.Classpath, path)
+              .flatMap: managed =>
+                managed
+                  .walkEntries()
+                  .map: entries =>
+                    entries
+                      .find(_.attributes.isSymbolicLink)
+                      .map(entry => path.resolve(managed.path.relativize(entry.path)))
+          else Right(None)
+        .mapError(_ => IoFailure(path, IoFault.Walk))
+        .flatMap(ZIO.fromEither)
       checked
-        .mapError(_ =>
-          NativeError.Compile(CompileError.Io(histos.workspace.IoFailure(path, histos.workspace.IoFault.Walk)))
-        )
+        .mapError(error => NativeError.Compile(CompileError.Io(error)))
         .flatMap:
           case Some(link) => ZIO.fail(NativeError.InputLink(link))
           case None       => histos.zinc.CellCapture.implementation(path).mapError(NativeError.Compile(_))

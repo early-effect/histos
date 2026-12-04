@@ -40,13 +40,14 @@ import zio.cli.{
 object Grammar:
   private enum Wire:
     case Version, Graph, Mcp, Bsp, Server, Portal, CachePath, CacheList, Reload, Reboot, Stop, ToolchainClient
+    case Verify(job: Option[String])
     case Cancel(id: String)
     case New(name: String, bare: Boolean, yes: Boolean, branch: Option[String])
     case Init(bare: Boolean, yes: Boolean, from: Option[String], branch: Option[String])
     case Run(name: String, platform: Option[String])
     case Test(tokens: List[String])
     case Coverage(projects: List[String], floors: histos.FloorInput)
-    case Affected(base: String)
+    case Affected(base: Option[String])
     case Compile(projects: List[String])
     case Clean(tokens: List[String])
     case Assembly(modules: List[String])
@@ -122,7 +123,7 @@ object Grammar:
           ),
         )
     }
-  private val affected   = CliCommand("affected", Options.text("base")).map(Wire.Affected(_))
+  private val affected   = CliCommand("affected", Options.text("base").optional).map(Wire.Affected(_))
   private val compile    = CliCommand("compile", Args.text("project").*).map(names => Wire.Compile(names.toList))
   private val cleanBuild = CliCommand("clean", Args.text("token").*).map(tokens => Wire.Clean(tokens.toList))
   private val assembly   =
@@ -197,7 +198,8 @@ object Grammar:
       case _            => Right(WorkflowAction.Check)
   private val workflow =
     CliCommand("workflow", workflowAction).map(Wire.Workflow(_))
-  private val fmt =
+  private val projectVerify = CliCommand("verify", Options.text("job").optional).map(Wire.Verify(_))
+  private val fmt           =
     CliCommand("fmt", Options.boolean("check") ++ Options.boolean("file"), Args.text("target").*).map {
       case ((check, files), args) => Wire.Fmt(check, files, args.toList)
     }
@@ -275,7 +277,7 @@ object Grammar:
     previewCompile | previewTest | previewPublish | previewClean | previewRun
   )
   private val commands =
-    version | graph | run | test | coverage | affected | compile | fresh | init | cleanBuild | assembly | publish | mcp | bsp | server | portal | cache | resolve | workflow | fmt | reload | reboot | stop | cancel | observe | doctor | deps | setup | bump | preview | toolchainClient | helpCmd
+    version | graph | run | test | coverage | affected | compile | fresh | init | cleanBuild | assembly | publish | mcp | bsp | server | portal | cache | resolve | workflow | projectVerify | fmt | reload | reboot | stop | cancel | observe | doctor | deps | setup | bump | preview | toolchainClient | helpCmd
   private val root = CliCommand("histos").subcommands(commands)
 
   /** The root commands. Each one's word is in `CommandName.reserved`, so no plugin command can take it. */
@@ -489,8 +491,14 @@ object Grammar:
         ZIO.fromEither(forgotten(target)).map(Command.CacheForget(_))
       case Wire.CacheVerify(projects) =>
         projectList("cache verify", projects).map(Command.CacheVerify(_))
-      case Wire.Resolve(action)         => ZIO.succeed(Command.Resolve(action))
-      case Wire.Workflow(action)        => ZIO.succeed(Command.Workflow(action))
+      case Wire.Resolve(action)  => ZIO.succeed(Command.Resolve(action))
+      case Wire.Workflow(action) => ZIO.succeed(Command.Workflow(action))
+      case Wire.Verify(job)      =>
+        ZIO
+          .foreach(job)(raw =>
+            ZIO.fromEither(histos.plugin.JobName.from(raw)).mapError(error => CliParseError.Pattern(error.message))
+          )
+          .map(Command.Verify(_))
       case Wire.Fmt(check, files, args) => ZIO.fromEither(fmtOf(check, files, args))
       case Wire.Test(tokens)            =>
         tested(

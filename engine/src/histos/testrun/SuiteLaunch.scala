@@ -9,13 +9,12 @@ import histos.plugin.SourceSet
 import histos.process.{ChildEvent, ChildProcess, ChildRequest, ChildClasspath}
 import histos.resolve.LockedTools
 import histos.toolchain.Runtimes
+import histos.workspace.ManagedRoots
 import histos.zinc.StageRoots
 import histos.{Cell, ClangPin, Dep, JsOptimize, JvmOptions, Module, Platform, SystemProperty, TestProvider, TestStore}
 
 import java.nio.charset.StandardCharsets
-import java.nio.file.{Files, Path}
-
-import scala.jdk.CollectionConverters.*
+import java.nio.file.Path
 
 import zio.{IO, ZIO}
 import zio.stream.ZStream
@@ -35,6 +34,7 @@ private[testrun] object SuiteLaunch:
 
   private enum Launch:
     case Jvm(request: ChildRequest)
+    case Provider(classes: Path, request: Path => ChildRequest)
     case Command(binary: Path, work: Path, environment: Map[String, String])
 
   /** Discovery is restricted to requested Test outputs. Runtime dependencies are never discovery roots. */
@@ -232,19 +232,21 @@ private[testrun] object SuiteLaunch:
                 )
                 scratch  <- TestCompile.fresh(work)
                 patterns <- exact(suites.map(_.name))
-              yield Launch.Jvm(
-                request(
-                  asked.repo,
-                  asked.jdk,
-                  asked.runtimes,
-                  runner,
-                  paths,
-                  ProviderRunner.Main,
-                  scratch,
-                  ProviderNote(provider.framework.value, target.tests.classes, patterns, asked.filter).environment,
-                  provider.properties,
-                  owner.jvmOptions,
-                )
+              yield Launch.Provider(
+                target.tests.classes,
+                inventory =>
+                  request(
+                    asked.repo,
+                    asked.jdk,
+                    asked.runtimes,
+                    runner,
+                    paths,
+                    ProviderRunner.Main,
+                    scratch,
+                    ProviderNote(provider.framework.value, inventory, patterns, asked.filter).environment,
+                    provider.properties,
+                    owner.jvmOptions,
+                  ),
               )
             case Platform.Js =>
               for
@@ -381,12 +383,20 @@ private[testrun] object SuiteLaunch:
       suites: List[Suite],
       child: Launch,
   ): ZStream[Any, ModuleTestError, TestFeed] =
-    val cells   = suites.map(_.target.cell).distinct
+    val cells                                                         = suites.map(_.target.cell).distinct
+    def childError(error: histos.process.ChildError): ModuleTestError =
+      ModuleTestError.Process(owner.module, owner.version, error)
     val process = child match
-      case Launch.Jvm(request)                       => ChildProcess.events(request)
-      case Launch.Command(binary, work, environment) => ChildProcess.command(List(binary.toString), work, environment)
+      case Launch.Jvm(request)               => ChildProcess.events(request).mapError(childError)
+      case Launch.Provider(classes, request) =>
+        ZStream.unwrapScoped:
+          ProviderRunner
+            .inventory(classes)
+            .mapError(error => ModuleTestError.Stamp(StampError.Io(error)))
+            .map(inventory => ChildProcess.events(request(inventory)).mapError(childError))
+      case Launch.Command(binary, work, environment) =>
+        ChildProcess.command(List(binary.toString), work, environment).mapError(childError)
     val events = process
-      .mapError(ModuleTestError.Process(owner.module, owner.version, _))
       .flatMap:
         case ChildEvent.Out(text)    => ZStream.succeed(TestFeed.Out(owner.module, owner.version, owner.platform, text))
         case ChildEvent.Err(text)    => ZStream.succeed(TestFeed.Err(owner.module, owner.version, owner.platform, text))
@@ -554,19 +564,19 @@ private[testrun] object SuiteLaunch:
     ZIO.foreach(names.distinct)(name => ZIO.fromEither(SuitePattern.from(name)).mapError(ModuleTestError.Pattern(_)))
 
   private def irNames(root: Path): IO[ModuleTestError, List[String]] =
-    ZIO
-      .attemptBlocking:
-        val walk = Files.walk(root)
-        try
-          walk.iterator.asScala
-            .filter(Files.isRegularFile(_))
-            .flatMap: path =>
-              val name = root.relativize(path).toString.replace('\\', '/')
-              if name.endsWith(".sjsir") then Some(name.stripSuffix(".sjsir").replace('/', '.').stripSuffix("$"))
-              else None
-            .toList
-            .distinct
-        finally walk.close()
+    ManagedRoots
+      .directoryIO(ManagedRoots.Origin.BuildProducts, root)
+      .flatMap: directory =>
+        directory
+          .walk()
+          .map: entries =>
+            entries
+              .filter(_.attributes.isRegularFile)
+              .flatMap: entry =>
+                val name = directory.path.relativize(entry.path).toString.replace('\\', '/')
+                if name.endsWith(".sjsir") then Some(name.stripSuffix(".sjsir").replace('/', '.').stripSuffix("$"))
+                else None
+              .distinct
       .mapError(_ => ModuleTestError.Root(root))
 
   private def replacedInterface(path: Path): Boolean =

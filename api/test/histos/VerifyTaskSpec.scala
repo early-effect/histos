@@ -30,16 +30,49 @@ import zio.ZIO
 import zio.test.*
 
 object VerifyTaskSpec extends HistosSpec:
-  private val host = VerifyRun.BuiltIn(TaskName("host"))
+  private val host: VerifyRun.BuiltIn = VerifyRun.BuiltIn(TaskName("host"))
 
   private val api = module("api", Jvm)(scala"3.10.1")
 
   def spec = suite("verify tasks")(
-    test("a build that does not ask has no verify task") {
-      val built = Projects(api)
+    test("the defaults follow the catalog and doc check independently") {
+      import VerifyCheck.*
+      val catalog = ships(Ship("libs").next(0, 1, 0)(api))
+      val base    = List(VerifyCheck.SupplyChain, Workflow)
       assertTrue(
-        built.map(_.verify) == Right(Nil),
-        built.map(graph => JobCheck.generated(graph).contains(JobName("publish"))) == Right(false),
+        Projects(api).map(_.verifyChecks) == Right(base),
+        Projects.docCheck(api).map(_.verifyChecks) == Right(base :+ Scaladoc),
+        Projects(catalog, api).map(_.verifyChecks) == Right(
+          List(VerifyCheck.SupplyChain, Versions, Workflow, SemverCheck)
+        ),
+        Projects
+          .docCheck(catalog, api)
+          .map(g => g.verifyChecks.collect { case check: VerifyCheck => check.name(g).value }) ==
+          Right(List("supply-chain", "versions", "workflow", "semver-check", "scaladoc")),
+      )
+    },
+    test("inline tasks append in order, omit selected defaults, and do not add jobs") {
+      val first  = VerifyTask.InProcess(JobName("workflow"), host)
+      val second = VerifyTask.InProcess(JobName("test"), VerifyRun.Tests(TestSelection()))
+      val built  = Projects.withoutVerify(VerifyCheck.Workflow).verify(first).verify(second)(api)
+      assertTrue(
+        built.map(_.verifyChecks) == Right(List(VerifyCheck.SupplyChain, first, second)),
+        built.map(g => JobCheck.generated(g).contains(first.name)) == Right(false),
+        Projects.verify(first)(api).left.toOption.contains(BuildError.Ci(CiFault.DuplicateVerify(first.name))),
+        Projects.withoutVerify(VerifyCheck.values*)(api).map(_.verifyChecks) == Right(Nil),
+      )
+    },
+    test("the Together full-suite tail covers stock compile and test jobs while keeping contributed affected needs") {
+      val test     = VerifyTask.InProcess(JobName("test"), VerifyRun.Tests(TestSelection()))
+      val task     = TaskJob(JobName("report"), TaskName("pack"), needs = List(JobName("affected")))
+      val together = Projects.scalafmt.verify(test).projectTasksIn(TaskProjection.Together)
+      val stock    = together(api)
+      val plugin   = together(Uses(List(registered(task).plugin)), api)
+      val kept     = Set(JobName("verify"), JobName("dependency-snapshot"))
+      assertTrue(
+        stock.flatMap(ProjectTaskPlan(_)).exists(_.tasks.map(_.id.value) == List("supply-chain", "workflow", "test")),
+        stock.map(JobCheck.generated) == Right(kept),
+        plugin.map(JobCheck.generated) == Right(kept + JobName("affected")),
       )
     },
     test("verify appends a task and does not add a publish job") {
@@ -68,7 +101,7 @@ object VerifyTaskSpec extends HistosSpec:
       val built = Projects.verify(VerifyTask(JobName("test"), host))(api)
       assertTrue(built == Left(BuildError.Ci(CiFault.VerifyJobTaken(JobName("test")))))
     },
-    test("neither a verify nor a contributed job can reuse the configured supply ID") {
+    test("stock task IDs are unique, while plugin job names have their own namespace") {
       val name   = JobName("security-check")
       val supply = SupplyChain(checkName = name)
       val verify = Projects.testLog.supplyChain(supply).verify(VerifyTask(name, host))(api)
@@ -76,62 +109,68 @@ object VerifyTaskSpec extends HistosSpec:
         .supplyChain(supply)(api)
         .flatMap: graph =>
           JobCheck.arrange(graph.withPlugins(List(registered(TaskJob(name, TaskName("pack"))))))
-      assertTrue(
-        verify == Left(BuildError.Ci(CiFault.VerifyJobTaken(name))),
-        plugin == Left(BuildError.Ci(CiFault.RenderedJob(name))),
-      )
+      assertTrue(verify == Left(BuildError.Ci(CiFault.DuplicateVerify(name))), plugin.isRight)
     },
-    test("the supply ID cannot take the ID of a stock job that is emitted") {
-      val library       = ships(Ship("libs").next(0, 1, 0)(api))
-      val workflow      = JobName("workflow")
-      val versions      = JobName("versions")
-      val compatibility = JobName("compatibility")
-      val snapshot      = JobName("record-deps")
-      val cases         = List(
-        workflow      -> Projects.testLog.supplyChain(SupplyChain(checkName = workflow))(api),
-        versions      -> Projects.testLog.supplyChain(SupplyChain(checkName = versions))(library, api),
-        compatibility -> Projects.testLog.supplyChain(SupplyChain(checkName = compatibility))(library, api),
-        snapshot      -> Projects.testLog.supplyChain(
-          SupplyChain(checkName = snapshot, snapshot = Snapshot.OnPushToDefault(snapshot))
-        )(api),
-      )
-      assertTrue(cases.forall((name, built) => built == Left(BuildError.Ci(CiFault.RenderedJob(name)))))
-    },
-    test("the supply ID can use names of stock jobs that are not emitted") {
-      val absent = List(
-        JobName("versions"),
-        JobName("compatibility"),
-        JobName("compile"),
-        JobName("format"),
-        JobName("dependency-snapshot"),
-      )
-      val suite = Projects.testLog.supplyChain(SupplyChain(checkName = JobName("test")))(api.lane(TestLane.Verify))
+    test("project tasks share one plan for together, split, and mixed projections") {
+      val first      = ProjectTaskId.named("first")
+      val second     = ProjectTaskId.named("second")
+      val third      = ProjectTaskId.named("third")
+      val action     = ProjectAction.Check(host)
+      val configured = Projects
+        .withoutVerify(VerifyCheck.values*)
+        .projectTask(ProjectTask(second, action, List(ProjectNeed(first, Some(TaskHandoff.Receipt)))))
+        .projectTask(ProjectTask(first, action))
+        .projectTask(ProjectTask(third, action, List(ProjectNeed(second, Some(TaskHandoff.Receipt)))))
+      val together = configured(api).flatMap(ProjectTaskPlan(_))
+      val split    = configured.projectTasksIn(TaskProjection.Split)(api).flatMap(ProjectTaskPlan(_))
+      val mixed    = configured
+        .projectTasksIn(TaskProjection.Mixed(List(TaskGroup(JobName("build-checks"), List(first, second)))))(api)
+        .flatMap(ProjectTaskPlan(_))
       assertTrue(
-        absent.forall(name =>
-          Projects.testLog.supplyChain(SupplyChain(checkName = name, snapshot = Snapshot.Off))().isRight
+        together.exists(p => p.together && p.tasks.map(_.id) == List(first, second, third) && p.transfers.isEmpty),
+        split.exists(p =>
+          p.jobs.map(_.name.value) == List("verify-first", "verify-second", "verify-third") && p.transfers.size == 2
         ),
-        suite.isRight,
+        mixed.exists(p =>
+          p.jobs.map(_.tasks.map(_.id)) == List(List(first, second), List(third)) &&
+            p.jobs.last.needs == List(JobName("build-checks")) && p.transfers.size == 1
+        ),
       )
     },
-    test("only an automatic Pages deploy collides with a supply job named pages in CI") {
-      val pages                         = JobName("pages")
-      val built                         = Projects.testLog.supplyChain(SupplyChain(checkName = pages))(api)
-      def arrange(publish: SitePublish) = built.flatMap: graph =>
-        val site = SiteJob(JobName("docs"), TaskName("pack"), Site(RepoPath("target/site"), publish))
-        JobCheck.arrange(graph.withPlugins(List(registered(site))))
+    test("missing declarations, task cycles, and cycles introduced by grouping are rejected") {
+      val a      = ProjectTaskId.named("a")
+      val b      = ProjectTaskId.named("b")
+      val c      = ProjectTaskId.named("c")
+      val off    = Projects.withoutVerify(VerifyCheck.values*)
+      val check  = ProjectAction.Check(host)
+      val first  = ProjectTask(a, check)
+      val second = ProjectTask(b, check, List(ProjectNeed(a, Some(TaskHandoff.Receipt))))
+      val third  = ProjectTask(c, check, List(ProjectNeed(b, Some(TaskHandoff.Receipt))))
+      val ready  = off.projectTask(first).projectTask(second).projectTask(third)
+      val badCut = off
+        .projectTasksIn(TaskProjection.Split)
+        .projectTask(first)
+        .projectTask(second.copy(needs = List(ProjectNeed(a))))(api)
+      val cycle        = off.projectTask(first.copy(needs = List(ProjectNeed(b)))).projectTask(second)(api)
+      val groupedCycle = ready.projectTasksIn(TaskProjection.Mixed(List(TaskGroup(JobName("cycle"), List(a, c)))))(api)
+      val disabled     = off.projectTask(first.copy(needs = List(ProjectNeed(ProjectTaskId.named("workflow")))))(api)
+      val duplicate = ready.projectTasksIn(TaskProjection.Mixed(List(TaskGroup(JobName("duplicate"), List(a, a)))))(api)
       assertTrue(
-        arrange(SitePublish.Automatic) == Left(BuildError.Ci(CiFault.RenderedJob(pages))),
-        arrange(SitePublish.Manual).isRight,
+        badCut.left.toOption.exists(_.message.contains("declare a receipt or product handoff")),
+        cycle.left.toOption.exists(_.message.contains("task dependency cycle")),
+        groupedCycle.left.toOption.exists(_.message.contains("verify job dependency cycle")),
+        disabled.left.toOption.exists(_.message.contains("unknown or disabled task workflow")),
+        duplicate.left.toOption.exists(_.message.contains("assigned to multiple verify groups")),
       )
     },
     test("stock job collisions are checked before collapsing IDs and ignore case") {
       val snapshot  = JobName("compile")
-      val supply    = JobName("Workflow")
+      val verify    = JobName("Verify")
       val collision = Projects.testLog.supplyChain(SupplyChain(snapshot = Snapshot.OnPushToDefault(snapshot)))(api)
-      val alias     = Projects.testLog.supplyChain(SupplyChain(checkName = supply))(api)
+      val alias     = Projects.testLog.supplyChain(SupplyChain(snapshot = Snapshot.OnPushToDefault(verify)))(api)
       assertTrue(
         collision.left.toOption.contains(BuildError.Ci(CiFault.RenderedJob(snapshot))),
-        alias.left.toOption.contains(BuildError.Ci(CiFault.RenderedJob(supply))),
+        alias.left.toOption.contains(BuildError.Ci(CiFault.RenderedJob(verify))),
       )
     },
     test("a plugin gate named pages conflicts with automatic deploy but not with the manual file") {
@@ -158,7 +197,8 @@ object VerifyTaskSpec extends HistosSpec:
     },
     test("only jobs in the same rendered file can satisfy needs") {
       val supply     = JobName("security-check")
-      val first      = TaskJob(JobName("prepare"), TaskName("pack"), trigger = Trigger.Dispatch, needs = List(supply))
+      val verify     = JobName("verify")
+      val first      = TaskJob(JobName("prepare"), TaskName("pack"), trigger = Trigger.Dispatch, needs = List(verify))
       val alias      = JobName("Prepare")
       val serial     = TaskJob(JobName("serial"), first.task, needs = List(alias))
       val cron       = TaskJob.nightly(JobName("nightly"), first.task, Cron("0 6 * * 1"))
@@ -167,13 +207,13 @@ object VerifyTaskSpec extends HistosSpec:
       def arrange(jobs: TaskJob*) = configured(Uses(List(registered(jobs*).plugin)), api)
       val allowed                 = arrange(first, serial, cron.copy(name = first.name))
       val duplicate               = arrange(first, serial.copy(needs = List(first.name, alias)))
-      val cronNeed                = arrange(cron.copy(needs = List(supply)))
+      val cronNeed                = arrange(cron.copy(needs = List(verify)))
       val splitNeed               = arrange(split.copy(needs = List(first.name)), first)
       val ciNeed                  = arrange(serial.copy(needs = List(cron.name)), cron)
       assertTrue(
         allowed.exists(_.supply.checkName == supply),
         duplicate.left.toOption.contains(BuildError.Ci(CiFault.DuplicateNeed(serial.name, alias))),
-        cronNeed.left.toOption.contains(BuildError.Ci(CiFault.UnknownNeed(cron.name, supply))),
+        cronNeed.left.toOption.contains(BuildError.Ci(CiFault.UnknownNeed(cron.name, verify))),
         splitNeed.left.toOption.contains(BuildError.Ci(CiFault.UnknownNeed(split.name, first.name))),
         ciNeed.left.toOption.contains(BuildError.Ci(CiFault.UnknownNeed(serial.name, cron.name))),
       )

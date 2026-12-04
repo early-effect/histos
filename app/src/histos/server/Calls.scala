@@ -234,13 +234,27 @@ object Calls:
       launcher: ApiDigest,
       plugins: Option[histos.load.PluginRuntime] = None,
   ): ZIO[Resolve & ContentStore, ServerError, Unit] =
+    publishCheckPrepared(repo, graph, machine, jdk, tokens, scope, say, launcher, plugins, None)
+
+  private[histos] def publishCheckPrepared(
+      repo: Path,
+      graph: ProjectGraph,
+      machine: Machine,
+      jdk: JdkRuntime,
+      tokens: List[String],
+      scope: histos.publish.ProofScope,
+      say: Say,
+      launcher: ApiDigest,
+      plugins: Option[histos.load.PluginRuntime],
+      prepared: Option[histos.build.BuildRuntime],
+  ): ZIO[Resolve & ContentStore, ServerError, Unit] =
     layout(say, graph) *>
       CompileConsole.open(repo, graph.moduleColumn).flatMap { console =>
         reported(
           repo,
           say,
           console,
-          histos.publish.PublishRun.check(
+          histos.publish.PublishRun.checkPrepared(
             repo,
             graph,
             tokens,
@@ -251,6 +265,7 @@ object Calls:
             feed => speak(say, console, feed).ignore,
             hear(say),
             plugins,
+            prepared,
           ),
         )
       }
@@ -593,6 +608,20 @@ object Calls:
       caller: Option[histos.plugin.InvocationContext] = None,
       events: histos.plugin.PluginEvents.Invocation = histos.plugin.PluginEvents.closedInvocation,
   ): ZIO[Resolve & histos.load.Loader & ContentStore & histos.resolve.ResolutionService, ServerError, Unit] =
+    taskPrepared(repo, graph, plugins, machine, id, args, say, caller, events, None)
+
+  private[histos] def taskPrepared(
+      repo: Path,
+      graph: ProjectGraph,
+      plugins: PluginRuntime,
+      machine: Machine,
+      id: String,
+      args: PluginArgs,
+      say: Say,
+      caller: Option[histos.plugin.InvocationContext],
+      events: histos.plugin.PluginEvents.Invocation,
+      prepared: Option[histos.build.BuildRuntime],
+  ): ZIO[Resolve & histos.load.Loader & ContentStore & histos.resolve.ResolutionService, ServerError, Unit] =
     TaskId.from(id) match
       case Left(error)                             => fault(say, BuildFault.Task(error))
       case Right(found) if found == TaskId.Inspect =>
@@ -611,7 +640,7 @@ object Calls:
         if args != PluginArgs.empty then reject(say, Rejection.TaskArguments(found.value))
         else
           histos.doc.DocTask
-            .fromRepo(graph, repo, machine, plugins)
+            .fromRepo(graph, repo, machine, plugins, prepared)
             .foldZIO(
               error => fault(say, BuildFault.Task(error)),
               result => told(say, result.render) *> ok(say),
@@ -730,17 +759,7 @@ object Calls:
             )
           yield updated
         case ResolveAction.Check =>
-          for
-            built <- generation(_.load(repo, apiJar))
-            requests = pluginRequests(built.graph)
-            text <- Resolve.check(
-              repo,
-              built.graph,
-              BuildResolvers(built.graph.resolvers),
-              native,
-            )
-            _ <- Resolve.checkPlugins(repo, requests, BuildResolvers(built.graph.resolvers))
-          yield text
+          generation(_.load(repo, apiJar)).flatMap(built => checkLock(repo, built.graph, native))
         case ResolveAction.Verify =>
           for
             built <- generation(_.load(repo, apiJar))
@@ -760,6 +779,14 @@ object Calls:
           Resolve
             .readLock(repo)
             .map(lock => DependencyLock.withEvictions(text, lock))
+
+  private[histos] def checkLock(
+      repo: Path,
+      graph: ProjectGraph,
+      native: histos.native.NativeOrigin,
+  ): ZIO[Resolve, ResolveError, String] =
+    val resolvers = BuildResolvers(graph.resolvers)
+    Resolve.check(repo, graph, resolvers, native).tap(_ => Resolve.checkPlugins(repo, pluginRequests(graph), resolvers))
 
   private def refreshContext(caller: Option[InvocationContext], selectors: List[ProjectName]): InvocationContext =
     val command = CommandIdentity.Refresh(selectors)
@@ -1437,6 +1464,25 @@ object Calls:
     ServerError,
     Unit,
   ] =
+    testPrepared(repo, graph, selection, patterns, mode, filter, jdk, machine, say, plugins, None)
+
+  private[histos] def testPrepared(
+      repo: Path,
+      graph: ProjectGraph,
+      selection: histos.TestSelection,
+      patterns: List[SuitePattern],
+      mode: TestMode,
+      filter: TestFilter,
+      jdk: JdkRuntime,
+      machine: Machine,
+      say: Say,
+      plugins: histos.load.PluginRuntime,
+      prepared: Option[histos.build.BuildRuntime],
+  ): ZIO[
+    Resolve & ContentStore & histos.zinc.Compilers & histos.zinc.CompileMemo & histos.resolve.ResolutionService,
+    ServerError,
+    Unit,
+  ] =
     opened(say) { remote =>
       layout(say, graph) *>
         CompileConsole.open(repo, graph.moduleColumn).flatMap { console =>
@@ -1461,8 +1507,11 @@ object Calls:
                       runtimes <- Runtimes.read(machine, graph.runnerTools.nodePath)
                       _        <- zio.stream.ZStream
                         .unwrapScoped(
-                          histos.build.BuildRuntime
-                            .open(Some(plugins), parallelism = Parallelism.of(graph.parallelism))
+                          prepared
+                            .fold(
+                              histos.build.BuildRuntime
+                                .open(Some(plugins), parallelism = Parallelism.of(graph.parallelism))
+                            )(ZIO.succeed(_))
                             .map(runtime =>
                               runtime.tests(
                                 TestRun(

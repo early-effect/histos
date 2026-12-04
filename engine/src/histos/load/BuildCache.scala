@@ -4,17 +4,15 @@ import histos.cache.ContentStore
 import histos.jdk.Sha256Digest
 import histos.plugin.BootstrapError
 import histos.schedule.{Digest, RemoteCache}
-import histos.workspace.{IoFailure, IoFault, Workspace}
+import histos.workspace.{IoFailure, IoFault, ManagedRoots, Workspace}
 import histos.zinc.{CompilerStarts, Compilers}
 import histos.ScalacFlags
 
 import java.io.{ByteArrayInputStream, ByteArrayOutputStream}
-import java.nio.file.{Files, Path, StandardCopyOption}
+import java.nio.file.{Files, LinkOption, Path, StandardCopyOption}
 import java.util.zip.{ZipEntry, ZipInputStream, ZipOutputStream}
 
-import scala.jdk.CollectionConverters.*
-
-import zio.{Chunk, Clock, Ref, Scope, ZIO, ZLayer}
+import zio.{Chunk, Clock, Scope, ZIO, ZLayer}
 
 /** Content-addressed build-file compile. A repeated key unpacks and does not start the compiler. */
 private[histos] object BuildCache:
@@ -47,25 +45,11 @@ private[histos] object BuildCache:
   def durable: ZLayer[Any, Nothing, Env] =
     ZLayer.scopedEnvironment[Any](
       for
-        base <- home
+        base <- histos.server.SocketPath.home
         root <- ZIO.attemptBlocking(Files.createDirectories(base.resolve("build-cache"))).orDie
         env  <- at(root).build
       yield env
     )
-
-  /** `HISTOS_HOME`, or `.histos` under the user home. */
-  private def home: zio.UIO[Path] =
-    zio.System
-      .env("HISTOS_HOME")
-      .orElseSucceed(None)
-      .flatMap:
-        case Some(dir) if dir.trim.nonEmpty => ZIO.succeed(Path.of(dir.trim))
-        case _                              =>
-          zio.System
-            .property("user.home")
-            .orElseSucceed(None)
-            .map: user =>
-              Path.of(user.getOrElse("."), ".histos")
 
   def compile(
       sources: List[Path],
@@ -122,31 +106,34 @@ private[histos] object BuildCache:
       flags: ScalacFlags,
   ): ZIO[Any, LoadError, String] =
     for
-      files <- ZIO.foreach(sources)(hashFile)
-      jars  <- ZIO.foreach(classpath)(hashFile)
+      files <- ZIO.foreach(sources)(hashFile(ManagedRoots.Origin.ProjectInputs, _))
+      jars  <- ZIO.foreach(classpath)(hashFile(ManagedRoots.Origin.Classpath, _))
       lines = files ++ jars ++ List(s"flags:${flags.canonical}", s"extra:$extra")
     yield Sha256Digest
       .of(Chunk.fromArray(lines.mkString("\n").getBytes(java.nio.charset.StandardCharsets.UTF_8)))
       .value
 
-  private def hashFile(path: Path): ZIO[Any, LoadError, String] =
+  private def hashFile(origin: ManagedRoots.Origin, path: Path): ZIO[Any, LoadError, String] =
     ZIO
-      .attemptBlocking(hashNow(path))
+      .attemptBlocking(hashNow(origin, path))
       .mapError(_ => LoadError.Io(IoFailure(path, IoFault.Read)))
+      .flatMap(result => ZIO.fromEither(result.left.map(LoadError.Io(_))))
 
-  private def hashNow(path: Path): String =
-    if Files.isDirectory(path) then
-      val walk = Files.walk(path)
-      try
-        val lines = walk.iterator.asScala.toList
-          .filter(Files.isRegularFile(_))
-          .sortBy(_.toString)
-          .map: file =>
-            val name = path.relativize(file).toString.replace('\\', '/')
-            s"$name:${Sha256Digest.of(Chunk.fromArray(Files.readAllBytes(file))).value}"
+  private def hashNow(origin: ManagedRoots.Origin, path: Path): Either[IoFailure, String] =
+    if Files.isDirectory(path, LinkOption.NOFOLLOW_LINKS) then
+      for
+        directory <- ManagedRoots.directory(origin, path)
+        entries   <- directory.walkEntries()
+      yield
+        val lines = entries
+          .filter(_.attributes.isRegularFile)
+          .sortBy(_.path.toString)
+          .map: entry =>
+            val name = directory.path.relativize(entry.path).toString.replace('\\', '/')
+            s"$name:${Sha256Digest.of(Chunk.fromArray(Files.readAllBytes(entry.path))).value}"
         Sha256Digest.of(Chunk.fromArray(lines.mkString("\n").getBytes(java.nio.charset.StandardCharsets.UTF_8))).value
-      finally walk.close()
-    else Sha256Digest.of(Chunk.fromArray(Files.readAllBytes(path))).value
+    else if Files.isSymbolicLink(path) then Left(IoFailure(path, IoFault.Link))
+    else Right(Sha256Digest.of(Chunk.fromArray(Files.readAllBytes(path))).value)
 
   private def storeZip(store: ContentStore, key: String, out: Path): ZIO[Any, LoadError, Unit] =
     for
@@ -156,41 +143,48 @@ private[histos] object BuildCache:
     yield ()
 
   private def zip(root: Path): ZIO[Any, LoadError, Chunk[Byte]] =
-    ZIO
-      .attemptBlocking {
-        val buffer = new ByteArrayOutputStream
-        val zip    = new ZipOutputStream(buffer)
-        if Files.isDirectory(root) then
-          val walk = Files.walk(root)
-          try
-            walk.iterator.asScala.foreach: path =>
-              if Files.isRegularFile(path) then
-                val name = root.relativize(path).toString.replace('\\', '/')
-                if safe(name) then
-                  zip.putNextEntry(new ZipEntry(name))
-                  zip.write(Files.readAllBytes(path))
-                  zip.closeEntry()
-          finally
-            walk.close()
-        zip.close()
-        Chunk.fromArray(buffer.toByteArray)
-      }
-      .mapError(_ => LoadError.Io(IoFailure(root, IoFault.Read)))
+    managedOutput(root).flatMap: directory =>
+      directory
+        .walk()
+        .mapError(LoadError.Io(_))
+        .flatMap: entries =>
+          ZIO
+            .attemptBlocking:
+              val buffer = new ByteArrayOutputStream
+              val zip    = new ZipOutputStream(buffer)
+              try
+                entries
+                  .filter(entry => entry.path != directory.path && entry.attributes.isRegularFile)
+                  .foreach: entry =>
+                    val name = directory.path.relativize(entry.path).toString.replace('\\', '/')
+                    if safe(name) then
+                      zip.putNextEntry(new ZipEntry(name))
+                      zip.write(Files.readAllBytes(entry.path))
+                      zip.closeEntry()
+              finally zip.close()
+              Chunk.fromArray(buffer.toByteArray)
+            .mapError(_ => LoadError.Io(IoFailure(root, IoFault.Read)))
 
   private def unpack(root: Path, bytes: Chunk[Byte]): ZIO[Any, LoadError, Unit] =
-    ZIO
-      .attemptBlocking(unpackNow(root, bytes))
-      .mapError(_ => LoadError.Io(IoFailure(root, IoFault.Write)))
+    managedOutput(root).flatMap: directory =>
+      directory
+        .walk()
+        .mapError(LoadError.Io(_))
+        .flatMap: entries =>
+          ZIO
+            .attemptBlocking:
+              entries.reverseIterator
+                .filter(_.path != directory.path)
+                .foreach(entry => Files.deleteIfExists(entry.path))
+              unpackNow(directory.path, bytes)
+            .mapError(_ => LoadError.Io(IoFailure(root, IoFault.Write)))
 
-  private def unpackNow(root: Path, bytes: Chunk[Byte]): Unit =
-    val base = root.toAbsolutePath.normalize
-    if Files.isDirectory(base) then
-      val walk   = Files.walk(base)
-      val doomed =
-        try walk.iterator.asScala.filterNot(_.toAbsolutePath.normalize == base).toList
-        finally walk.close()
-      doomed.sortBy(_.getNameCount).reverse.foreach(path => Files.deleteIfExists(path))
+  private def managedOutput(root: Path): ZIO[Any, LoadError, ManagedRoots.ManagedPath] =
+    ManagedRoots.directoryIO(ManagedRoots.Origin.BuildProducts, root).mapError(LoadError.Io(_))
+
+  private def unpackNow(base: Path, bytes: Chunk[Byte]): Unit =
     Files.createDirectories(base)
+
     val zip = new ZipInputStream(new ByteArrayInputStream(bytes.toArray))
     try
       var entry = Option(zip.getNextEntry)
@@ -205,6 +199,7 @@ private[histos] object BuildCache:
           zip.closeEntry()
         entry = Option(zip.getNextEntry)
     finally zip.close()
+  end unpackNow
 
   private def safe(name: String): Boolean =
     name.nonEmpty && !name.startsWith("/") && !name.contains("..") && !name.contains('\\')

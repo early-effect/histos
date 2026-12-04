@@ -6,12 +6,11 @@ import histos.plugin.{Digests, PluginCoordinate}
 import histos.process.ProcessTree
 import histos.resolve.{LockDocument, LocatorName, SnapshotLocator, VersionedPin}
 import histos.task.{HostIo, HostProof, HostVerdict, TaskError, TaskResult}
+import histos.workspace.ManagedRoots
 import histos.ProjectName
 
 import java.nio.charset.StandardCharsets
 import java.nio.file.{Files, Path}
-
-import scala.jdk.CollectionConverters.*
 
 import zio.{IO, Scope, UIO, ZIO}
 
@@ -42,7 +41,8 @@ object HostTask:
       client: Path,
   ): ZIO[Scope, HostProof, TaskResult] =
     for
-      root   <- ZIO.acquireRelease(temp)(remove)
+      lease <- ZIO.acquireRelease(temp)(_.deleteTree.ignore)
+      root = lease.path
       _      <- place(root, id)
       _      <- ZIO.acquireRelease(boot(repo, root))(stop)
       record <- awaitServer(root)
@@ -80,20 +80,8 @@ object HostTask:
       .flatMap: ready =>
         if ready then ZIO.unit else ZIO.fail(HostProof.ClientAbsent(path))
 
-  private def temp: IO[HostProof, Path] =
-    ZIO
-      .attemptBlocking(Files.createTempDirectory("histos-host"))
-      .mapError(_ => HostProof.Io(Path.of("histos-host"), HostIo.Write))
-
-  private def remove(root: Path): UIO[Unit] =
-    ZIO.attemptBlocking(delete(root)).ignore
-
-  private def delete(path: Path): Unit =
-    if Files.isDirectory(path) then
-      val listed = Files.list(path)
-      try listed.iterator().asScala.foreach(delete)
-      finally listed.close()
-    if Files.deleteIfExists(path) then () else ()
+  private def temp: IO[HostProof, ManagedRoots.ManagedPath] =
+    ManagedRoots.temporaryDirectory("histos-host").mapError(error => HostProof.Io(error.path, HostIo.Write))
 
   private def place(root: Path, id: String): IO[HostProof, Unit] =
     for

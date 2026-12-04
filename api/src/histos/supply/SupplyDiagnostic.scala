@@ -37,7 +37,7 @@ enum SupplyDiagnostic(
         blindFixes(
           why,
           lines(
-            "This token cannot list Actions secrets. Run doctor in the generated workflow job, which reads secret presence from the workflow, or use a token with the repo scope and collaborator access to this repository."
+            "This token cannot list Actions secrets. Run doctor in the generated verify job, which reads secret presence from the workflow, or use a token with the repo scope and collaborator access to this repository."
           ),
         ),
       )
@@ -119,12 +119,12 @@ enum SupplyDiagnostic(
         Level.Error,
         "the App token step reported nothing",
         "this run did not pass HISTOS_STEP_APP, so the mint cannot be shown.",
-        "The generated workflow and supply-chain jobs pass HISTOS_STEP_APP from the App token step. A job that runs doctor without it cannot show that the token minted.",
+        "The generated verify job pass HISTOS_STEP_APP from the App token step. A job that runs doctor without it cannot show that the token minted.",
         fixes(
           Fix.Steps(
             lines(
               "If a generated job runs doctor without HISTOS_STEP_APP, run ./histos workflow --update and commit the result.",
-              "A laptop run cannot answer this check: only the generated workflow and supply-chain jobs set HISTOS_STEP_APP, from the mint step.",
+              "A laptop run cannot answer this check: only the generated verify job set HISTOS_STEP_APP, from the mint step.",
             )
           )
         ),
@@ -155,7 +155,7 @@ enum SupplyDiagnostic(
         blindFixes(
           why,
           lines(
-            "This token cannot read the default branch rules. Use a token with the repo scope on a repository you can read, or run doctor in the generated workflow job."
+            "This token cannot read the default branch rules. Use a token with the repo scope on a repository you can read, or run doctor in the generated verify job."
           ),
         ),
       )
@@ -504,7 +504,7 @@ private def blindFixes(why: Blind, refused: ::[String]): ::[Fix] =
 
 private def appRefused: ::[String] =
   lines(
-    "This token cannot read the App installation. Run doctor in the generated workflow job, where the mint step answers it.",
+    "This token cannot read the App installation. Run doctor in the generated verify job, where the mint step answers it.",
     "For an organization-owned repository, a token with organization administration read also answers it: gh auth refresh -h github.com -s admin:read:org.",
     "An App installed on selected repositories only cannot be listed by a user token.",
   )

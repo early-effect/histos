@@ -18,9 +18,9 @@ import histos.resolve.{Classpath, DependencyLock, Repository, ResolutionService,
 import histos.schedule.{ActionCache, RemoteCache}
 import histos.suite.HistosSpec
 import histos.toolchain.HostToolRole
-import histos.workspace.{IoFailure, IoFault, Workspace}
+import histos.workspace.{IoFailure, IoFault, ManagedRoots, Workspace}
 import histos.zinc.{CompilerStarts, Compilers}
-import histos.{Dep, HistosBuild, Resolution}
+import histos.{Dep, HistosBuild, ProjectTaskPlan, Resolution}
 
 import java.nio.charset.StandardCharsets
 import java.nio.file.{Files, Path}
@@ -34,12 +34,12 @@ import zio.{Chunk, Ref, Scope, UIO, ZIO, ZLayer, durationInt}
 /** First-load protocol: one loader, core seed, then strategies, then the remaining closure, then main. */
 object PluginBootstrapSpec extends HistosSpec:
   def spec = suite("plugin bootstrap")(
-    test("an empty cache compiles once and a second load does not compile again") {
+    test("bootstrap caches compilation and preserves project tasks when inheriting catalog resolution") {
       hosted { (root, starts) =>
         for
           api    <- apiJar(root.resolve("api.jar"))
           _      <- write(root.resolve("histos.plugins.scala"), emptyCatalog)
-          _      <- write(root.resolve("histos.scala"), plainMain)
+          _      <- write(root.resolve("histos.scala"), verifyMain)
           _      <- prepare(root, api, silent)
           first  <- starts.get
           again  <- prepare(root, api, silent)
@@ -54,7 +54,16 @@ object PluginBootstrapSpec extends HistosSpec:
         val emptyClosure = loaded.provenance match
           case ProvenanceResult.Verified(manifest) :: Nil => manifest.artifacts.isEmpty
           case _                                          => false
-        assertTrue(first > 0, second == first, sameLoader, emptyClosure, loaded.graph.resolution == Resolution.Solve)
+        assertTrue(
+          first > 0,
+          second == first,
+          sameLoader,
+          emptyClosure,
+          loaded.graph.resolution == Resolution.Solve,
+          ProjectTaskPlan(loaded.graph).exists(plan =>
+            plan.foldsSuite(loaded.graph) && plan.tasks.lastOption.exists(_.id.value == "suite")
+          ),
+        )
       }
     },
     test("a frozen miss does not solve") {
@@ -478,6 +487,16 @@ object PluginBootstrapSpec extends HistosSpec:
        |    Projects(app)
        |""".stripMargin
 
+  private val verifyMain: String =
+    """|import histos.*
+       |
+       |object build extends HistosBuild:
+       |  def graph =
+       |    val app = module("app", Jvm)(scala"3.10.1")
+       |    Projects.projectTasksIn(TaskProjection.Together)
+       |      .projectTask(ProjectTask(ProjectTaskId.named("suite"), ProjectAction.Check(VerifyRun.Tests(TestSelection()))))(app)
+       |""".stripMargin
+
   private val lockedMain: String =
     """|import histos.*
        |
@@ -721,7 +740,7 @@ object PluginBootstrapSpec extends HistosSpec:
       else
         Files.createDirectories(destination.getParent)
         val out  = new ZipOutputStream(Files.newOutputStream(destination))
-        val walk = Files.walk(located)
+        val walk = ManagedRoots.walkDirectory(ManagedRoots.Origin.Fixture, located)
         try
           walk.iterator.asScala.foreach { path =>
             if Files.isRegularFile(path) then
@@ -788,7 +807,7 @@ object PluginBootstrapSpec extends HistosSpec:
       jar <- ZIO.attemptBlocking {
         val zip = new ZipOutputStream(Files.newOutputStream(path))
         try
-          val walk = Files.walk(classes)
+          val walk = ManagedRoots.walkDirectory(ManagedRoots.Origin.Fixture, classes)
           try
             walk.iterator.asScala.foreach: file =>
               if Files.isRegularFile(file) then

@@ -91,7 +91,9 @@ object JsProducts:
           case None       =>
             for
               _ <- ZIO.foreachDiscard(observer)(notify =>
-                JsBridge.ready(JsPhase.Captured, scratch.resolve("js.result"), scratch.resolve("out")).flatMap(notify)
+                JsBridge
+                  .ready(JsPhase.Captured, scratch.resolve("js.result"), scratch.resolve("out"), scratch.toString)
+                  .flatMap(notify)
               )
               host   <- childClasspath(tools.map(_.path))
               linked <- produce(request, inputs.map(_.path), host, scratch, observer)
@@ -135,7 +137,7 @@ object JsProducts:
           host,
           BridgeMain,
           process,
-          environment = temporaryEnvironment(temporary),
+          temporary = Some(temporary),
           arguments = args,
         ),
         result,
@@ -146,10 +148,6 @@ object JsProducts:
       )
       _ <- ZIO.fail(JsLinkError.Bridge).unless(valid)
     yield script
-
-  private[js] def temporaryEnvironment(root: Path): Map[String, String] =
-    val quoted = "\"" + root.toAbsolutePath.normalize.toString.replace("\"", "\"'\"'\"") + "\""
-    Map("JAVA_TOOL_OPTIONS" -> ("-Djava.io.tmpdir=" + quoted))
 
   private[js] def child(
       request: ChildRequest,

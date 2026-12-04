@@ -1,13 +1,14 @@
 package histos.workflow
 
+import histos.build.{ProjectTaskBuild, BuildDag, BuildNode}
 import histos.doctor.Suggest
-import histos.plugin.{CiExtra, CiHeader}
+import histos.plugin.{CiExtra, CiHeader, JobCheck}
 import histos.publish.DistLayout
 import histos.resolve.ArtifactName
 import histos.schedule.{CacheConfig, CacheNamespace}
 import histos.Promote
 import histos.version.Ship
-import histos.workspace.{IoFailure, IoFault}
+import histos.workspace.{IoFailure, IoFault, ManagedRoots}
 import histos.{
   Aggregate,
   Axis,
@@ -16,15 +17,18 @@ import histos.{
   CoverageFloors,
   CoverageJob,
   Formatting,
-  DocCheck,
   FollowUp,
   JobTimeout,
   Module,
   NodeFloor,
   Platform,
   PluginGraphFault,
+  PlannedAction,
+  ProjectAction,
   ProjectGraph,
   ProjectName,
+  ProjectTaskJob,
+  ProjectTaskPlan,
   Publishing,
   Resolution,
   RunnerTools,
@@ -34,8 +38,6 @@ import histos.{
 }
 
 import java.nio.file.{AtomicMoveNotSupportedException, Files, Path, StandardCopyOption}
-
-import scala.jdk.CollectionConverters.*
 
 import zio.{IO, ZIO}
 import zio.json.*
@@ -233,23 +235,39 @@ object Workflow:
       RenderingShip
   ): Either[CiError | BuildError | histos.testrun.TestSelectionError, (String, List[RenderedWorkflow])] =
     for
-      _       <- axes(graph)
-      _       <- limits(graph)
-      _       <- llvmPinned(graph)
-      planned <- JobYaml.render(graph, branch.name)
-      _       <- linkedVerifyTasks(graph)
-      jobs    <- plan(graph, CiEvent.Other)
-      verify  <- graph.verify
-        .foldLeft[Either[histos.testrun.TestSelectionError, List[(VerifyTask, Option[histos.testrun.TestCellPlan])]]](
-          Right(Nil)
-        ): (acc, task) =>
+      _        <- axes(graph)
+      _        <- limits(graph)
+      _        <- llvmPinned(graph)
+      taskPlan <- ProjectTaskPlan(graph)
+      _        <- ProjectTaskBuild.validate(graph, taskPlan)
+      planned  <- JobYaml.render(graph, branch.name)
+      _        <- linkedVerifyTasks(graph)
+      folded = taskPlan.foldsSuite(graph)
+      jobs   <- if folded then Right(Nil) else plan(graph, CiEvent.Other)
+      verify <- taskPlan.jobs.foldLeft[Either[histos.testrun.TestSelectionError, List[String]]](Right(Nil)) {
+        (acc, job) =>
           for
             previous <- acc
-            cells    <- task.run match
-              case VerifyRun.Tests(selection) => histos.testrun.TestCells.plan(graph, selection).map(Some(_))
-              case VerifyRun.BuiltIn(_) | VerifyRun.Plugin(_) | VerifyRun.PluginBeforeTests(_) => Right(None)
-          yield previous :+ (task, cells)
-    yield (document(graph, jobs, planned, branch.name, lock, verify), planned.files)
+            stages   <- verifyTestStages(graph, job)
+          yield previous :+ verifyJob(graph, taskPlan, job, stages, lock)
+      }
+    yield (
+      document(graph, jobs, planned, branch.name, lock, verify ++ aggregateVerify(taskPlan), folded),
+      planned.files,
+    )
+
+  private def verifyTestStages(
+      graph: ProjectGraph,
+      job: ProjectTaskJob,
+  ): Either[histos.testrun.TestSelectionError, List[histos.CompilationStage]] =
+    val tests = job.tasks.collect {
+      case histos.PlannedTask(_, PlannedAction.Declared(ProjectAction.Check(VerifyRun.Tests(selection))), _, _, _) =>
+        selection
+    }
+    tests.foldLeft[Either[histos.testrun.TestSelectionError, List[histos.CompilationStage]]](Right(Nil)) {
+      (acc, test) =>
+        acc.flatMap(stages => histos.testrun.TestCells.plan(graph, test).map(plan => stages ++ plan.compileStageRoots))
+    }
 
   /** Service-backed tasks attach after the build declares its graph. */
   private def linkedVerifyTasks(graph: ProjectGraph): Either[BuildError, Unit] =
@@ -259,6 +277,8 @@ object Workflow:
     graph.verify
       .collectFirst {
         case VerifyTask(_, VerifyRun.PluginBeforeTests(id), _) if !declared.contains(id) =>
+          BuildError.PluginGraph(PluginGraphFault.UnknownPluginTask(id.plugin, id.name))
+        case VerifyTask.InProcess(_, VerifyRun.Plugin(id)) if !declared.contains(id) =>
           BuildError.PluginGraph(PluginGraphFault.UnknownPluginTask(id.plugin, id.name))
       }
       .toLeft(())
@@ -371,29 +391,22 @@ object Workflow:
       planned: JobYaml.Rendered,
       branch: String,
       lock: NpmLock,
-      verification: List[(VerifyTask, Option[histos.testrun.TestCellPlan])],
+      verification: List[String],
+      folded: Boolean,
   )(using RenderingShip): String =
-    val modules = graph.projects.collect { case module: Module => module }
-    val test    = jobs match
+    val test = jobs match
       case Nil => Nil
       case _   => testJob(jobs, graph, lock)
-    val versions =
-      if graph.catalog.ships.nonEmpty then List(versionsJob(graph), compatibilityJob(graph)) else Nil
-    val doc = graph.docCheck match
-      case DocCheck.Off => Nil
-      case DocCheck.On  => List(docJob(graph))
     val coverage = graph.coverage match
       case CoverageJob.Off        => Nil
       case CoverageJob.Ask(asked) => List(coverageJob(graph, asked))
-    val format = graph.formatting match
-      case Formatting.Off         => Nil
-      case Formatting.Scalafmt(_) => List(formatJob(graph))
-    val compile = if compiles(graph) then List(compileJob(graph)) else Nil
-    val seed    = if modules.nonEmpty then List(cacheSeed(jobs, graph)) else Nil
-    val verify  = verification.map((task, cells) => verifyJob(graph, task, cells))
-    val body    =
-      format ++ List(affectedJob(graph)) ++ compile ++ test ++ versions ++ doc ++ coverage ++ verify ++ planned.ci ++
-        seed ++ List(workflowJob(graph)) ++ List(SupplyYaml.supplyChain(graph)) ++ SupplyYaml.snapshot(graph).toList
+    val format   = if !folded && formatJobName(graph).isDefined then List(formatJob(graph)) else Nil
+    val affected = Option.when(!folded || JobCheck.usesAffected(graph))(affectedJob(graph)).toList
+    val compile  = if !folded && compiles(graph) then List(compileJob(graph)) else Nil
+    val seed     = if !folded && compiles(graph) then List(cacheSeed(jobs, graph)) else Nil
+    val body     =
+      format ++ affected ++ compile ++ verification ++ test ++ coverage ++
+        planned.ci ++ seed ++ SupplyYaml.snapshot(graph).toList
     (header(planned.header, graph, branch) ++ body).mkString("\n") + "\n"
 
   /** Dispatch only. No tag, no inputs, no `if`. The publish step sets `HISTOS_SESSION` to `release`, then lists
@@ -823,21 +836,20 @@ object Workflow:
             s"        type: $kind",
           ) ++ input.default.toList.map(value => s"        default: ${quote(value)}")
 
-  /** The test job, and the scaladoc check when a build asks for it. The scaladoc job restores the store because it
-    * compiles, and it does not save: the suite is the writer. It does not wait for the suite. Versions, plugin docs,
-    * deploy, workflow, and release do not restore these. This workflow does not fetch a JDK, so it emits no JDK key.
-    * Node is installed for a JavaScript module, or when Playwright is installed. `setup-node` does not set
-    * `cache: npm`: that key is a package lock, and Chekhov does not read it. The test job runs `npm ci` when it runs a
-    * JavaScript module and the repo root has `package-lock.json`. LLVM is installed for a native module. The runner is
-    * `ubuntu-26.04`, so a miss downloads `LLVM-<revision>-Linux-X64.tar.xz` from the llvm-project release and unpacks
-    * it. A hit does not. The step runs either way: it checks `clang` and puts `bin` on `PATH`. Chekhov reads Playwright
-    * from `~/.cache/chekhov`. An unset `PLAYWRIGHT_BROWSERS_PATH` is `~/.cache/ms-playwright` on this runner. A
-    * Playwright revision installs the browser even when no module is Firefox, because a JVM suite can launch it.
-    * `npm install` and `install firefox` run when that cache misses. The step still runs on a hit, checks the package,
-    * and runs `install-deps`: the runner does not cache system packages with the browsers. Coursier is the Linux
-    * default of `Resolve.coursier` when `COURSIER_CACHE` is unset. `hashFiles` names the build file while the build
-    * resolves, and the pin while it is locked. No step sets `restore-keys`. Every job that runs `./histos` installs
-    * Histos the way the build chose and does not install a JDK or the `cs` binary.
+  /** Job-scoped tools for the selected cells. Verify prepares scaladoc's tools only when requested and shares one
+    * restore of the compile store across all checks. Compile saves that store for its readers. Node is installed for a
+    * JavaScript module, or when Playwright is installed. `setup-node` does not set `cache: npm`: that key is a package
+    * lock, and Chekhov does not read it. The test job runs `npm ci` when it runs a JavaScript module and the repo root
+    * has `package-lock.json`. LLVM is installed for a native module. The runner is `ubuntu-26.04`, so a miss downloads
+    * `LLVM-<revision>-Linux-X64.tar.xz` from the llvm-project release and unpacks it. A hit does not. The step runs
+    * either way: it checks `clang` and puts `bin` on `PATH`. Chekhov reads Playwright from `~/.cache/chekhov`. An unset
+    * `PLAYWRIGHT_BROWSERS_PATH` is `~/.cache/ms-playwright` on this runner. A Playwright revision installs the browser
+    * even when no module is Firefox, because a JVM suite can launch it. `npm install` and `install firefox` run when
+    * that cache misses. The step still runs on a hit, checks the package, and runs `install-deps`: the runner does not
+    * cache system packages with the browsers. Coursier is the Linux default of `Resolve.coursier` when `COURSIER_CACHE`
+    * is unset. `hashFiles` names the build file while the build resolves, and the pin while it is locked. No step sets
+    * `restore-keys`. Every job that runs `./histos` installs Histos the way the build chose and does not install a JDK
+    * or the `cs` binary.
     */
   private def steps(
       tools: RunnerTools,
@@ -846,12 +858,14 @@ object Workflow:
       scope: MatrixScope,
       install: NpmInstall,
   ): List[String] =
+    toolSteps(tools, need, scope, install) ++ coursierStep(resolution)
+
+  private def toolSteps(tools: RunnerTools, need: ToolNeed, scope: MatrixScope, install: NpmInstall): List[String] =
     nodeStep(if need.node then tools.node else None, scope) ++
       npmCi(install) ++
       llvmStep(if need.llvm then tools.llvm else None, scope) ++
       opensslStep(need.openssl, scope) ++
-      playwrightStep(if need.playwright then tools.playwright else None, tools.browsers, scope) ++
-      coursierStep(resolution)
+      playwrightStep(if need.playwright then tools.playwright else None, tools.browsers, scope)
 
   private def npmCi(install: NpmInstall): List[String] =
     install match
@@ -1044,27 +1058,21 @@ object Workflow:
                |exit "$$status"""".stripMargin
         ) ++ cell.toList.map(text => s"        if: $text")
 
-  /** PR base, else the last successful push on this branch, else `all`. A failed ancestor check keeps `all`. */
-  private val diffBase: String =
-    """base=all
-      |if [ "$GITHUB_EVENT_NAME" = "pull_request" ]; then
-      |  base="$PR_BASE"
-      |elif [ "$GITHUB_EVENT_NAME" = "push" ]; then
-      |  last=$(gh api "/repos/${GITHUB_REPOSITORY}/actions/workflows/ci.yml/runs?event=push&status=success&branch=${GITHUB_REF_NAME}&per_page=1" --jq '.workflow_runs[0].head_sha // empty' || true)
-      |  if [ -n "$last" ] && git merge-base --is-ancestor "$last" HEAD; then
-      |    base="$last"
-      |  fi
-      |fi""".stripMargin
+  private val prBaseEnv = "          PR_BASE: ${{ github.event.pull_request.base.sha }}"
+
+  private val diffBaseEnv = List("        env:", SupplyYaml.jobTokenEnv, prBaseEnv)
 
   private def affectedJob(graph: ProjectGraph)(using RenderingShip): String =
     val script = runScript(
-      diffBase + "\n" +
-        """modules=$(./histos affected --base "$base" || echo '["all"]')
-          |echo "modules=$modules" >> "$GITHUB_OUTPUT"""".stripMargin
+      """modules=$(./histos affected || echo '["all"]')
+        |echo "modules=$modules" >> "$GITHUB_OUTPUT"""".stripMargin
     )
     (List(
       "  affected:"
-    ) ++ formatJobName(graph).map(name => s"    needs: [$name]").toList ++ List(
+    ) ++ formatJobName(graph)
+      .filterNot(_ => ProjectTaskPlan.foldsSuite(graph))
+      .map(name => s"    needs: [$name]")
+      .toList ++ List(
       s"    runs-on: $Runner"
     ) ++ jobLimit(graph) ++ List(
       "    permissions:",
@@ -1074,13 +1082,8 @@ object Workflow:
       "      modules: ${{ steps.affected.outputs.modules }}",
       "    steps:",
     ) ++ fullGitCheckout() ++ CiInstall.prepare(graph) ++ SupplyYaml.preflight(graph, "affected") ++ List(
-      "      - id: affected",
-      "        env:",
-      "          GH_TOKEN: ${{ github.token }}",
-      "          PR_BASE: ${{ github.event.pull_request.base.sha }}",
-      "        run: |",
-      script,
-    )).mkString("\n")
+      "      - id: affected"
+    ) ++ diffBaseEnv ++ List("        run: |", script)).mkString("\n")
 
   /** A push to the default branch fills `main` and saves the store. Rebuild compiles. CopyIndex copies the pull-request
     * index alongside required main verification.
@@ -1184,7 +1187,15 @@ object Workflow:
       lock: NpmLock,
       scope: MatrixScope,
   ): NpmInstall =
-    val runsJs = jobs.exists(job => stagesOf(job).exists(_.cell.platform == Platform.Js))
+    npmForStages(jobs.flatMap(stagesOf), graph, lock, scope)
+
+  private def npmForStages(
+      stages: List[histos.CompilationStage],
+      graph: ProjectGraph,
+      lock: NpmLock,
+      scope: MatrixScope,
+  ): NpmInstall =
+    val runsJs = stages.exists(_.cell.platform == Platform.Js)
     if lock == NpmLock.Present && graph.runnerTools.node.isDefined && runsJs then NpmInstall.On(scope)
     else NpmInstall.Off
 
@@ -1245,11 +1256,8 @@ object Workflow:
       case ""   => "all"
       case name => name
 
-  /** Restore, then the work, then save. The work writes new products into the restored store. A taken key is deleted
-    * and saved again, because GitHub will not replace one. The delete step always runs. It calls the API only when the
-    * restore hit, because a miss has no key to replace. A matrix is more than one writer, so it does not open this
-    * scope. The compile job restores and saves. Test, scaladoc, coverage, compatibility, and a site job restore and do
-    * not save. Format, versions, deploy, workflow, and release do not either.
+  /** The job that owns compilation saves the store for later jobs. GitHub cache keys are immutable, so a writer deletes
+    * an exact hit before replacing it. Fork pull requests lack the write token to delete caches.
     */
   private val StorePath = "~/.cache/histos"
 
@@ -1271,9 +1279,16 @@ object Workflow:
       s"          key: ${quote(storeKey)}",
     )
 
-  private def storeSave: List[String] =
+  private def storeSave: List[String] = saveStore("always()", "always()")
+
+  private def foldedStoreSave: List[String] =
+    val canReplace =
+      "github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository"
+    saveStore(s"success() && ($canReplace)", s"success() && (steps.store.outputs.cache-hit != 'true' || $canReplace)")
+
+  private def saveStore(deleteWhen: String, saveWhen: String): List[String] =
     List(
-      "      - if: \"always()\"",
+      s"      - if: ${quote(deleteWhen)}",
       "        env:",
       "          GH_TOKEN: ${{ github.token }}",
       s"          STORE_KEY: ${quote(storeKey)}",
@@ -1281,18 +1296,14 @@ object Workflow:
       "          if [ \"${{ steps.store.outputs.cache-hit }}\" = \"true\" ]; then",
       "            gh api --method DELETE /repos/${GITHUB_REPOSITORY}/actions/caches?key=${STORE_KEY}",
       "          fi",
-      "      - if: \"always()\"",
+      s"      - if: ${quote(saveWhen)}",
       s"        uses: $StoreSave",
       "        with:",
       s"          path: ${quote(StorePath)}",
       s"          key: ${quote(storeKey)}",
     )
 
-  /** The test step only. A pull request is `pr/<n>`. Any other run of this file is a push to the default branch, and
-    * that event is the `main` cache namespace: `CacheNamespace.Main`, not the git branch name. Docs, deploy, versions,
-    * workflow, and release do not set it. None of them `needs` a cache job or restores a remote disk. This render does
-    * not emit that job: the remote URI is configuration.
-    */
+  /** A pull request writes to `pr/<n>`; other runs use `CacheNamespace.Main`. */
   private val cacheNamespace: String =
     "${{ case(github.event_name == 'pull_request', format('pr/{0}', github.event.pull_request.number), 'main') }}"
 
@@ -1303,17 +1314,7 @@ object Workflow:
       case Promote.CopyIndex =>
         "./histos cache promote --from pr/${{ github.event.pull_request.number }} --to main"
 
-  /** A writing step. The namespace is the caller's. The mode is write, and a laptop that copies this file still opens
-    * as read.
-    */
-  /** The same base script as `affected`, then `publish check`. */
-  private def proofStep(command: String): List[String] =
-    script(diffBase + "\n" + command) ++ List(
-      "        env:",
-      "          GH_TOKEN: ${{ github.token }}",
-      "          PR_BASE: ${{ github.event.pull_request.base.sha }}",
-    )
-
+  /** A writing step. The namespace is the caller's and the mode is write. */
   private def cacheWrite(namespace: String, command: String): List[String] =
     List(
       s"      - run: ${quote(command)}",
@@ -1359,41 +1360,43 @@ object Workflow:
 
   private[workflow] def onDefaultPush: String = OnDefaultPush
 
-  /** Beside the suite. It does not wait for the suite, so a scaladoc warning does not hold the tests. */
-  private def docJob(graph: ProjectGraph)(using RenderingShip): String =
-    val modules   = graph.projects.collect { case module: Module => module }
-    val published = graph.catalog.ships.flatMap(_.members.toList)
-    val chosen    = modules.filter(module => published.contains(module.name))
-    val prepare   = steps(
+  private def verifyTools(
+      graph: ProjectGraph,
+      job: ProjectTaskJob,
+      testStages: List[histos.CompilationStage],
+      lock: NpmLock,
+  ): List[String] =
+    val doc = job.tasks.exists(_.action match
+      case PlannedAction.Stock(histos.VerifyCheck.Scaladoc)                     => true
+      case PlannedAction.Declared(ProjectAction.Check(VerifyRun.BuiltIn(name))) =>
+        name.value == histos.task.TaskId.Doc.value
+      case _ => false)
+    val published = graph.catalog.ships.flatMap(_.members.toList).toSet
+    val docStages = for
+      case module: Module <- graph.projects if doc && published.contains(module.name)
+      version  <- module.versions.all
+      platform <- module.platforms.all
+    yield histos.CompilationStage(histos.Cell(module.name, version, platform), histos.plugin.SourceSet.Main)
+    val compileStages = job.tasks
+      .flatMap(ProjectTaskBuild.compileOf)
+      .flatMap: stage =>
+        BuildDag
+          .plan(graph, List(BuildNode.Compile(stage)))
+          .toOption
+          .toList
+          .flatMap(_.nodes.collect { case BuildNode.Compile(cell) =>
+            cell
+          })
+    val need   = toolNeed(graph, docStages ++ testStages ++ compileStages, graph.runnerTools)
+    val client = if job.tasks.exists(_.link == ClientLink.Native) && !need.llvm then
+      llvmStep(graph.runnerTools.llvm, MatrixScope.Whole)
+    else Nil
+    toolSteps(
       graph.runnerTools,
-      graph.resolution,
-      toolNeed(
-        graph,
-        chosen.flatMap(module =>
-          module.versions.all.flatMap(version =>
-            module.platforms.all.map(platform =>
-              histos.CompilationStage(histos.Cell(module.name, version, platform), histos.plugin.SourceSet.Main)
-            )
-          )
-        ),
-        graph.runnerTools,
-      ),
+      need,
       MatrixScope.Whole,
-      NpmInstall.Off,
-    )
-    val lines = List(
-      "  scaladoc:"
-    ) ++ afterCompile(graph) ++ verifyNeeds ++ List(
-      s"    runs-on: $Runner"
-    ) ++ jobLimit(graph) ++ List(
-      "    permissions:",
-      "      contents: read",
-      "    steps:",
-      s"      - uses: $Checkout",
-    ) ++ coursierCli(graph, "scaladoc") ++ prepare ++ storeRestore ++ List(
-      s"      - run: ${quote("./histos run doc")}"
-    )
-    lines.mkString("\n")
+      npmForStages(testStages, graph, lock, MatrixScope.Whole),
+    ) ++ client
 
   /** Beside the suite. It does not wait for the suite. A floor on the ask is a flag. Excludes recorded on the build are
     * flags too. No floor does not fail on a rate.
@@ -1410,7 +1413,8 @@ object Workflow:
       )
     val lines = List(
       "  coverage:"
-    ) ++ afterCompile(graph) ++ verifyNeeds ++ List(
+    ) ++ (if ProjectTaskPlan.foldsSuite(graph) then List("    needs: [verify]") ++ verifyIf
+          else afterCompile(graph) ++ verifyNeeds) ++ List(
       s"    runs-on: $Runner"
     ) ++ jobLimit(graph) ++ List(
       "    permissions:"
@@ -1465,7 +1469,7 @@ object Workflow:
        |chmod +x "$$dir/scala-cli"
        |"$$dir/scala-cli" fmt --check$conf .""".stripMargin
 
-  /** Every module, main and test. The saved store is what test, docs, scaladoc, coverage, and compatibility restore. */
+  /** Every module, main and test. The saved store is what test, docs, coverage, and verify restore. */
   private def compileJob(graph: ProjectGraph)(using RenderingShip): String =
     val modules = graph.projects.collect { case module: Module => module }
     val stages  = modules.flatMap: module =>
@@ -1494,76 +1498,91 @@ object Workflow:
       "./histos compile --tests",
     ) ++ storeSave).mkString("\n")
 
-  /** The required check. It runs on a pull request and runs the full doctor. */
-  private def workflowJob(graph: ProjectGraph)(using RenderingShip): String =
-    (List(
-      "  workflow:"
-    ) ++ verifyIf ++ afterAffected(Nil) ++ List(
-      s"    runs-on: $Runner"
-    ) ++ jobLimit(graph) ++ List(
-      "    permissions:"
-    ) ++ List(
-      "      contents: read",
-      "    steps:",
-    ) ++ fullGitCheckout() ++ CiInstall.originHead ++ CiInstall.steps(graph) ++ SupplyYaml.preflight(
-      graph,
-      "workflow",
-    ) ++ SupplyYaml.fullDoctor(
-      graph.supply.updates.author
-    ) ++ List(
-      "      - run: \"./histos workflow --check\""
-    )).mkString("\n")
+  private def verifyJob(
+      graph: ProjectGraph,
+      plan: ProjectTaskPlan,
+      job: ProjectTaskJob,
+      testStages: List[histos.CompilationStage],
+      lock: NpmLock,
+  )(using RenderingShip): String =
+    val supply  = job.tasks.exists(_.action == PlannedAction.Stock(histos.VerifyCheck.SupplyChain))
+    val semver  = job.tasks.exists(_.action == PlannedAction.Stock(histos.VerifyCheck.SemverCheck))
+    val exports = plan.transfers.filter(_.from == job.name)
+    val imports = plan.transfers.filter(_.to.contains(job.name))
+    val folded  = plan.foldsSuite(graph)
+    val actions = if folded then List("      actions: write") else if semver then List("      actions: read") else Nil
+    val issues  = if supply then SupplyYaml.verifyPermissions(graph) else Nil
+    val store   = if compiles(graph) then storeRestore else Nil
+    val prepare =
+      if supply then SupplyYaml.advisoryCache ++ SupplyYaml.verifyCredentials(graph.supply.updates.author) else Nil
+    val cacheEnv = if folded then
+      List(
+        s"          ${CacheNamespace.Key}: ${quote(cacheNamespace)}",
+        s"          ${CacheConfig.ModeKey}: ${quote("write")}",
+      )
+    else Nil
+    val env = (if supply then SupplyYaml.verifyEnv(graph.supply.updates.author)
+               else if semver then List(SupplyYaml.jobTokenEnv)
+               else Nil) ++
+      (if semver then List(prBaseEnv) else Nil) ++ cacheEnv ++ HandoffYaml.environment(imports)
+    val cli    = if plan.together then "./histos verify" else s"./histos verify --job ${job.name.value}"
+    val needs  = if folded then Nil else afterAffected((compileGate(graph) ++ job.needs.map(_.value)).distinct)
+    val format = if folded && formatJobName(graph).isDefined then script(scalaCliCheck(graph)) else Nil
+    val deps   = if folded then coursierStep(graph.resolution) else Nil
+    val save   = if folded then foldedStoreSave else Nil
+    (List(s"  ${job.name.value}:") ++ needs ++ verifyIf ++ List(s"    runs-on: $Runner") ++ jobLimit(graph) ++
+      HandoffYaml.outputs(exports) ++ List(
+        "    permissions:",
+        "      contents: read",
+      ) ++ actions ++ issues ++ List("    steps:") ++ fullGitCheckout() ++ format ++ CiInstall.originHead ++ CiInstall
+        .steps(graph) ++ verifyTools(graph, job, testStages, lock) ++ deps ++ store ++ prepare ++ imports.flatMap(
+        HandoffYaml.download
+      ) ++
+      List(s"      - run: $cli") ++ HandoffYaml.step(exports) ++
+      (if env.nonEmpty then "        env:" :: env else Nil) ++ exports.flatMap(HandoffYaml.upload) ++ save)
+      .mkString("\n")
+
+  private def aggregateVerify(plan: ProjectTaskPlan): List[String] =
+    if plan.together then Nil
+    else
+      val jobs         = plan.separateJobs.map(_.value).mkString(", ")
+      val condition    = s"always() && ($OnVerify)"
+      val unsuccessful =
+        List("failure", "cancelled", "skipped").map(result => s"contains(needs.*.result, '$result')").mkString(" || ")
+      List(
+        List(
+          "  verify:",
+          s"    needs: [$jobs]",
+          s"    if: ${quote(condition)}",
+          s"    runs-on: $Runner",
+          "    permissions: {}",
+          "    steps:",
+          "      - name: Require every projected verification job",
+          "        run: test \"$HISTOS_VERIFY_FAILED\" = false",
+          "        env:",
+          s"          HISTOS_VERIFY_FAILED: $${{ $unsuccessful }}",
+        ).mkString("\n")
+      )
 
   def requiredJobs(graph: ProjectGraph): List[String] =
+    if ProjectTaskPlan.foldsSuite(graph) then List("verify") ++ coverageJobNames(graph)
+    else separateRequiredJobs(graph)
+
+  private def separateRequiredJobs(graph: ProjectGraph): List[String] =
     val suite = if graph.projects.exists:
         case module: Module => module.lane == histos.TestLane.Suite
         case _: Aggregate   => false
     then List("test")
     else Nil
-    val catalog =
-      if graph.catalog.ships.isEmpty then Nil
-      else List("versions", "compatibility")
-    val doc    = if graph.docCheck == DocCheck.On then List("scaladoc") else Nil
     val format = graph.formatting match
       case Formatting.Off         => Nil
       case Formatting.Scalafmt(_) => List("format")
-    val coverage = graph.coverage match
-      case CoverageJob.Off    => Nil
-      case CoverageJob.Ask(_) => List("coverage")
     val compiled = if compiles(graph) then List(compileJobName) else Nil
-    List(
-      "affected"
-    ) ++ compiled ++ List(
-      "workflow",
-      graph.supply.checkName.value,
-    ) ++ suite ++ catalog ++ doc ++ format ++ coverage ++ graph.verify.map(_.name.value)
+    List("affected") ++ compiled ++ List("verify") ++ suite ++ format ++ coverageJobNames(graph)
 
-  private def compatibilityJob(graph: ProjectGraph)(using RenderingShip): String =
-    (List("  compatibility:") ++ afterCompile(graph) ++ verifyNeeds ++ List(
-      s"    runs-on: $Runner"
-    ) ++ jobLimit(graph) ++ List(
-      "    permissions:",
-      "      contents: read",
-      "    steps:",
-      s"      - uses: $Checkout",
-    ) ++ CiInstall.steps(graph) ++ coursierStep(graph.resolution) ++ storeRestore ++ proofStep(
-      """./histos publish check --base "$base""""
-    )).mkString("\n")
-
-  private def versionsJob(graph: ProjectGraph)(using RenderingShip): String =
-    (List(
-      "  versions:"
-    ) ++ verifyIf ++ afterAffected(Nil) ++ List(
-      s"    runs-on: $Runner"
-    ) ++ jobLimit(graph) ++ List(
-      "    permissions:"
-    ) ++ List(
-      "      contents: read",
-      "    steps:",
-      s"      - uses: $Checkout",
-    ) ++ CiInstall.steps(graph) ++ SupplyYaml.preflight(graph, "versions") ++ List(
-      "      - run: \"./histos run versions\""
-    )).mkString("\n")
+  private def coverageJobNames(graph: ProjectGraph): List[String] = graph.coverage match
+    case CoverageJob.Off    => Nil
+    case CoverageJob.Ask(_) => List("coverage")
 
   /** `affected` installs the toolchain. Every later job in this workflow waits for that install. */
   private def afterAffected(extra: List[String]): List[String] =
@@ -1577,12 +1596,13 @@ object Workflow:
     afterAffected(compileGate(graph))
 
   private def testPrerequisites(graph: ProjectGraph): List[String] =
-    val versions = if graph.catalog.ships.nonEmpty then List("versions") else Nil
-    val plugin   = graph.verify.collect { case VerifyTask(name, VerifyRun.PluginBeforeTests(_), _) => name.value }
-    afterAffected(compileGate(graph) ++ versions ++ List("workflow", graph.supply.checkName.value) ++ plugin)
+    afterAffected(compileGate(graph) ++ List("verify"))
 
   /** Format, then compile. Empty when this graph has neither. */
-  private[workflow] def compileGate(graph: ProjectGraph): List[String] =
+  private[workflow] def buildGate(graph: ProjectGraph): List[String] =
+    if ProjectTaskPlan.foldsSuite(graph) then List("verify") else compileGate(graph)
+
+  private def compileGate(graph: ProjectGraph): List[String] =
     val compiled = if compiles(graph) then List(compileJobName) else Nil
     formatJobName(graph).toList ++ compiled
 
@@ -1597,43 +1617,6 @@ object Workflow:
     graph.projects.exists:
       case _: Module    => true
       case _: Aggregate => false
-
-  private def verifyJob(graph: ProjectGraph, task: VerifyTask, cells: Option[histos.testrun.TestCellPlan])(using
-      RenderingShip
-  ): String =
-    val needs = task.run match
-      case VerifyRun.Tests(_)                                                          => testPrerequisites(graph)
-      case VerifyRun.BuiltIn(_) | VerifyRun.Plugin(_) | VerifyRun.PluginBeforeTests(_) => afterAffected(Nil)
-    val lines = List(
-      s"  ${task.name.value}:"
-    ) ++ verifyIf ++ needs ++ List(
-      s"    runs-on: $Runner"
-    ) ++ jobLimit(graph) ++ List(
-      "    permissions:",
-      "      actions: read",
-      "      contents: read",
-      "    steps:",
-      s"      - uses: $Checkout",
-    ) ++ verifySteps(graph, task, cells)
-    lines.mkString("\n")
-
-  /** Native puts clang on `PATH` before `toolchain install --client`. Skip does not add LLVM: a verify task names no
-    * other tool.
-    */
-  private def verifySteps(graph: ProjectGraph, task: VerifyTask, cells: Option[histos.testrun.TestCellPlan])(using
-      RenderingShip
-  ): List[String] =
-    val need     = toolNeed(graph, cells.toList.flatMap(_.compileStageRoots), graph.runnerTools)
-    val selected = steps(graph.runnerTools, graph.resolution, need, MatrixScope.Whole, NpmInstall.Off)
-    val clang    = task.link match
-      case ClientLink.Native if !need.llvm     => llvmStep(graph.runnerTools.llvm, MatrixScope.Whole)
-      case ClientLink.Native | ClientLink.Skip => Nil
-    val command = task.run match
-      case VerifyRun.Tests(selection) => shellArgv(selectionArgv(selection))
-      case VerifyRun.BuiltIn(_) | VerifyRun.Plugin(_) | VerifyRun.PluginBeforeTests(_) =>
-        s"./histos run ${task.run.command}"
-    val run = List(s"      - run: ${quote(command)}")
-    CiInstall.steps(graph) ++ selected ++ clang ++ run
 
   private def script(body: String): List[String] =
     List("      - run: |") ++ body.linesIterator.map(line => "          " + line).toList
@@ -1665,21 +1648,16 @@ object Workflow:
   /** `histos-*.yml` files this graph did not emit. Other workflow names stay. */
   private def orphans(repo: Path, emitted: Set[String]): IO[CiError, List[Path]] =
     val dir = repo.resolve(".github").resolve("workflows")
-    ZIO
-      .attemptBlocking {
-        if Files.isDirectory(dir) then histosFiles(dir).filter(path => !emitted.contains(fileNameOf(path)))
-        else Nil
-      }
-      .mapError(_ => CiError.Io(IoFailure(dir, IoFault.Walk)))
-
-  private def histosFiles(dir: Path): List[Path] =
-    val stream = Files.list(dir)
-    val found  =
-      try stream.iterator.asScala.toList
-      finally stream.close()
-    found.filter: path =>
-      val name = fileNameOf(path)
-      name.startsWith("histos-") && name.endsWith(".yml")
+    (for
+      managed   <- ManagedRoots.project(repo, Set.empty, Set(dir))
+      directory <- ZIO.fromEither(managed.at(dir))
+      present   <- directory.stat
+      entries   <- if present.exists(_.attributes.isDirectory) then directory.list else ZIO.succeed(Nil)
+    yield entries.map(_.path))
+      .mapError(CiError.Io(_))
+      .map(_.filter: path =>
+        val name = fileNameOf(path)
+        name.startsWith("histos-") && name.endsWith(".yml") && !emitted.contains(name))
 
   private def fileNameOf(path: Path): String =
     Option(path.getFileName).map(_.toString).getOrElse("")

@@ -104,13 +104,13 @@ object ShimSpec extends HistosSpec:
         case Left(message) => ZIO.fail(new java.io.IOException(message))
         case Right(file)   =>
           for
-            line     <- invoke(file, Chunk("--snapshot-line", pin), "")
-            stamp    <- invoke(file, Chunk("--snapshot-line", "0.5.0-20261119.025603-1"), "")
-            pointer  <- invoke(file, Chunk("--snapshot-line", "0.5.0-SNAPSHOT"), "")
-            release  <- invoke(file, Chunk("--snapshot-line", "0.4.4"), "")
-            older    <- invoke(file, Chunk("--newest", "release", line.out), "0.4.4-manifest.json\n")
-            ahead    <- invoke(file, Chunk("--newest", "release", line.out), names)
-            followed <- invoke(file, Chunk("--newest", "snapshot", line.out), names)
+            line     <- invoke(file, "snapshot_line", Chunk(pin), "")
+            stamp    <- invoke(file, "snapshot_line", Chunk("0.5.0-20261119.025603-1"), "")
+            pointer  <- invoke(file, "snapshot_line", Chunk("0.5.0-SNAPSHOT"), "")
+            release  <- invoke(file, "snapshot_line", Chunk("0.4.4"), "")
+            older    <- invoke(file, "newest", Chunk("release", line.out), "0.4.4-manifest.json\n")
+            ahead    <- invoke(file, "newest", Chunk("release", line.out), names)
+            followed <- invoke(file, "newest", Chunk("snapshot", line.out), names)
           yield assertTrue(
             line.code == 0 && line.out == "0.5.0",
             stamp.code == 0 && stamp.out == "0.5.0",
@@ -181,14 +181,24 @@ object ShimSpec extends HistosSpec:
 
   private final case class ShimOut(code: Int, out: String)
 
-  private def invoke(file: Path, args: Chunk[String], input: String): ZIO[Any, java.io.IOException, ShimOut] =
+  private def shimFunction(file: Path, name: String, args: Chunk[String]): ProcessBuilder =
+    val dispatch = "\ninstalled=$home/bin/histos\n"
+    val body     = Files.readString(file)
+    val start    = body.indexOf(dispatch)
+    if start < 0 then throw new java.io.IOException("cannot find shim command dispatch")
+    new ProcessBuilder((List("/bin/sh", "-c", body.take(start) + "\n\"$@\"\n", file.toString, name) ++ args)*)
+      .redirectErrorStream(true)
+
+  private def invoke(
+      file: Path,
+      name: String,
+      args: Chunk[String],
+      input: String,
+  ): ZIO[Any, java.io.IOException, ShimOut] =
     ZIO
       .attemptBlocking {
-        val command = file.toString :: args.toList
-        val process = new ProcessBuilder(command*)
-          .redirectErrorStream(true)
-          .start()
-        val stdin = process.getOutputStream
+        val process = shimFunction(file, name, args).start()
+        val stdin   = process.getOutputStream
         stdin.write(input.getBytes(StandardCharsets.UTF_8))
         stdin.close()
         val out = new String(process.getInputStream.readAllBytes(), StandardCharsets.UTF_8).trim
@@ -197,24 +207,15 @@ object ShimSpec extends HistosSpec:
       .mapError(error => new java.io.IOException(Option(error.getMessage).getOrElse(error.toString)))
 
   private def kind(root: Path, text: String): ZIO[Any, java.io.IOException, String] =
-    script match
-      case Left(message) => ZIO.fail(new java.io.IOException(message))
-      case Right(file)   =>
-        ZIO
-          .attemptBlocking {
-            val manifest = root.resolve("manifest.json")
-            Files.writeString(manifest, text)
-            val process = new ProcessBuilder(file.toString, "--manifest-kind", manifest.toString)
-              .redirectErrorStream(true)
-              .start()
-            val out  = new String(process.getInputStream.readAllBytes(), StandardCharsets.UTF_8).trim
-            val code = process.waitFor()
-            (code, out)
-          }
-          .mapError(error => new java.io.IOException(Option(error.getMessage).getOrElse(error.toString)))
-          .flatMap:
-            case (0, out)    => ZIO.succeed(out)
-            case (code, out) => ZIO.fail(new java.io.IOException(s"shim exited $code: $out"))
+    for
+      file <- ZIO.fromEither(script).mapError(message => new java.io.IOException(message))
+      manifest = root.resolve("manifest.json")
+      _      <- write(manifest, text)
+      result <- invoke(file, "manifest_kind", Chunk(manifest.toString), "")
+      out    <-
+        if result.code == 0 then ZIO.succeed(result.out)
+        else ZIO.fail(new java.io.IOException(s"shim exited ${result.code}: ${result.out}"))
+    yield out
 
   private def script: Either[String, Path] =
     val start = Path.of("").toAbsolutePath.normalize
@@ -580,8 +581,7 @@ object ShimSpec extends HistosSpec:
           _   <- executable(bin.resolve("curl"), if once then retryCurl else missingCurl)
           ran <- ZIO
             .attemptBlocking {
-              val builder =
-                new ProcessBuilder(file.toString, "--fetch", "https://example.test/manifest.json", dest.toString)
+              val builder = shimFunction(file, "fetch", Chunk("https://example.test/manifest.json", dest.toString))
               builder.directory(root.toFile)
               val env = builder.environment()
               env.put("HISTOS_ATTEMPTS", bin.resolve("attempts").toString)

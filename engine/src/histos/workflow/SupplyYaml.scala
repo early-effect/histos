@@ -2,18 +2,12 @@ package histos.workflow
 
 import histos.doctor.DoctorPlacement
 import histos.supply.{DailyAudit, MainAlert, PrAuthor, SecurityFixes, Snapshot}
-import histos.{ProjectGraph, Resolution}
+import histos.{ProjectGraph, ProjectTaskPlan}
 
 /** Supply-chain workflows. Neither placement adds a job. */
 object SupplyYaml:
   val depsName: String  = "histos-deps.yml"
   val auditName: String = "histos-audit.yml"
-
-  /** A hermetic build checks the lock. A solved build has no lock to check. */
-  def resolveCheck(graph: ProjectGraph): List[String] =
-    graph.resolution match
-      case Resolution.Lock  => List("      - run: ./histos resolve --check")
-      case Resolution.Solve => Nil
 
   def preflight(graph: ProjectGraph, job: String): List[String] =
     graph.supply.placement match
@@ -24,52 +18,30 @@ object SupplyYaml:
   def files(graph: ProjectGraph)(using RenderingShip): List[RenderedWorkflow] =
     RenderedWorkflow(depsName, deps(graph)) :: audit(graph).toList
 
-  def supplyChain(graph: ProjectGraph)(using RenderingShip): String =
-    val policy = graph.supply
-    val name   = policy.checkName.value
-    val issues =
-      policy.advisories.onMain match
-        case MainAlert.Issue(_)  => List("      issues: write")
-        case MainAlert.CheckOnly => Nil
-    (List(
-      s"  $name:"
-    ) ++ List(
-      "    needs: [affected]",
-      s"    runs-on: ${Workflow.runner}",
-    ) ++ Workflow.jobLimit(graph) ++ List(
-      "    permissions:"
-    ) ++ List(
-      "      contents: read"
-    ) ++ issues ++ List(
-      "    steps:"
-    ) ++ Workflow.fullGitCheckout() ++ CiInstall.originHead ++ CiInstall.steps(graph) ++ List(
-      s"      - uses: ${ActionPins.cache.line}",
-      "        with:",
-      "          path: ~/.cache/histos/advisories",
-      "          key: histos-osv-${{ hashFiles('dependencies.lock') }}-${{ github.run_id }}",
-      "          restore-keys: histos-osv-",
-    ) ++ preflight(graph, name) ++ fullDoctor(
-      policy.updates.author
-    ) ++ List(
-      "      - run: ./histos workflow --check"
-    ) ++ resolveCheck(graph) ++ List(
-      "      - run: ./histos deps audit",
-      "      - if: failure() && github.event_name != 'pull_request'",
-      "        run: ./histos deps alert",
-      "        env:",
-      "          GH_TOKEN: ${{ github.token }}",
-    )).mkString("\n")
+  def verifyPermissions(graph: ProjectGraph): List[String] =
+    graph.supply.advisories.onMain match
+      case MainAlert.Issue(_)  => List("      issues: write")
+      case MainAlert.CheckOnly => Nil
+
+  val advisoryCache: List[String] = List(
+    s"      - uses: ${ActionPins.cache.line}",
+    "        with:",
+    "          path: ~/.cache/histos/advisories",
+    "          key: histos-osv-${{ hashFiles('dependencies.lock') }}-${{ github.run_id }}",
+    "          restore-keys: histos-osv-",
+  )
 
   def snapshot(graph: ProjectGraph)(using RenderingShip): Option[String] =
     graph.supply.snapshot match
       case Snapshot.Off                  => None
       case Snapshot.OnPushToDefault(job) =>
         val name = job.value
+        val gate = if ProjectTaskPlan.foldsSuite(graph) then "verify" else "affected"
         Some(
           (List(
             s"  $name:"
           ) ++ List(
-            "    needs: [affected]",
+            s"    needs: [$gate]",
             s"    if: ${quote(Workflow.onDefaultPush)}",
             s"    runs-on: ${Workflow.runner}",
           ) ++ Workflow.jobLimit(graph) ++ List(
@@ -212,33 +184,24 @@ object SupplyYaml:
       commitToken(author),
     )
 
-  /** The full doctor. An author with a credential mints that token. Actions uses the job token. Preflight stays
-    * offline.
-    */
-  def fullDoctor(author: PrAuthor): List[String] =
-    author match
-      case PrAuthor.Actions =>
-        List(
-          "      - run: ./histos doctor",
-          "        env:",
-          "          GH_TOKEN: ${{ github.token }}",
-        )
-      case PrAuthor.App(id, key) =>
-        credentialDoctor(id.value, key.value)
-      case PrAuthor.OwnerOpens(id, key) =>
-        credentialDoctor(id.value, key.value)
-      case PrAuthor.Pat(token) =>
-        credentialDoctor(token.value, token.value)
+  def verifyCredentials(author: PrAuthor): List[String] = mint(author)
 
-  private def credentialDoctor(id: String, key: String): List[String] =
+  val jobTokenEnv: String = "          GH_TOKEN: ${{ github.token }}"
+
+  def verifyEnv(author: PrAuthor): List[String] =
+    val credentials = author match
+      case PrAuthor.Actions             => Nil
+      case PrAuthor.App(id, key)        => verifyDoctorEnv(id.value, key.value)
+      case PrAuthor.OwnerOpens(id, key) => verifyDoctorEnv(id.value, key.value)
+      case PrAuthor.Pat(token)          => verifyDoctorEnv(token.value, token.value)
+    jobTokenEnv :: credentials
+
+  private def verifyDoctorEnv(id: String, key: String): List[String] =
     val present = List(id, key).distinct.map: name =>
       s"          HISTOS_SECRET_PRESENT_$name: $${{ secrets.$name != '' }}"
-    mintStep(id, key) ++ List(
-      "      - run: ./histos doctor",
-      "        env:",
-    ) ++ present ++ List(
+    present ++ List(
       "          HISTOS_STEP_APP: ${{ steps.app.outcome }}",
-      "          GH_TOKEN: ${{ steps.app.outputs.token || github.token }}",
+      "          HISTOS_VERIFY_DOCTOR_TOKEN: ${{ steps.app.outputs.token }}",
     )
 
   private def mint(author: PrAuthor): List[String] =

@@ -1,8 +1,8 @@
 package histos.zinc
 
-import histos.workspace.{IoFailure, IoFault}
-import java.nio.file.{Files, Path}
-import scala.jdk.CollectionConverters.*
+import histos.workspace.{IoFailure, IoFault, ManagedRoots}
+import histos.workspace.ManagedRoots.Origin
+import java.nio.file.{Files, LinkOption, Path}
 import scala.util.control.NonFatal
 
 /** TASTy without its defining class is not an owned compile product. */
@@ -11,19 +11,23 @@ private[zinc] object TastyProducts:
     try
       if !Files.isDirectory(root) then Right(Nil)
       else
-        val walk = Files.walk(root)
-        try
-          Right(walk.iterator.asScala.filter { path =>
-            Option(path.getFileName).exists { file =>
-              val name = file.toString
-              val stem = name.stripSuffix(".tasty")
-              Files.isRegularFile(path) && name.endsWith(".tasty") &&
-              !Files.isRegularFile(path.resolveSibling(stem + ".class")) &&
-              !Files.isRegularFile(path.resolveSibling(stem + "$.class"))
-            }
-          }.toList)
-        finally walk.close()
+        ManagedRoots
+          .directory(Origin.BuildProducts, root)
+          .flatMap(_.walkEntries())
+          .left
+          .map(CompileError.Io(_))
+          .map: entries =>
+            entries.collect:
+              case entry if entry.attributes.isRegularFile && orphan(entry.path) => entry.path
     catch case NonFatal(_) => Left(CompileError.Io(IoFailure(root, IoFault.Walk)))
+
+  private def orphan(path: Path): Boolean =
+    Option(path.getFileName).exists: file =>
+      val name = file.toString
+      val stem = name.stripSuffix(".tasty")
+      name.endsWith(".tasty") &&
+      !Files.isRegularFile(path.resolveSibling(stem + ".class"), LinkOption.NOFOLLOW_LINKS) &&
+      !Files.isRegularFile(path.resolveSibling(stem + "$.class"), LinkOption.NOFOLLOW_LINKS)
 
   def prune(root: Path): Either[CompileError, Unit] =
     orphans(root).flatMap { paths =>

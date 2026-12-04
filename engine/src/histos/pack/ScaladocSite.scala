@@ -1,9 +1,11 @@
 package histos.pack
 
+import histos.workspace.ManagedRoots
+import histos.workspace.ManagedRoots.Origin
 import histos.{Platform, ToolchainIdentity}
 
 import java.nio.charset.StandardCharsets
-import java.nio.file.{Files, Path}
+import java.nio.file.{Files, LinkOption, Path}
 import java.util.zip.ZipFile
 
 import scala.jdk.CollectionConverters.*
@@ -144,12 +146,11 @@ object ScaladocSite:
     if body.nonEmpty then body else s"scaladoc exited $code"
 
   private def recreate(output: Path): Unit =
-    if Files.exists(output) then
-      val walk  = Files.walk(output)
-      val paths =
-        try walk.iterator.asScala.toList
-        finally walk.close()
-      paths.sortBy(_.getNameCount).reverse.foreach(path => Files.deleteIfExists(path))
+    if Files.isDirectory(output, LinkOption.NOFOLLOW_LINKS) then
+      val walk = ManagedRoots.walkDirectory(Origin.BuildProducts, output)
+      try walk.iterator.asScala.toList.reverse.foreach(path => Files.deleteIfExists(path))
+      finally walk.close()
+    else Files.deleteIfExists(output)
     Files.createDirectories(output)
 
   private def fault(error: Throwable): String =

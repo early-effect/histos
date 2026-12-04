@@ -52,10 +52,10 @@ import zio.ZIO
 import zio.test.*
 
 object VerifyJobSpec extends HistosSpec:
-  private val ShipCommit = "0123456789abcdef0123456789abcdef01234567"
-  private val Setup      = "early-effect/histos/.github/actions/setup@"
-  private val api        = module("api", Jvm)(ScalaVersion("3.10.1"))
-  private val host       = VerifyRun.BuiltIn(TaskName("host"))
+  private val ShipCommit              = "0123456789abcdef0123456789abcdef01234567"
+  private val Setup                   = "early-effect/histos/.github/actions/setup@"
+  private val api                     = module("api", Jvm)(ScalaVersion("3.10.1"))
+  private val host: VerifyRun.BuiltIn = VerifyRun.BuiltIn(TaskName("host"))
 
   private val llvm: RunnerTools = RunnerTools(None, Some(ToolRevision("21.1.8")), None)
   private val node: RunnerTools = RunnerTools(Some(NodeFloor(25)), None, None)
@@ -77,21 +77,95 @@ object VerifyJobSpec extends HistosSpec:
       val whole      = render(configured(library, api, other).map(_.withPlugins(List(plugin))), NpmLock.Absent)
       val matrix     =
         render(configured(Splits.of(Axis.Module), library, api, other).map(_.withPlugins(List(plugin))), NpmLock.Absent)
-      val needs                        = "affected, format, compile, versions, workflow, security-check, browser-check"
-      val checks                       = List("versions", "workflow", "security-check", "browser-check")
+      val prerequisites                = "affected, format, compile"
       def gates(body: String): Boolean =
         val test    = slice(body, "test")
         val browser = slice(body, "browser-check")
-        waitsForSuccess(test, needs) && test.contains("needs.affected.outputs.modules") &&
-        waitsForSuccess(slice(body, "typed-tests"), needs) &&
+        waitsForSuccess(test, s"$prerequisites, verify") && test.contains("needs.affected.outputs.modules") &&
+        waitsForSuccess(slice(body, "typed-tests"), prerequisites) &&
         waitsForSuccess(slice(body, "compile"), "affected, format") &&
-        checks.forall(name => slice(body, name).linesIterator.contains("    needs: [affected]")) &&
-        waitsForSuccess(browser, "affected") && browser.contains(s"./histos run ${audit.render}") &&
+        waitsForSuccess(slice(body, "verify-checks"), prerequisites) &&
+        slice(body, "verify-checks").contains("run: ./histos verify --job verify-checks") &&
+        slice(body, "verify").contains("needs: [verify-checks, browser-check, typed-tests]") &&
+        slice(body, "verify").contains("contains(needs.*.result, 'skipped')") &&
+        waitsForSuccess(browser, prerequisites) && browser.contains("./histos verify --job browser-check") &&
         slice(body, "supply-chain").isEmpty
       assertTrue(
         whole.map(body => gates(body) && !slice(body, "test").contains("strategy:")) == Right(true),
         matrix.map(body => gates(body) && slice(body, "test").contains("matrix:")) == Right(true),
         before.command == VerifyRun.Plugin(audit).command,
+      )
+    },
+    test("projected jobs publish run-scoped receipts and classes, and download by exact producer outputs") {
+      import histos.*
+      val id      = ProjectTaskId.named("core-classes")
+      val next    = ProjectTaskId.named("app-classes")
+      val gate    = ProjectTaskId.named("gate")
+      val app     = module("app", Jvm)(ScalaVersion("3.10.1")).dependsOn(api)
+      val produce = ProjectTask(
+        id,
+        ProjectAction.Compile(Cell(ProjectName("api"), ScalaVersion("3.10.1"), Jvm)),
+        product = Some(ProjectProduct.Classes()),
+      )
+      val consume = ProjectTask(
+        next,
+        ProjectAction.Compile(Cell(ProjectName("app"), ScalaVersion("3.10.1"), Jvm)),
+        List(ProjectNeed(id, Some(TaskHandoff.Product)), ProjectNeed(gate, Some(TaskHandoff.Receipt))),
+      )
+      val check      = ProjectTask(gate, ProjectAction.Check(host))
+      val configured =
+        Projects.withoutVerify(VerifyCheck.values*).projectTask(produce).projectTask(check).projectTask(consume)
+      val split = render(configured.projectTasksIn(TaskProjection.Split)(api, app), NpmLock.Absent)
+      val mixed = render(
+        configured.projectTasksIn(TaskProjection.Mixed(List(TaskGroup(JobName("prepare"), List(id, gate)))))(api, app),
+        NpmLock.Absent,
+      )
+      val together = render(configured(api, app), NpmLock.Absent)
+      val invalid  = render(
+        Projects
+          .projectTasksIn(TaskProjection.Split)
+          .projectTask(produce)
+          .projectTask(consume.copy(needs = List(ProjectNeed(id))))(api, app),
+        NpmLock.Absent,
+      )
+      val unsupported = render(
+        Projects
+          .projectTasksIn(TaskProjection.Split)
+          .projectTask(produce.copy(product = Some(ProjectProduct.Classes(HandoffBackend.OciRegistry))))
+          .projectTask(check)
+          .projectTask(consume)(api, app),
+        NpmLock.Absent,
+      )
+      def exports(job: String, count: Int): Boolean =
+        job.linesIterator.count(_.contains(ActionPins.uploadArtifact.line)) == count &&
+          job.contains("github.run_id") && job.contains("github.run_attempt") && job.contains("retention-days: 1") &&
+          job.contains("if-no-files-found: error") && job.contains("include-hidden-files: true") && job.contains(
+            "outputs.artifact-id"
+          )
+      def imports(job: String, source: String, count: Int): Boolean =
+        job.linesIterator.count(_.contains(ActionPins.downloadArtifact.line)) == count &&
+          job.linesIterator.count(_.contains(s"needs.$source.outputs.")) >= 2 && job.contains("HISTOS_HANDOFF_SHA_0")
+      assertTrue(
+        together.exists(body =>
+          slice(body, "verify").linesIterator.exists(_.trim == "- run: ./histos verify") && !body.contains(
+            "task-imports"
+          )
+        ),
+        split.exists(body =>
+          exports(slice(body, "verify-core-classes"), 1) && exports(slice(body, "verify-gate"), 1) &&
+            imports(slice(body, "verify-app-classes"), "verify-core-classes", 2) &&
+            waitsForSuccess(slice(body, "verify-app-classes"), "affected, compile, verify-core-classes, verify-gate") &&
+            configured.projectTasksIn(TaskProjection.Split)(api, app).exists { graph =>
+              val required = Workflow.requiredJobs(graph)
+              required.contains("verify") && required.contains("test") && !required.contains("verify-app-classes")
+            }
+        ),
+        mixed.exists(body =>
+          exports(slice(body, "prepare"), 2) && imports(slice(body, "verify-checks"), "prepare", 2) &&
+            slice(body, "verify").contains("needs: [prepare, verify-checks]")
+        ),
+        invalid.left.toOption.exists(_.toString.contains("declare a receipt or product handoff")),
+        unsupported.left.toOption.exists(_.toString.contains("unsupported product or backend")),
       )
     },
     test("an unknown plugin gate is refused only when rendering the linked graph") {
@@ -117,9 +191,7 @@ object VerifyJobSpec extends HistosSpec:
         text.map(body => !slice(body, "format").linesIterator.exists(_.startsWith("    if:"))) == Right(true),
         text.map(body => slice(body, "affected").linesIterator.contains("    needs: [format]")) == Right(true),
         text.map(body => waitsForSuccess(slice(body, "compile"), "affected, format")) == Right(true),
-        text.map(body =>
-          waitsForSuccess(slice(body, "test"), "affected, format, compile, workflow, supply-chain")
-        ) == Right(true),
+        text.map(body => waitsForSuccess(slice(body, "test"), "affected, format, compile, verify")) == Right(true),
       )
     },
     test("split Pages workflow emits only local build and deploy dependencies") {
@@ -146,7 +218,7 @@ object VerifyJobSpec extends HistosSpec:
       val text = render(Projects(Splits.of(Axis.Platform), api, native), NpmLock.Absent)
       assertTrue(text.exists: body =>
         val job = slice(body, "test")
-        waitsForSuccess(job, "affected, compile, workflow, supply-chain") && job.contains(
+        waitsForSuccess(job, "affected, compile, verify") && job.contains(
           "needs.affected.outputs.modules"
         ) &&
         job.contains("matrix.openssl == 'true'") && matrixRow(job, "native").contains("openssl: \"true\""))
@@ -164,10 +236,7 @@ object VerifyJobSpec extends HistosSpec:
       val text = render(Projects.scalafmt.runnerTools(tools).verify(task)(api), NpmLock.Absent)
       assertTrue(text.exists: body =>
         val job = slice(body, "browsers")
-        waitsForSuccess(job, "affected, format, compile, workflow, supply-chain") && job.contains(
-          "./histos test api --platform jvm"
-        ) && !job
-          .contains("./histos run test") &&
+        waitsForSuccess(job, "affected, format, compile") && job.contains("./histos verify --job browsers") &&
         job.contains("setup-java") && job.contains("java-version: \"25\"") &&
         job.contains("setup-node") && job.contains("install chromium firefox webkit") &&
         job.contains("install-deps chromium firefox webkit") && !job.contains("id: llvm"))
@@ -186,7 +255,7 @@ object VerifyJobSpec extends HistosSpec:
       val text  = render(built, NpmLock.Absent)
       assertTrue(text.exists: body =>
         val job = slice(body, "jvm-check")
-        job.contains("./histos test cross --platform jvm") && !job.contains("setup-node") && !job.contains(
+        job.contains("./histos verify --job jvm-check") && !job.contains("setup-node") && !job.contains(
           "id: llvm"
         ) && !job.contains("libssl-dev"))
     },
@@ -197,9 +266,7 @@ object VerifyJobSpec extends HistosSpec:
       val text     = render(Projects.runnerTools(node).verify(task)(web), NpmLock.Absent)
       assertTrue(text.exists: body =>
         val job = slice(body, "js-check")
-        waitsForSuccess(job, "affected, compile, workflow, supply-chain") && job.contains(
-          "./histos test --platform js"
-        ) &&
+        waitsForSuccess(job, "affected, compile") && job.contains("./histos verify --job js-check") &&
         job.contains("setup-node"))
     },
     test("typed tests keep only emitted prerequisites when there are no modules or ships") {
@@ -209,11 +276,9 @@ object VerifyJobSpec extends HistosSpec:
       assertTrue(
         bare.map(body =>
           List("test", "compile", "versions", "format").forall(slice(body, _).isEmpty) &&
-            waitsForSuccess(slice(body, "empty-check"), "affected, workflow, supply-chain")
+            waitsForSuccess(slice(body, "empty-check"), "affected")
         ) == Right(true),
-        formatted.map(body =>
-          waitsForSuccess(slice(body, "empty-check"), "affected, format, workflow, supply-chain")
-        ) == Right(true),
+        formatted.map(body => waitsForSuccess(slice(body, "empty-check"), "affected, format")) == Right(true),
       )
     },
     test("Native verify tests install LLVM and OpenSSL from the requested cells") {
@@ -229,33 +294,94 @@ object VerifyJobSpec extends HistosSpec:
       val text = render(Projects.runnerTools(llvm).verify(task)(native), NpmLock.Absent)
       assertTrue(text.exists: body =>
         val job = slice(body, "native-check")
-        waitsForSuccess(job, "affected, compile, workflow, supply-chain") && job.contains(
-          "./histos test native --platform native"
-        ) &&
+        waitsForSuccess(job, "affected, compile") && job.contains("./histos verify --job native-check") &&
         job.contains("id: llvm") && job.contains(
           "libssl-dev"
         ) && !job.contains("setup-node"))
     },
-    test("a pin compatibility job runs publish check against the base") {
-      val other = module("other", Jvm)(ScalaVersion("3.10.1"))
-      val text  = render(Projects(ships(Ship("libs").next(0, 1, 0)(api, other)), api, other), NpmLock.Absent)
+    test("verify uses one command and restores the compile store once") {
+      val native = module("native", histos.Native)(ScalaVersion("3.10.1")).clang(histos.ClangMajor(21))
+      val text   = render(
+        Projects.runnerTools(llvm).docCheck(ships(Ship("libs").next(0, 1, 0)(api, native)), api, native),
+        NpmLock.Absent,
+      )
       assertTrue(text.exists: body =>
-        val job = slice(body, "compatibility")
-        job.contains("./histos publish check --base \"$base\"") && job.contains("base=all") &&
-        job.contains("PR_BASE") && !job.contains("doctor --area release") && !job.contains("./histos compile") &&
-        !job.contains("continue-on-error") && !job.contains("--preflight") &&
-        !job.contains("HISTOS_CACHE_MODE") &&
-        !slice(body, "supply-chain").contains("./histos compile"))
+        val job      = slice(body, "verify")
+        val affected = slice(body, "affected")
+        val checks   = List("workflow", "supply-chain", "versions", "semver-check", "scaladoc")
+        val commands = job.linesIterator.filter(_.contains("./histos ")).map(_.trim).toList
+        commands == List("- run: ./histos verify") &&
+        checks.forall(slice(body, _).isEmpty) &&
+        waitsForSuccess(job, "affected, compile") && job.contains("actions: read") &&
+        job.contains("id: llvm") && job.linesIterator.count(_.contains("id: store")) == 1 &&
+        job.linesIterator.count(_.contains(".github/actions/setup@")) == 1 && job.contains("PR_BASE") &&
+        !job.contains("HISTOS_CACHE_MODE") && !job.contains("actions/cache/save@") &&
+        affected.contains("./histos affected ||") && !body.contains("git merge-base"))
     },
-    test("a user job cannot collide with the emitted compatibility check") {
-      val task  = VerifyTask(JobName("compatibility"), host)
-      val built = Projects.verify(task)(ships(Ship("libs").next(0, 1, 0)(api)), api)
-      assertTrue(built == Left(BuildError.Ci(histos.CiFault.VerifyJobTaken(task.name))))
+    test("custom checks share verify and removed defaults drop their setup") {
+      val node       = RunnerTools.empty.copy(node = Some(NodeFloor(25)))
+      val web        = module("web", Js)(ScalaVersion("3.10.1"))
+      val custom     = VerifyTask.InProcess(JobName("web-tests"), VerifyRun.Tests(histos.TestSelection()))
+      val configured = Projects
+        .runnerTools(node)
+        .withoutVerify(histos.VerifyCheck.SupplyChain, histos.VerifyCheck.SemverCheck)
+        .verify(custom)(ships(Ship("libs").next(0, 1, 0)(api)), api, web)
+      val text = render(configured, NpmLock.Present)
+      assertTrue(text.exists: body =>
+        val job = slice(body, "verify")
+        job.contains("run: ./histos verify") && job.contains("setup-node") && job.contains("npm ci") &&
+        slice(body, "web-tests").isEmpty &&
+        !job.contains("histos-osv-") && !job.contains("GH_TOKEN") && !job.contains("actions: read") &&
+        !job.contains("PR_BASE"))
+    },
+    test("a Together projection ending in the full suite folds compile, test, format and cache seeding into verify") {
+      import histos.*
+      val pack       = TaskName("pack")
+      val docs       = SiteJob(JobName("docs"), pack, Site(RepoPath("target/site"), SitePublish.Automatic))
+      val plugin     = registered(pack, List(docs))
+      val native     = module("native", Native)(scala"3.10.1").clang(ClangMajor(21))
+      val test       = VerifyTask.InProcess(JobName("test"), VerifyRun.Tests(TestSelection()))
+      val configured = Projects.scalafmt
+        .runnerTools(browser.copy(llvm = llvm.llvm))
+        .verify(test)
+        .projectTasksIn(TaskProjection.Together)
+      val graph = configured(api, native).map(_.withPlugins(List(plugin)))
+      assertTrue(
+        graph.map(Workflow.requiredJobs) == Right(List("verify")),
+        render(graph, NpmLock.Absent).exists { body =>
+          val verify   = slice(body, "verify")
+          val commands = verify.linesIterator.filter(_.trim.startsWith("- run: ./histos ")).map(_.trim).toList
+          commands == List("- run: ./histos verify") &&
+          List("format", "affected", "compile", "test", "cache-seed").forall(slice(body, _).isEmpty) &&
+          verify.contains("fmt --check") && verify.contains("id: llvm") && verify.contains("id: playwright") &&
+          verify.contains("HISTOS_CACHE_MODE") && verify.contains("actions/cache/save@") &&
+          slice(body, "docs").contains("needs: verify") && slice(body, "pages").contains("needs: [docs, verify]") &&
+          slice(body, "dependency-snapshot").contains("needs: [verify]")
+        },
+      )
+    },
+    test("a focused test or a suite that is followed by another task keeps the stock jobs") {
+      import histos.*
+      val selection = TestSelection(platforms = PlatformSelection.only(Jvm))
+      val focused   = VerifyTask.InProcess(JobName("focused"), VerifyRun.Tests(selection))
+      val full      = VerifyTask.InProcess(JobName("full"), VerifyRun.Tests(TestSelection()))
+      val later     = VerifyTask.InProcess(JobName("after-tests"), host)
+      val together  = Projects.projectTasksIn(TaskProjection.Together)
+      val builds    = List(together.verify(focused)(api), together.verify(full).verify(later)(api))
+      assertTrue(
+        builds.forall(build =>
+          render(build, NpmLock.Absent).exists(body => List("compile", "test").forall(slice(body, _).nonEmpty))
+        )
+      )
+    },
+    test("a user job cannot collide with the stock verify job") {
+      val task = VerifyTask(JobName("verify"), host)
+      assertTrue(Projects.verify(task)(api) == Left(BuildError.Ci(histos.CiFault.VerifyJobTaken(task.name))))
     },
     test("main CI runs required verification instead of publishing from skipped PR-only checks") {
       val text = render(Projects.docCheck.scalafmt(api), NpmLock.Absent)
       assertTrue(text.exists: body =>
-        List("test", "scaladoc", "workflow").forall(name => slice(body, name).contains("github.event_name == 'push'")))
+        List("test", "verify").forall(name => slice(body, name).contains("github.event_name == 'push'")))
     },
     test("affected installs the toolchain and every later job restores it") {
       val text = render(Projects(api), NpmLock.Absent)
@@ -263,8 +389,7 @@ object VerifyJobSpec extends HistosSpec:
         text.map { body =>
           val first = slice(body, "affected")
           !first.contains("needs:") && first.contains(".github/actions/setup@") &&
-          slice(body, "workflow").contains("needs: [affected]") &&
-          slice(body, "supply-chain").contains("needs: [affected]") &&
+          slice(body, "verify").contains("needs: [affected, compile]") &&
           slice(body, "dependency-snapshot").contains("needs: [affected]") &&
           slice(body, "cache-seed").contains("needs: [affected, compile]")
         } == Right(true)
@@ -275,13 +400,13 @@ object VerifyJobSpec extends HistosSpec:
       assertTrue(text.exists: body =>
         val job = slice(body, "test")
         slice(body, "format").isEmpty && waitsForSuccess(slice(body, "compile"), "affected") &&
-        waitsForSuccess(job, "affected, compile, workflow, supply-chain") && job.contains(
+        waitsForSuccess(job, "affected, compile, verify") && job.contains(
           "needs.affected.outputs.modules"
         ) &&
         !job.contains("strategy:") && body.contains(Setup) && !body.contains("publish:") &&
         !body.contains("install/histos toolchain install"))
     },
-    test("a catalog with docs and format installs the pin and checks compatibility") {
+    test("a catalog with docs and format installs the pin and sets the semver-check base") {
       val text = render(
         Projects.docCheck.scalafmt(ships(Ship("libs").next(0, 1, 0)(api)), api),
         NpmLock.Absent,
@@ -289,8 +414,8 @@ object VerifyJobSpec extends HistosSpec:
       assertTrue(text.exists: body =>
         !body.contains("\n  publish:\n") && !body.contains("\n  client:\n") && !body.contains("name: host") &&
           slice(body, "test").contains(Setup) &&
-          waitsForSuccess(slice(body, "test"), "affected, format, compile, versions, workflow, supply-chain") &&
-          slice(body, "compatibility").contains("./histos publish check"))
+          waitsForSuccess(slice(body, "test"), "affected, format, compile, verify") &&
+          slice(body, "verify").contains("PR_BASE"))
     },
     test("format gates affected and compile, and compile saves the store later jobs restore") {
       val text = render(
@@ -302,7 +427,7 @@ object VerifyJobSpec extends HistosSpec:
         val affected = slice(body, "affected")
         val compile  = slice(body, "compile")
         val suite    = slice(body, "test")
-        val doc      = slice(body, "scaladoc")
+        val doc      = slice(body, "verify")
         val seed     = slice(body, "cache-seed")
         !format.contains("needs:") && format.contains("scala-cli") && format.contains("fmt --check .") &&
         format.contains("v1.14.0") &&
@@ -314,12 +439,12 @@ object VerifyJobSpec extends HistosSpec:
         waitsForSuccess(compile, "affected, format") &&
         compile.contains("./histos compile --tests") && compile.contains("actions/cache/save@") &&
         compile.contains("actions: write") && !compile.contains("npm ci") &&
-        waitsForSuccess(suite, "affected, format, compile, versions, workflow, supply-chain") && suite.contains(
+        waitsForSuccess(suite, "affected, format, compile, verify") && suite.contains(
           "actions/cache/restore@"
         ) &&
         !suite.contains("actions/cache/save@") && !suite.contains("actions: write") &&
         doc.contains("needs: [affected, format, compile]") && doc.contains("actions/cache/restore@") &&
-        doc.contains("needs.*.result") &&
+        !doc.contains("actions/cache/save@") &&
         seed.contains("needs: [affected, format, compile]") && seed.contains("needs.*.result"))
     },
     test("a workflow-only doctor drops preflight and keeps the supply-chain doctor") {
@@ -328,11 +453,10 @@ object VerifyJobSpec extends HistosSpec:
         NpmLock.Absent,
       )
       assertTrue(text.exists: body =>
-        val supply = slice(body, "supply-chain")
+        val supply = slice(body, "verify")
         !slice(body, "test").contains("--preflight") && !slice(body, "affected").contains("--preflight") &&
         !slice(body, "compile").contains("--preflight") && !supply.contains("--preflight") &&
-        supply.contains("./histos doctor") && supply.contains("./histos workflow --check") &&
-        supply.contains("./histos deps audit"))
+        supply.contains("./histos verify") && supply.contains("histos-osv-"))
     },
     test("a pin verify task runs on the setup action and does not publish") {
       val task = VerifyTask(JobName("client"), host, ClientLink.Skip)
@@ -340,7 +464,8 @@ object VerifyJobSpec extends HistosSpec:
       assertTrue(
         text.map { body =>
           val job = slice(body, "client")
-          waitsForSuccess(job, "affected") && job.contains("./histos run host") && job.contains(Setup)
+          waitsForSuccess(job, "affected, format, compile") && job.contains("./histos verify --job client") && job
+            .contains(Setup)
         } == Right(true),
         text.map(_.contains("toolchain install --client")) == Right(false),
         text.map(_.contains("publish:")) == Right(false),
@@ -352,7 +477,7 @@ object VerifyJobSpec extends HistosSpec:
       val text  = render(Projects.scalafmt.verify(task)(api), NpmLock.Absent)
       assertTrue(text.exists: body =>
         val job = slice(body, "browser-check")
-        waitsForSuccess(job, "affected") && job.contains(s"./histos run ${audit.render}"))
+        waitsForSuccess(job, "affected, format, compile") && job.contains("./histos verify --job browser-check"))
     },
     test("jsdom with a lockfile runs npm ci after node and before the suite") {
       val web  = module("web", Js)(ScalaVersion("3.10.1")).jsEnv(JsEnv.Jsdom)
@@ -454,7 +579,7 @@ object VerifyJobSpec extends HistosSpec:
         text.map { body =>
           val suite = slice(body, "test")
           val seed  = slice(body, "cache-seed")
-          val doc   = slice(body, "scaladoc")
+          val doc   = slice(body, "verify")
           suite.contains("npm ci") && !seed.contains("npm ci") && !doc.contains("npm ci") &&
           !slice(body, "compile").contains("npm ci") && slice(body, "compile").contains("setup-node") &&
           seed.contains("setup-node") && doc.contains("setup-node")

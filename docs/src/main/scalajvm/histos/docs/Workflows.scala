@@ -55,12 +55,80 @@ so the job stays on `java -jar`. CI does not pack this checkout and hand that ja
 the next job. There is no generated `publish` job, and Histos does not generate a
 `client` job.
 
-A catalog with a ship also gets a `compatibility` job. It runs `histos publish check`.
-`histos publish local` stays a command you run on a machine. It writes the local Ivy
-repository and does not upload, so a generated workflow cannot install its result.
+The `verify` job runs a single `./histos verify` step. It restores the compile store
+once and prepares tools selected by the checks. The command loads the build once
+and reports each check by name as it finishes. With separate jobs, `compile` saves
+the compile store key.
+
+The default checks are `supply-chain` and `workflow`; a catalog with ships adds
+`versions` and `semver-check`, and `docCheck` adds `scaladoc`. `SupplyChain.checkName`
+sets the name reported for the supply-chain check. Use `verify` in required status
+checks and plugin job dependencies that previously named one of the merged jobs.
+
+Configure the same checks for local runs and CI in `histos.scala`:
+
+```scala
+Projects
+  .withoutVerify(VerifyCheck.Scaladoc)
+  .verify(VerifyTask.InProcess(JobName("host-check"), VerifyRun.BuiltIn(TaskName("host"))))
+```
+
+With no prerequisite edges, the retained defaults run first, followed by the
+configured tasks in order. `VerifyRun.Plugin` and `VerifyRun.Tests` also work
+in-process. Existing `VerifyTask(...)` declarations select named CI lanes when no
+explicit projection is set. Their tasks also run during local verification.
+
+`histos publish local` writes to the local Ivy repository on your machine; it does
+not upload artifacts that a runner could install.
 """,
       cite[histos.workflow.CiInstall.type](_.ActionPath),
       cite[histos.workflow.Workflow.type](_.requiredJobs),
+    ),
+    section("Project task dependencies and job projection")(
+      md"""
+Use `ProjectNeed` to declare a prerequisite. By default tasks share the `verify`
+job. `TaskProjection.Split` gives each task a `verify-<task-id>` job.
+`TaskProjection.Mixed` assigns tasks to named `TaskGroup`s, with any remaining
+checks sharing `verify-checks`. `TaskProjection.Together` explicitly groups every
+task. Job dependencies follow task dependencies. With split and mixed projections,
+`verify` aggregates all projected jobs and fails if any required job fails, is
+cancelled, or is skipped. Require `verify` and, when emitted, `test`.
+
+An explicit `Together` projection whose final task is `VerifyRun.Tests(TestSelection())`
+can cover both stock jobs. It does so when every module uses the ordinary suite lane,
+there are no matrix splits, and cache promotion uses the default `Rebuild` strategy.
+`verify` compiles main and test classes once before running project tasks. The
+semver check, Scaladoc and suite use those products in the same invocation. The
+suite runs in full on pull requests. CI runs the format check and saves the compile
+store in `verify`; it emits `affected` only for a contributed job that needs it.
+
+For example, when the JVM module `app` depends on `core`:
+
+```scala
+val coreClasses = ProjectTaskId.named("core-classes")
+val appClasses = ProjectTaskId.named("app-classes")
+val version = ScalaVersion("3.10.1")
+Projects
+  .projectTask(ProjectTask(coreClasses, ProjectAction.Compile(Cell(ProjectName("core"), version, Jvm)),
+    product = Some(ProjectProduct.Classes())))
+  .projectTask(ProjectTask(appClasses, ProjectAction.Compile(Cell(ProjectName("app"), version, Jvm)),
+    needs = List(ProjectNeed(coreClasses, Some(TaskHandoff.Product)))))
+  .projectTasksIn(TaskProjection.Split)(core, app)
+```
+
+A cross-job edge must name `TaskHandoff.Product` or `TaskHandoff.Receipt`. A receipt
+proves a status-only prerequisite completed. JVM main-class products include the
+class directory and the metadata the downstream compiler reads. Declare the complete
+upstream class closure as product needs; cuts through generated inputs are rejected.
+
+The Actions artifact store stages products for one workflow run, uploads with one-day
+retention, and passes the exact artifact ID and manifest SHA-256 to downstream jobs.
+Histos verifies the manifest identity, paths, and every file digest before it exposes a
+scoped copy to the consumer. Missing, extra, or tampered content fails verification.
+Caches such as Coursier, LLVM, and the Histos compile store only speed up work; a cache
+hit cannot satisfy a handoff. The OCI digest contract is reserved for a future registry
+transport; workflows that request that backend fail generation today.
+"""
     ),
     section("Job timeout")(
       md"""
@@ -87,11 +155,16 @@ default on a Histos site, when a plugin does not choose, is both.
       cite[histos.plugin.SiteJob](_.render),
       cite[histos.plugin.Site](_.dir),
     ),
-    section("How this site is published")(
+    section("Histos's own CI")(
       md"""
-This site asks for automatic publish only. A push to the default branch builds the site
-and deploys it. A pull request does not run that job, so a review does not overwrite the
-published pages. The first time it deploys, GitHub Pages has to be set to deploy from
+Histos declares the full suite last in an explicit `Together` projection. Its `ci.yml`
+runs `verify`, `docs`, `pages`, and `dependency-snapshot`. Require only `verify` in
+branch protection. Formatting and compile-cache seeding happen in `verify`, and the
+full suite removes the need for affected-module detection.
+
+`docs` builds the site after `verify`, including on pull requests. On a push to the
+default branch, `pages` deploys the built site and `dependency-snapshot` submits the
+dependency graph to GitHub. For the first deploy, set GitHub Pages to deploy from
 GitHub Actions.
 """,
       cite[histos.plugin.SitePublish].signature,

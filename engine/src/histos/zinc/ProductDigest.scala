@@ -1,16 +1,10 @@
 package histos.zinc
 
 import histos.jdk.{Sha256, Sha256Digest}
-import histos.workspace.{IoFailure, IoFault}
+import histos.workspace.{IoFailure, IoFault, ManagedRoots}
+import histos.workspace.ManagedRoots.Origin
 
-import java.io.{
-  ByteArrayInputStream,
-  ByteArrayOutputStream,
-  DataInputStream,
-  DataOutputStream,
-  IOException,
-  UncheckedIOException,
-}
+import java.io.{ByteArrayInputStream, ByteArrayOutputStream, DataInputStream, DataOutputStream, IOException}
 import java.nio.charset.StandardCharsets
 import java.nio.file.{Files, Path}
 import java.util.zip.ZipFile
@@ -115,24 +109,22 @@ object ProductDigest:
   private def classFiles(root: Path): Either[CompileError, List[(String, Path)]] =
     if !Files.isDirectory(root) then Left(CompileError.Io(IoFailure(root, IoFault.Stat)))
     else
-      val opened =
-        try Right(Files.walk(root))
-        catch case _: IOException => Left(CompileError.Io(IoFailure(root, IoFault.Walk)))
-      opened.flatMap: walk =>
-        try
-          val found = walk.iterator.asScala.flatMap: path =>
-            val file = Option(path.getFileName).map(_.toString)
-            file match
-              case Some(name) if Files.isRegularFile(path) && name.endsWith(".class") =>
-                val relative = root.relativize(path).iterator.asScala.map(_.toString).mkString("/")
-                if relative.startsWith("..") || relative.startsWith("/") then None
-                else Some(relative -> path)
-              case _ => None
-          Right(found.toList.sortBy(_._1))
-        catch
-          case _: IOException | _: UncheckedIOException =>
-            Left(CompileError.Io(IoFailure(root, IoFault.Walk)))
-        finally walk.close()
+      ManagedRoots
+        .directory(Origin.BuildProducts, root)
+        .left
+        .map(CompileError.Io(_))
+        .flatMap: managed =>
+          managed
+            .walkEntries()
+            .left
+            .map(CompileError.Io(_))
+            .map: entries =>
+              entries
+                .filter(entry => entry.attributes.isRegularFile && entry.path.toString.endsWith(".class"))
+                .flatMap: entry =>
+                  val relative = managed.path.relativize(entry.path).iterator.asScala.map(_.toString).mkString("/")
+                  Option.unless(relative.startsWith("..") || relative.startsWith("/"))(relative -> entry.path)
+                .sortBy(_._1)
 
   private def readBytes(path: Path): Either[CompileError, Array[Byte]] =
     try Right(Files.readAllBytes(path))

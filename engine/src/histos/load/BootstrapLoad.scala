@@ -54,7 +54,7 @@ import histos.PluginRef
 import histos.report.WireJson.given
 import histos.resolve.{DependencyLock, LinkToken, LockCodec, LockedPlugin, Resolve}
 import histos.toolchain.{HostCompilerInputs, HostCompilerSession, HostToolRole}
-import histos.workspace.{IoFailure, IoFault}
+import histos.workspace.{IoFailure, IoFault, ManagedRoots}
 import histos.{
   CatalogSpec,
   Dep,
@@ -536,54 +536,16 @@ private[histos] object BootstrapLoad:
               found.organization == dependency.organization && found.name == dependency.name &&
               found.revision == dependency.revision
             case PluginCoordinate.Module(_) => false
-    copyCoordinates(graph, coordinates)
+    graph.withBootstrap(graph.resolution, coordinates)
 
   private def normalize(catalog: Resolution, graph: ProjectGraph): Either[BootstrapError, ProjectGraph] =
     graph.intent match
       case ResolutionIntent.Inherit =>
-        Right(copyResolution(graph, catalog))
+        Right(graph.withBootstrap(catalog, graph.coordinates))
       case ResolutionIntent.Select(selected) if selected == catalog =>
         Right(graph)
       case ResolutionIntent.Select(selected) =>
         Left(BootstrapError.ResolutionConflict(catalog, selected))
-
-  private def copyResolution(graph: ProjectGraph, resolution: Resolution): ProjectGraph =
-    copy(graph, resolution, graph.coordinates)
-
-  private def copyCoordinates(graph: ProjectGraph, coordinates: List[PluginCoordinate]): ProjectGraph =
-    copy(graph, graph.resolution, coordinates)
-
-  private def copy(
-      graph: ProjectGraph,
-      resolution: Resolution,
-      coordinates: List[PluginCoordinate],
-  ): ProjectGraph =
-    ProjectGraph.trusted(
-      graph.projects,
-      graph.splits,
-      graph.catalog,
-      graph.organization,
-      graph.resolvers,
-      graph.plugins,
-      graph.tools,
-      graph.runnerTools,
-      graph.facts,
-      graph.promote,
-      graph.testLog,
-      resolution,
-      graph.docCheck,
-      graph.ci,
-      graph.supply,
-      graph.coverage,
-      graph.coverageExcludes,
-      graph.formatting,
-      coordinates,
-      graph.ciSetup,
-      graph.theme,
-      graph.intent,
-      graph.verify,
-      graph.parallelism,
-    )
 
   /** A module `val` is a field on some Scala encodings and only an accessor on others. The accessor and the field are
     * the same value.
@@ -940,15 +902,16 @@ private[load] object VerifiedClosure:
     else Some(Nil)
 
   private def tree(root: Path): Option[List[ArtifactEntry]] =
-    val walk = Files.walk(root)
-    try
-      walk.iterator.asScala.foldLeft[Option[List[ArtifactEntry]]](Some(Nil)): (acc, file) =>
-        acc.flatMap: found =>
-          if !Files.isRegularFile(file) then Some(found)
-          else
-            val name = root.relativize(file).toString.replace('\\', '/')
-            recorded(name, Files.readAllBytes(file)).map(found :+ _)
-    finally walk.close()
+    for
+      directory       <- ManagedRoots.directory(ManagedRoots.Origin.Classpath, root).toOption
+      entries         <- directory.walkEntries().toOption
+      recordedEntries <- entries
+        .filter(_.attributes.isRegularFile)
+        .foldLeft[Option[List[ArtifactEntry]]](Some(Nil)): (acc, entry) =>
+          acc.flatMap: found =>
+            val name = directory.path.relativize(entry.path).toString.replace('\\', '/')
+            recorded(name, Files.readAllBytes(entry.path)).map(found :+ _)
+    yield recordedEntries
 
   private def archive(path: Path): Option[List[ArtifactEntry]] =
     val zip = new ZipFile(path.toFile)

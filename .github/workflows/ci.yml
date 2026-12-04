@@ -9,12 +9,18 @@ on:
 permissions:
   contents: read
 jobs:
-  format:
+  verify:
+    if: "github.event_name == 'pull_request' || github.event_name == 'workflow_dispatch' || github.event_name == 'push'"
     runs-on: ubuntu-26.04
     permissions:
       contents: read
+      actions: write
+      issues: write
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: "0"
+          fetch-tags: "true"
       - run: |
           set -euo pipefail
           case "${{ runner.arch }}" in
@@ -31,107 +37,8 @@ jobs:
           gzip -dc "$dir/scala-cli.gz" > "$dir/scala-cli"
           chmod +x "$dir/scala-cli"
           "$dir/scala-cli" fmt --check .
-  affected:
-    needs: [format]
-    runs-on: ubuntu-26.04
-    permissions:
-      actions: read
-      contents: read
-    outputs:
-      modules: ${{ steps.affected.outputs.modules }}
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          fetch-depth: "0"
-          fetch-tags: "true"
-      - uses: early-effect/histos/.github/actions/setup@f5731b2d361be50f9c99be139572ab62e4a79b88 # f5731b2d361be50f9c99be139572ab62e4a79b88
-      - id: affected
-        env:
-          GH_TOKEN: ${{ github.token }}
-          PR_BASE: ${{ github.event.pull_request.base.sha }}
-        run: |
-          base=all
-          if [ "$GITHUB_EVENT_NAME" = "pull_request" ]; then
-            base="$PR_BASE"
-          elif [ "$GITHUB_EVENT_NAME" = "push" ]; then
-            last=$(gh api "/repos/${GITHUB_REPOSITORY}/actions/workflows/ci.yml/runs?event=push&status=success&branch=${GITHUB_REF_NAME}&per_page=1" --jq '.workflow_runs[0].head_sha // empty' || true)
-            if [ -n "$last" ] && git merge-base --is-ancestor "$last" HEAD; then
-              base="$last"
-            fi
-          fi
-          modules=$(./histos affected --base "$base" || echo '["all"]')
-          echo "modules=$modules" >> "$GITHUB_OUTPUT"
-  compile:
-    needs: [affected, format]
-    if: "github.event_name == 'pull_request' || github.event_name == 'workflow_dispatch' || github.event_name == 'push'"
-    runs-on: ubuntu-26.04
-    permissions:
-      actions: write
-      contents: read
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-      - uses: early-effect/histos/.github/actions/setup@f5731b2d361be50f9c99be139572ab62e4a79b88 # f5731b2d361be50f9c99be139572ab62e4a79b88
-      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
-        with:
-          node-version: "25"
-      - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
-        id: llvm
-        with:
-          path: "${{ runner.temp }}/llvm"
-          key: "llvm-21.1.8-${{ runner.os }}-${{ runner.arch }}"
-      - run: |
-          dir="${{ runner.temp }}/llvm"
-          if [ "${{ steps.llvm.outputs.cache-hit }}" != "true" ]; then
-            mkdir -p "$dir"
-            curl -fsSL "https://github.com/llvm/llvm-project/releases/download/llvmorg-21.1.8/LLVM-21.1.8-Linux-X64.tar.xz" -o "$dir/llvm.tar.xz"
-            expected="b3b7f2801d15d50736acea3c73982994d025b01c2f035b91ae3b49d1b575732b"
-            got=$(openssl dgst -sha256 "$dir/llvm.tar.xz" | awk '{print $NF}')
-            [ "$got" = "$expected" ] || { echo "llvm checksum mismatch" >&2; exit 1; }
-            tar -xJf "$dir/llvm.tar.xz" -C "$dir" --strip-components=1
-            rm "$dir/llvm.tar.xz"
-          fi
-          test -x "$dir/bin/clang"
-          echo "$dir/bin" >> "$GITHUB_PATH"
-          if [ -n "$LD_LIBRARY_PATH" ]; then
-            echo "LD_LIBRARY_PATH=$dir/lib:$LD_LIBRARY_PATH" >> "$GITHUB_ENV"
-          else
-            echo "LD_LIBRARY_PATH=$dir/lib" >> "$GITHUB_ENV"
-          fi
-      - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
-        with:
-          path: "~/.cache/coursier/v1"
-          key: "coursier-${{ hashFiles('histos.scala') }}-${{ runner.os }}-${{ runner.arch }}"
-      - uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
-        id: store
-        with:
-          path: "~/.cache/histos"
-          key: "histos-store-${{ case(github.event_name == 'pull_request', format('pr-{0}', github.event.pull_request.number), 'main') }}-${{ runner.os }}-${{ runner.arch }}"
-      - run: "./histos compile --tests"
-        env:
-          HISTOS_CACHE_NAMESPACE: "${{ case(github.event_name == 'pull_request', format('pr/{0}', github.event.pull_request.number), 'main') }}"
-          HISTOS_CACHE_MODE: "write"
-      - if: "always()"
-        env:
-          GH_TOKEN: ${{ github.token }}
-          STORE_KEY: "histos-store-${{ case(github.event_name == 'pull_request', format('pr-{0}', github.event.pull_request.number), 'main') }}-${{ runner.os }}-${{ runner.arch }}"
-        run: |
-          if [ "${{ steps.store.outputs.cache-hit }}" = "true" ]; then
-            gh api --method DELETE /repos/${GITHUB_REPOSITORY}/actions/caches?key=${STORE_KEY}
-          fi
-      - if: "always()"
-        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
-        with:
-          path: "~/.cache/histos"
-          key: "histos-store-${{ case(github.event_name == 'pull_request', format('pr-{0}', github.event.pull_request.number), 'main') }}-${{ runner.os }}-${{ runner.arch }}"
-  test:
-    needs: [affected, format, compile, versions, workflow, supply-chain]
-    if: "github.event_name == 'pull_request' || github.event_name == 'workflow_dispatch' || github.event_name == 'push'"
-    runs-on: ubuntu-26.04
-    permissions:
-      contents: read
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-      - uses: early-effect/histos/.github/actions/setup@f5731b2d361be50f9c99be139572ab62e4a79b88 # f5731b2d361be50f9c99be139572ab62e4a79b88
+      - run: git remote set-head origin --auto
+      - uses: early-effect/histos/.github/actions/setup@1a0d097acb7c08100a547f337d61404a03a01557 # 1a0d097acb7c08100a547f337d61404a03a01557
       - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
         with:
           node-version: "25"
@@ -236,96 +143,45 @@ jobs:
         with:
           path: "~/.cache/histos"
           key: "histos-store-${{ case(github.event_name == 'pull_request', format('pr-{0}', github.event.pull_request.number), 'main') }}-${{ runner.os }}-${{ runner.arch }}"
-      - run: "./histos test --affected '${{ needs.affected.outputs.modules }}'"
-        env:
-          HISTOS_CACHE_NAMESPACE: "${{ case(github.event_name == 'pull_request', format('pr/{0}', github.event.pull_request.number), 'main') }}"
-          HISTOS_CACHE_MODE: "write"
-  versions:
-    if: "github.event_name == 'pull_request' || github.event_name == 'workflow_dispatch' || github.event_name == 'push'"
-    needs: [affected]
-    runs-on: ubuntu-26.04
-    permissions:
-      contents: read
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-      - uses: early-effect/histos/.github/actions/setup@f5731b2d361be50f9c99be139572ab62e4a79b88 # f5731b2d361be50f9c99be139572ab62e4a79b88
-      - run: "./histos run versions"
-  compatibility:
-    needs: [affected, format, compile]
-    if: "(github.event_name == 'pull_request' || github.event_name == 'workflow_dispatch' || github.event_name == 'push') && (!cancelled() && !contains(needs.*.result, 'failure'))"
-    runs-on: ubuntu-26.04
-    permissions:
-      contents: read
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-      - uses: early-effect/histos/.github/actions/setup@f5731b2d361be50f9c99be139572ab62e4a79b88 # f5731b2d361be50f9c99be139572ab62e4a79b88
       - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
-          path: "~/.cache/coursier/v1"
-          key: "coursier-${{ hashFiles('histos.scala') }}-${{ runner.os }}-${{ runner.arch }}"
-      - uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
-        id: store
+          path: ~/.cache/histos/advisories
+          key: histos-osv-${{ hashFiles('dependencies.lock') }}-${{ github.run_id }}
+          restore-keys: histos-osv-
+      - id: app
+        continue-on-error: true
+        uses: actions/create-github-app-token@64ab729a6294000f5aa4a4bc0b73d1f32bc45510 # v3.3.0
         with:
-          path: "~/.cache/histos"
-          key: "histos-store-${{ case(github.event_name == 'pull_request', format('pr-{0}', github.event.pull_request.number), 'main') }}-${{ runner.os }}-${{ runner.arch }}"
-      - run: |
-          base=all
-          if [ "$GITHUB_EVENT_NAME" = "pull_request" ]; then
-            base="$PR_BASE"
-          elif [ "$GITHUB_EVENT_NAME" = "push" ]; then
-            last=$(gh api "/repos/${GITHUB_REPOSITORY}/actions/workflows/ci.yml/runs?event=push&status=success&branch=${GITHUB_REF_NAME}&per_page=1" --jq '.workflow_runs[0].head_sha // empty' || true)
-            if [ -n "$last" ] && git merge-base --is-ancestor "$last" HEAD; then
-              base="$last"
-            fi
-          fi
-          ./histos publish check --base "$base"
+          client-id: ${{ secrets.HISTOS_APP_ID }}
+          private-key: ${{ secrets.HISTOS_APP_PRIVATE_KEY }}
+          permission-contents: write
+          permission-pull-requests: write
+          permission-workflows: write
+      - run: ./histos verify
         env:
           GH_TOKEN: ${{ github.token }}
+          HISTOS_SECRET_PRESENT_HISTOS_APP_ID: ${{ secrets.HISTOS_APP_ID != '' }}
+          HISTOS_SECRET_PRESENT_HISTOS_APP_PRIVATE_KEY: ${{ secrets.HISTOS_APP_PRIVATE_KEY != '' }}
+          HISTOS_STEP_APP: ${{ steps.app.outcome }}
+          HISTOS_VERIFY_DOCTOR_TOKEN: ${{ steps.app.outputs.token }}
           PR_BASE: ${{ github.event.pull_request.base.sha }}
-  scaladoc:
-    needs: [affected, format, compile]
-    if: "(github.event_name == 'pull_request' || github.event_name == 'workflow_dispatch' || github.event_name == 'push') && (!cancelled() && !contains(needs.*.result, 'failure'))"
-    runs-on: ubuntu-26.04
-    permissions:
-      contents: read
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-      - uses: early-effect/histos/.github/actions/setup@f5731b2d361be50f9c99be139572ab62e4a79b88 # f5731b2d361be50f9c99be139572ab62e4a79b88
-      - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
-        id: llvm
-        with:
-          path: "${{ runner.temp }}/llvm"
-          key: "llvm-21.1.8-${{ runner.os }}-${{ runner.arch }}"
-      - run: |
-          dir="${{ runner.temp }}/llvm"
-          if [ "${{ steps.llvm.outputs.cache-hit }}" != "true" ]; then
-            mkdir -p "$dir"
-            curl -fsSL "https://github.com/llvm/llvm-project/releases/download/llvmorg-21.1.8/LLVM-21.1.8-Linux-X64.tar.xz" -o "$dir/llvm.tar.xz"
-            expected="b3b7f2801d15d50736acea3c73982994d025b01c2f035b91ae3b49d1b575732b"
-            got=$(openssl dgst -sha256 "$dir/llvm.tar.xz" | awk '{print $NF}')
-            [ "$got" = "$expected" ] || { echo "llvm checksum mismatch" >&2; exit 1; }
-            tar -xJf "$dir/llvm.tar.xz" -C "$dir" --strip-components=1
-            rm "$dir/llvm.tar.xz"
+          HISTOS_CACHE_NAMESPACE: "${{ case(github.event_name == 'pull_request', format('pr/{0}', github.event.pull_request.number), 'main') }}"
+          HISTOS_CACHE_MODE: "write"
+      - if: "success() && (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository)"
+        env:
+          GH_TOKEN: ${{ github.token }}
+          STORE_KEY: "histos-store-${{ case(github.event_name == 'pull_request', format('pr-{0}', github.event.pull_request.number), 'main') }}-${{ runner.os }}-${{ runner.arch }}"
+        run: |
+          if [ "${{ steps.store.outputs.cache-hit }}" = "true" ]; then
+            gh api --method DELETE /repos/${GITHUB_REPOSITORY}/actions/caches?key=${STORE_KEY}
           fi
-          test -x "$dir/bin/clang"
-          echo "$dir/bin" >> "$GITHUB_PATH"
-          if [ -n "$LD_LIBRARY_PATH" ]; then
-            echo "LD_LIBRARY_PATH=$dir/lib:$LD_LIBRARY_PATH" >> "$GITHUB_ENV"
-          else
-            echo "LD_LIBRARY_PATH=$dir/lib" >> "$GITHUB_ENV"
-          fi
-      - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
-        with:
-          path: "~/.cache/coursier/v1"
-          key: "coursier-${{ hashFiles('histos.scala') }}-${{ runner.os }}-${{ runner.arch }}"
-      - uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
-        id: store
+      - if: "success() && (steps.store.outputs.cache-hit != 'true' || github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository)"
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: "~/.cache/histos"
           key: "histos-store-${{ case(github.event_name == 'pull_request', format('pr-{0}', github.event.pull_request.number), 'main') }}-${{ runner.os }}-${{ runner.arch }}"
-      - run: "./histos run doc"
   docs:
-    needs: [format, compile]
+    needs: verify
     if: "(github.event_name == 'pull_request' || (github.event_name == 'push' && github.ref == format('refs/heads/{0}', github.event.repository.default_branch)) || github.event_name == 'workflow_dispatch') && (!cancelled() && !contains(needs.*.result, 'failure'))"
     runs-on: ubuntu-26.04
     permissions:
@@ -333,7 +189,7 @@ jobs:
       actions: write
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-      - uses: early-effect/histos/.github/actions/setup@f5731b2d361be50f9c99be139572ab62e4a79b88 # f5731b2d361be50f9c99be139572ab62e4a79b88
+      - uses: early-effect/histos/.github/actions/setup@1a0d097acb7c08100a547f337d61404a03a01557 # 1a0d097acb7c08100a547f337d61404a03a01557
       - uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         id: store
         with:
@@ -345,7 +201,7 @@ jobs:
         with:
           path: "target/site"
   pages:
-    needs: [docs, affected, compile, workflow, supply-chain, test, versions, compatibility, scaladoc, format]
+    needs: [docs, verify]
     if: "(github.event_name == 'push' && github.ref == format('refs/heads/{0}', github.event.repository.default_branch)) && !cancelled() && !contains(needs.*.result, 'failure') && !contains(needs.*.result, 'cancelled')"
     runs-on: ubuntu-26.04
     environment:
@@ -362,214 +218,15 @@ jobs:
     steps:
       - id: deployment
         uses: actions/deploy-pages@368f82528645a54fb793d4d04e342629a3f51346 # v5.0.1
-  cache-seed:
-    needs: [affected, format, compile]
-    if: "(github.event_name == 'push' && github.ref == format('refs/heads/{0}', github.event.repository.default_branch)) && (!cancelled() && !contains(needs.*.result, 'failure'))"
-    runs-on: ubuntu-26.04
-    permissions:
-      actions: write
-      contents: read
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-      - uses: early-effect/histos/.github/actions/setup@f5731b2d361be50f9c99be139572ab62e4a79b88 # f5731b2d361be50f9c99be139572ab62e4a79b88
-      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
-        with:
-          node-version: "25"
-      - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
-        id: llvm
-        with:
-          path: "${{ runner.temp }}/llvm"
-          key: "llvm-21.1.8-${{ runner.os }}-${{ runner.arch }}"
-      - run: |
-          dir="${{ runner.temp }}/llvm"
-          if [ "${{ steps.llvm.outputs.cache-hit }}" != "true" ]; then
-            mkdir -p "$dir"
-            curl -fsSL "https://github.com/llvm/llvm-project/releases/download/llvmorg-21.1.8/LLVM-21.1.8-Linux-X64.tar.xz" -o "$dir/llvm.tar.xz"
-            expected="b3b7f2801d15d50736acea3c73982994d025b01c2f035b91ae3b49d1b575732b"
-            got=$(openssl dgst -sha256 "$dir/llvm.tar.xz" | awk '{print $NF}')
-            [ "$got" = "$expected" ] || { echo "llvm checksum mismatch" >&2; exit 1; }
-            tar -xJf "$dir/llvm.tar.xz" -C "$dir" --strip-components=1
-            rm "$dir/llvm.tar.xz"
-          fi
-          test -x "$dir/bin/clang"
-          echo "$dir/bin" >> "$GITHUB_PATH"
-          if [ -n "$LD_LIBRARY_PATH" ]; then
-            echo "LD_LIBRARY_PATH=$dir/lib:$LD_LIBRARY_PATH" >> "$GITHUB_ENV"
-          else
-            echo "LD_LIBRARY_PATH=$dir/lib" >> "$GITHUB_ENV"
-          fi
-      - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
-        id: playwright
-        with:
-          path: |
-            ~/.cache/chekhov/playwright/1.62.1
-            ~/.cache/ms-playwright
-          key: "playwright-1.62.1-${{ runner.os }}-${{ runner.arch }}"
-      - run: |
-          dir="$HOME/.cache/chekhov/playwright/1.62.1"
-          if [ "${{ steps.playwright.outputs.cache-hit }}" != "true" ]; then
-            mkdir -p "$dir"
-            npm install --prefix "$dir" --no-fund --no-audit --no-progress playwright@1.62.1
-            node "$dir/node_modules/playwright/cli.js" install firefox
-          fi
-          test -d "$dir/node_modules/playwright"
-          
-          apt=$(mktemp -d)
-          trap 'rm -rf "$apt"' EXIT
-          sudo_path=$(command -v sudo)
-          sourceparts=
-          # Playwright elevates only apt. Match its request without executing its shell text as root.
-          cat > "$apt/sudo" <<'SUDO'
-          #!/bin/bash
-          prefix='apt-get update&& apt-get install -y --no-install-recommends '
-          package='[a-z0-9]([a-z0-9.+-]*[a-z0-9])?'
-          if [[ $# != 4 || $1 != -- || $2 != sh || $3 != -c || $4 != "$prefix"* ]]; then
-            echo 'Unexpected Playwright sudo request' >&2
-            exit 1
-          fi
-          names=${4#"$prefix"}
-          if [[ ! $names =~ ^$package(\ $package)*$ ]]; then
-            echo 'Unexpected Playwright apt package list' >&2
-            exit 1
-          fi
-          IFS=' ' read -r -a packages <<< "$names"
-          exec "$HISTOS_PLAYWRIGHT_SUDO" -n -- /usr/bin/timeout --kill-after=5s 180s /bin/bash -c '
-            opts=(-o Acquire::Retries=1 -o Acquire::http::Timeout=10 -o Acquire::https::Timeout=10
-                  -o APT::Update::Error-Mode=any)
-            if [[ -n $1 ]]; then opts+=(-o "Dir::Etc::sourceparts=$1"); fi
-            shift
-            apt-get "${opts[@]}" update && apt-get "${opts[@]}" install -y --no-install-recommends "$@"
-          ' histos-playwright "$HISTOS_PLAYWRIGHT_SOURCEPARTS" "${packages[@]}"
-          SUDO
-          chmod +x "$apt/sudo"
-          install_deps() {
-            PATH="$apt:$PATH" HISTOS_PLAYWRIGHT_SUDO="$sudo_path" HISTOS_PLAYWRIGHT_SOURCEPARTS="$sourceparts" \
-              node "$dir/node_modules/playwright/cli.js" install-deps firefox
-          }
-          if install_deps; then
-            exit 0
-          else
-            status=$?
-          fi
-          
-          # Bypass the runner's mirror list without editing the installed sources or their signing keys.
-          sourceparts="$apt/sources.list.d"
-          cp -R /etc/apt/sources.list.d "$sourceparts"
-          cp "$sourceparts/ubuntu.sources" "$apt/ubuntu.sources"
-          for mirror in azure.archive.ubuntu.com archive.ubuntu.com; do
-            echo "Playwright dependency install exited $status; retrying with https://$mirror/ubuntu" >&2
-            sed -E "/^URIs:/ s#(mirror\+file:/etc/apt/apt-mirrors\.txt|https?://(azure\.archive|archive|security)\.ubuntu\.com/ubuntu/?)([[:space:]]|$)#https://$mirror/ubuntu/\3#g" \
-              "$apt/ubuntu.sources" > "$apt/sources.list.d/ubuntu.sources"
-            if install_deps; then
-              exit 0
-            else
-              status=$?
-            fi
-          done
-          exit "$status"
-      - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
-        with:
-          path: "~/.cache/coursier/v1"
-          key: "coursier-${{ hashFiles('histos.scala') }}-${{ runner.os }}-${{ runner.arch }}"
-      - uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
-        id: store
-        with:
-          path: "~/.cache/histos"
-          key: "histos-store-${{ case(github.event_name == 'pull_request', format('pr-{0}', github.event.pull_request.number), 'main') }}-${{ runner.os }}-${{ runner.arch }}"
-      - run: "./histos compile"
-        env:
-          HISTOS_CACHE_NAMESPACE: "main"
-          HISTOS_CACHE_MODE: "write"
-      - if: "always()"
-        env:
-          GH_TOKEN: ${{ github.token }}
-          STORE_KEY: "histos-store-${{ case(github.event_name == 'pull_request', format('pr-{0}', github.event.pull_request.number), 'main') }}-${{ runner.os }}-${{ runner.arch }}"
-        run: |
-          if [ "${{ steps.store.outputs.cache-hit }}" = "true" ]; then
-            gh api --method DELETE /repos/${GITHUB_REPOSITORY}/actions/caches?key=${STORE_KEY}
-          fi
-      - if: "always()"
-        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
-        with:
-          path: "~/.cache/histos"
-          key: "histos-store-${{ case(github.event_name == 'pull_request', format('pr-{0}', github.event.pull_request.number), 'main') }}-${{ runner.os }}-${{ runner.arch }}"
-  workflow:
-    if: "github.event_name == 'pull_request' || github.event_name == 'workflow_dispatch' || github.event_name == 'push'"
-    needs: [affected]
-    runs-on: ubuntu-26.04
-    permissions:
-      contents: read
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          fetch-depth: "0"
-          fetch-tags: "true"
-      - run: git remote set-head origin --auto
-      - uses: early-effect/histos/.github/actions/setup@f5731b2d361be50f9c99be139572ab62e4a79b88 # f5731b2d361be50f9c99be139572ab62e4a79b88
-      - id: app
-        continue-on-error: true
-        uses: actions/create-github-app-token@64ab729a6294000f5aa4a4bc0b73d1f32bc45510 # v3.3.0
-        with:
-          client-id: ${{ secrets.HISTOS_APP_ID }}
-          private-key: ${{ secrets.HISTOS_APP_PRIVATE_KEY }}
-          permission-contents: write
-          permission-pull-requests: write
-          permission-workflows: write
-      - run: ./histos doctor
-        env:
-          HISTOS_SECRET_PRESENT_HISTOS_APP_ID: ${{ secrets.HISTOS_APP_ID != '' }}
-          HISTOS_SECRET_PRESENT_HISTOS_APP_PRIVATE_KEY: ${{ secrets.HISTOS_APP_PRIVATE_KEY != '' }}
-          HISTOS_STEP_APP: ${{ steps.app.outcome }}
-          GH_TOKEN: ${{ steps.app.outputs.token || github.token }}
-      - run: "./histos workflow --check"
-  supply-chain:
-    needs: [affected]
-    runs-on: ubuntu-26.04
-    permissions:
-      contents: read
-      issues: write
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          fetch-depth: "0"
-          fetch-tags: "true"
-      - run: git remote set-head origin --auto
-      - uses: early-effect/histos/.github/actions/setup@f5731b2d361be50f9c99be139572ab62e4a79b88 # f5731b2d361be50f9c99be139572ab62e4a79b88
-      - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
-        with:
-          path: ~/.cache/histos/advisories
-          key: histos-osv-${{ hashFiles('dependencies.lock') }}-${{ github.run_id }}
-          restore-keys: histos-osv-
-      - id: app
-        continue-on-error: true
-        uses: actions/create-github-app-token@64ab729a6294000f5aa4a4bc0b73d1f32bc45510 # v3.3.0
-        with:
-          client-id: ${{ secrets.HISTOS_APP_ID }}
-          private-key: ${{ secrets.HISTOS_APP_PRIVATE_KEY }}
-          permission-contents: write
-          permission-pull-requests: write
-          permission-workflows: write
-      - run: ./histos doctor
-        env:
-          HISTOS_SECRET_PRESENT_HISTOS_APP_ID: ${{ secrets.HISTOS_APP_ID != '' }}
-          HISTOS_SECRET_PRESENT_HISTOS_APP_PRIVATE_KEY: ${{ secrets.HISTOS_APP_PRIVATE_KEY != '' }}
-          HISTOS_STEP_APP: ${{ steps.app.outcome }}
-          GH_TOKEN: ${{ steps.app.outputs.token || github.token }}
-      - run: ./histos workflow --check
-      - run: ./histos deps audit
-      - if: failure() && github.event_name != 'pull_request'
-        run: ./histos deps alert
-        env:
-          GH_TOKEN: ${{ github.token }}
   dependency-snapshot:
-    needs: [affected]
+    needs: [verify]
     if: "github.event_name == 'push' && github.ref == format('refs/heads/{0}', github.event.repository.default_branch)"
     runs-on: ubuntu-26.04
     permissions:
       contents: write
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-      - uses: early-effect/histos/.github/actions/setup@f5731b2d361be50f9c99be139572ab62e4a79b88 # f5731b2d361be50f9c99be139572ab62e4a79b88
+      - uses: early-effect/histos/.github/actions/setup@1a0d097acb7c08100a547f337d61404a03a01557 # 1a0d097acb7c08100a547f337d61404a03a01557
       - run: ./histos deps snapshot --submit
         env:
           GH_TOKEN: ${{ github.token }}

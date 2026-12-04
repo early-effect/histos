@@ -1,6 +1,7 @@
 package histos.publish
 
 import histos.process.ProcessTree
+import histos.workspace.Workspace
 
 import java.io.{ByteArrayInputStream, ByteArrayOutputStream, File, IOException}
 import java.nio.charset.StandardCharsets
@@ -227,7 +228,7 @@ object Signer:
     def sign(payload: Chunk[Byte]): IO[SignerError, Armor] =
       ZIO.scoped:
         for
-          dir <- ZIO.acquireRelease(directory)(delete)
+          dir <- Workspace.work("histos-sign").mapError(_ => SignerError.GpgIo)
           file   = dir.resolve("payload")
           signed = dir.resolve("payload.asc")
           _      <- ZIO.attemptBlocking(Files.write(file, payload.toArray)).mapError(_ => SignerError.GpgIo)
@@ -236,9 +237,6 @@ object Signer:
             if status == 0 then read(signed)
             else ZIO.fail(SignerError.GpgFailed(status))
         yield armor
-
-    private def directory: IO[SignerError, Path] =
-      ZIO.attemptBlocking(Files.createTempDirectory("histos-sign")).mapError(_ => SignerError.GpgIo)
 
     private def spawn(payload: Path, signed: Path): IO[SignerError, Int] =
       val start = ZIO.attemptBlocking(process(payload, signed)).mapError(_ => SignerError.GpgIo)
@@ -296,16 +294,6 @@ object Signer:
     private def stop(process: Process): UIO[Unit] =
       ProcessTree.of(process).flatMap(_.destroy)
 
-    private def delete(dir: Path): UIO[Unit] =
-      ZIO
-        .attemptBlocking:
-          if Files.exists(dir) then
-            val walk  = Files.walk(dir)
-            val paths =
-              try walk.iterator().asScala.toList
-              finally walk.close()
-            paths.sortBy(_.getNameCount).reverse.foreach(path => Files.deleteIfExists(path))
-        .ignore
   end Gpg
 end Signer
 

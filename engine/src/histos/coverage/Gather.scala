@@ -1,10 +1,9 @@
 package histos.coverage
 
-import histos.workspace.{IoFailure, IoFault, Workspace}
+import histos.workspace.{IoFailure, IoFault, ManagedRoots, Workspace}
+import histos.workspace.ManagedRoots.Origin
 
 import java.nio.file.{Files, Path}
-
-import scala.jdk.CollectionConverters.*
 
 import zio.{IO, ZIO}
 
@@ -43,31 +42,20 @@ object Gather:
             ZIO.fromEither(Measurements.parse(text)).map(ids => acc ++ ids)
 
   private def hasClass(dir: Path): IO[IoFailure, Boolean] =
-    ZIO.scoped:
-      for
-        stream <- ZIO.acquireRelease(
-          ZIO.attemptBlocking(Files.walk(dir)).mapError(_ => IoFailure(dir, IoFault.Walk))
-        )(open => ZIO.attemptBlocking(open.close()).ignore)
-        found <- ZIO
-          .attemptBlocking(
-            stream.iterator.asScala.exists: path =>
-              Files.isRegularFile(path) && fileName(path).exists(_.endsWith(".class"))
-          )
-          .mapError(_ => IoFailure(dir, IoFault.Walk))
-      yield found
+    ManagedRoots
+      .directoryIO(Origin.BuildProducts, dir)
+      .flatMap(_.walk())
+      .map(_.exists(entry => entry.attributes.isRegularFile && fileName(entry.path).exists(_.endsWith(".class"))))
 
   private def listed(dir: Path, prefix: String): IO[IoFailure, List[Path]] =
-    ZIO.scoped:
-      for
-        stream <- ZIO.acquireRelease(
-          ZIO.attemptBlocking(Files.list(dir)).mapError(_ => IoFailure(dir, IoFault.Walk))
-        )(open => ZIO.attemptBlocking(open.close()).ignore)
-        paths <- ZIO
-          .attemptBlocking(
-            stream.iterator.asScala.filter(path => fileName(path).exists(_.startsWith(prefix))).toList
-          )
-          .mapError(_ => IoFailure(dir, IoFault.Walk))
-      yield paths
+    ManagedRoots
+      .directoryIO(Origin.BuildProducts, dir)
+      .flatMap(_.list)
+      .map: entries =>
+        entries.collect {
+          case entry if entry.attributes.isRegularFile && fileName(entry.path).exists(_.startsWith(prefix)) =>
+            entry.path
+        }
 
   private def fileName(path: Path): Option[String] =
     Option(path.getFileName).map(_.toString)

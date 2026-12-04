@@ -21,9 +21,11 @@ object SocketPath:
       .env("HISTOS_HOME")
       .orElseSucceed(None)
       .flatMap:
-        case Some(dir) if dir.trim.nonEmpty => ZIO.succeed(Path.of(dir.trim))
-        case _                              =>
-          zio.System.property("user.home").orElseSucceed(None).map(user => Path.of(user.getOrElse("."), ".histos"))
+        case configured @ Some(dir) if dir.trim.nonEmpty => ZIO.succeed(homeOf(configured, "."))
+        case _ => zio.System.property("user.home").orElseSucceed(None).map(user => homeOf(None, user.getOrElse(".")))
+
+  private[histos] def homeOf(configured: Option[String], userHome: String): Path =
+    configured.map(_.trim).filter(_.nonEmpty).fold(Path.of(userHome, ".histos"))(Path.of(_))
 
   /** Sixteen lowercase hex digits. */
   private def hash(text: String): String =

@@ -67,6 +67,7 @@ object CommandName:
     trusted("cache"),
     trusted("resolve"),
     trusted("workflow"),
+    trusted("verify"),
     trusted("fmt"),
     trusted("launcher"),
     trusted("reload"),
@@ -114,9 +115,7 @@ enum CommandNameError:
     case Bad(raw) => s"'$raw' is not a command name"
 end CommandNameError
 
-/** A CI job name. Same token rule as a task name. `test`, `versions`, `workflow`, `affected`, `launcher`, `scaladoc`,
-  * `coverage`, `format`, `compile`, `pages`, `cache-seed`, `supply-chain`, and `dependency-snapshot` are reserved.
-  */
+/** A CI job name. Same token rule as a task name. Stock job names are reserved for the workflow generator. */
 opaque type JobName = String
 
 object JobName:
@@ -124,17 +123,14 @@ object JobName:
 
   val reserved: Set[JobName] = Set(
     trusted("test"),
-    trusted("versions"),
-    trusted("workflow"),
+    trusted("verify"),
     trusted("affected"),
     trusted("launcher"),
-    trusted("scaladoc"),
     trusted("coverage"),
     trusted("format"),
     trusted("compile"),
     trusted("pages"),
     trusted("cache-seed"),
-    trusted("supply-chain"),
     trusted("dependency-snapshot"),
   )
 

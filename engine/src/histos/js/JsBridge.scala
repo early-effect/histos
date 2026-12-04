@@ -39,7 +39,13 @@ private[js] object JsBridge:
       _ <- ZIO.fromEither(line.fromJson[JsResume]).mapError(_ => JsLinkError.Bridge)
     yield ()
 
-  def ready(phase: JsPhase, result: Path, output: Path, script: Option[Path] = None): IO[JsLinkError, JsReady] =
+  def ready(
+      phase: JsPhase,
+      result: Path,
+      output: Path,
+      temporary: String,
+      script: Option[Path] = None,
+  ): IO[JsLinkError, JsReady] =
     ZIO
       .attempt {
         Option(result.getParent).map: scratch =>
@@ -49,7 +55,7 @@ private[js] object JsBridge:
             scratch.toString,
             output.toString,
             result.toString,
-            java.lang.System.getProperty("java.io.tmpdir"),
+            temporary,
             script.map(_.toString),
           )
       }

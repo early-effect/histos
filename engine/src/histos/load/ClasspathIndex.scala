@@ -1,7 +1,7 @@
 package histos.load
 
 import histos.plugin.{Digests, PluginLoadError}
-import histos.workspace.IoFault
+import histos.workspace.{IoFault, ManagedRoots}
 
 import java.nio.file.{Files, Path}
 import java.util.zip.ZipFile
@@ -53,21 +53,23 @@ private[load] object ClasspathIndex:
 
   private def entries(path: Path): IO[LoadError, List[Entry]] =
     ZIO
-      .attemptBlocking(if Files.isDirectory(path) then directory(path) else jar(path))
+      .attemptBlocking:
+        if Files.isDirectory(path) then directory(path)
+        else Right(jar(path))
       .mapError(BuildFile.failed(path, IoFault.Read))
+      .flatMap(ZIO.fromEither)
 
-  private def directory(root: Path): List[Entry] =
-    val walk = Files.walk(root)
-    try
-      walk.iterator.asScala.toList.flatMap: path =>
-        Option(path.getFileName)
-          .map(_.toString)
-          .filter(name => name.endsWith(".class"))
-          .map: _ =>
-            val name  = root.relativize(path).toString.replace('\\', '/')
-            val bytes = Files.readAllBytes(path)
-            Entry(name, Digests.sha256(bytes))
-    finally walk.close()
+  private def directory(root: Path): Either[LoadError, List[Entry]] =
+    (for
+      directory <- ManagedRoots.directory(ManagedRoots.Origin.Classpath, root)
+      entries   <- directory.walkEntries()
+    yield entries.collect:
+      case entry
+          if entry.attributes.isRegularFile && Option(entry.path.getFileName).exists(_.toString.endsWith(".class")) =>
+        val name  = directory.path.relativize(entry.path).toString.replace('\\', '/')
+        val bytes = Files.readAllBytes(entry.path)
+        Entry(name, Digests.sha256(bytes))
+    ).left.map(LoadError.Io(_))
 
   private def jar(path: Path): List[Entry] =
     val zip = new ZipFile(path.toFile)

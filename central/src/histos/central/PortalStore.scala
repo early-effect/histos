@@ -1,5 +1,8 @@
 package histos.central
 
+import histos.workspace.{IoFailure, ManagedRoots}
+import histos.workspace.ManagedRoots.ManagedPath
+
 import java.io.IOException
 import java.nio.charset.StandardCharsets
 import java.nio.file.{AtomicMoveNotSupportedException, Files, Path, StandardCopyOption}
@@ -25,20 +28,14 @@ object PortalStore:
     case Coordinates(error: GavError)
 
   def published(root: Path): IO[Error, Set[Gav]] =
-    blocking(Error.Read(root)):
-      val base = root.resolve("published")
-      if !Files.exists(base) then Right(Set.empty)
-      else
-        val walk = Files.walk(base)
-        try
-          val found = Set.newBuilder[Gav]
-          val items = walk.iterator()
-          while items.hasNext do
-            marker(base, items.next()) match
-              case Some(gav) => found += gav
-              case None      => ()
-          Right(found.result())
-        finally walk.close()
+    val base = root.resolve("published")
+    (for
+      directory <- managed(root, base)
+      entries   <- directory.walk()
+    yield entries.iterator
+      .filter(_.attributes.isRegularFile)
+      .flatMap(entry => marker(directory.path, entry.path))
+      .toSet).mapError(_ => Error.Read(root))
 
   def read(root: Path, id: DeploymentId): IO[Error, Option[Record]] =
     folder(root, id, Error.Read(_)) match
@@ -106,18 +103,10 @@ object PortalStore:
   private def remove(root: Path, id: DeploymentId): IO[Error, Unit] =
     folder(root, id, Error.Write(_)) match
       case Left(error) => ZIO.fail(error)
-      case Right(dir)  =>
-        blocking(Error.Write(dir)):
-          if !Files.exists(dir) then Right(())
-          else
-            val walk = Files.walk(dir)
-            try
-              val paths = List.newBuilder[Path]
-              val items = walk.iterator()
-              while items.hasNext do paths += items.next()
-              paths.result().sortBy(_.getNameCount).reverse.foreach(path => Files.deleteIfExists(path))
-              Right(())
-            finally walk.close()
+      case Right(dir)  => managed(root, dir).flatMap(_.deleteTree).mapError(_ => Error.Write(dir))
+
+  private def managed(root: Path, directory: Path): IO[IoFailure, ManagedPath] =
+    ManagedRoots.project(root, Set.empty, Set(directory)).flatMap(roots => ZIO.fromEither(roots.at(directory)))
 
   /** Only a mark or an unmark asks, so a gav that leaves the store is a write. */
   private def placed(root: Path, gav: Gav): IO[Error, Path] =
@@ -135,14 +124,12 @@ object PortalStore:
       if dir.startsWith(base) then Right(dir) else Left(refused(root))
 
   private def marker(base: Path, path: Path): Option[Gav] =
-    if !Files.isRegularFile(path) then None
-    else
-      val relative = base.relativize(path)
-      val names    = (0 until relative.getNameCount).toList.map(index => relative.getName(index).toString)
-      names match
-        case group :+ artifact :+ version if group.nonEmpty =>
-          Some(Gav(group.mkString("."), artifact, version))
-        case _ => None
+    val relative = base.relativize(path)
+    val names    = (0 until relative.getNameCount).toList.map(index => relative.getName(index).toString)
+    names match
+      case group :+ artifact :+ version if group.nonEmpty =>
+        Some(Gav(group.mkString("."), artifact, version))
+      case _ => None
 
   private def decode(dir: Path, state: String, report: String, gavs: String): Either[Error, Record] =
     val decoded =

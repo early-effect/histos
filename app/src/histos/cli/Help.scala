@@ -85,7 +85,12 @@ object Help:
       "histos coverage [--scala <2.13|3|version>] [--platform jvm] [--min-stmt <n>] [--min-branch <n>] [--min-stmt-file <n>] [--min-branch-file <n>] [--min-stmt-package <n>] [--min-branch-package <n>] [--exclude-class <regex>] [--exclude-file <regex>] [project ...]",
       "Instrument Scala 3 and Scala 2.13 on the JVM, run the suites, and write the report. --scala selects versions the same way test does. --platform must be jvm; omission stays on the JVM.",
     ),
-    Entry("affected", "test", "histos affected --base <sha>", "Print modules that differ from the base."),
+    Entry(
+      "affected",
+      "test",
+      "histos affected [--base <sha|all>]",
+      "Print modules that differ from the selected base.",
+    ),
     Entry("~", "test", "histos ~ <command>", "Re-run a command when a source file is saved."),
     Entry(
       "new",
@@ -151,6 +156,12 @@ object Help:
       "Check the lock, or write it. --refresh revalidates retained snapshot locators: offer by default, --lock=update commits, no selector means every retained locator, no fetch, and a dependency lock is not rewritten.",
     ),
     Entry("deps", "dependencies", "histos deps check", "Check, update, audit, or snapshot dependencies."),
+    Entry(
+      "verify",
+      "ci",
+      "histos verify [--job <name>]",
+      "Run the build's project tasks or one projected CI job in one process.",
+    ),
     Entry(
       "workflow",
       "ci",
@@ -226,6 +237,7 @@ object Help:
     "portal",
     "resolve",
     "deps",
+    "verify",
     "workflow",
     "doctor",
     "setup",

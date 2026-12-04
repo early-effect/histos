@@ -198,13 +198,11 @@ object Watching:
     val file = path.toAbsolutePath.normalize
     file == base || file.startsWith(base)
 
-  final case class Watched(paths: List[Path], excluded: Set[Path], projection: Option[SourceWatch.Projection] = None):
-    def view: SourceWatch.Projection = projection.getOrElse(
-      SourceWatch.Projection(
-        paths.map(path => SourceWatch.Root(path, histos.plugin.OutputKind.Directory)),
-        excluded.toList.map(path => SourceWatch.Root(path, histos.plugin.OutputKind.Directory)),
-      )
-    )
+  final case class Watched(view: SourceWatch.Projection):
+    def paths: List[Path]   = view.inputs.map(_.path)
+    def excluded: Set[Path] = view.excluded.map(_.path).toSet
+
+  def definitions(repo: Path): Watched = Watched(SourceWatch.definitions(repo))
 
   def roots(repo: Path, call: Call, graph: ProjectGraph): List[Path] =
     watched(repo, call, graph).paths
@@ -213,10 +211,7 @@ object Watching:
     * build file. Declared outputs are excluded, including one that sits inside a watched directory.
     */
   def watched(repo: Path, call: Call, graph: ProjectGraph): Watched =
-    project(repo, call, graph) match
-      case Right(projection) =>
-        Watched(projection.inputs.map(_.path), projection.excluded.map(_.path).toSet, Some(projection))
-      case Left(_) => Watched(List(repo.resolve("histos.scala")), Set(repo.resolve(".histos")))
+    project(repo, call, graph).fold(_ => definitions(repo), Watched(_))
 
   def project(repo: Path, call: Call, graph: ProjectGraph): Either[BuildFault, SourceWatch.Projection] =
     nodes(graph, call).flatMap { roots =>

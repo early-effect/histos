@@ -19,6 +19,7 @@ import histos.server.{
   ServerWait,
 }
 import histos.report.CallResult
+import histos.workspace.ProjectRoot
 import histos.report.WireJson.given zio.json.JsonCodec[histos.lock.InvocationEnvelope]
 
 import java.nio.file.{Files, Path, StandardOpenOption}
@@ -105,7 +106,10 @@ object Main extends ZIOAppDefault:
     * does not start a server or a JVM.
     */
   private def catalog(query: CatalogQuery): ZIO[Scope, Nothing, Int] =
-    val repo  = Path.of("").toAbsolutePath.normalize
+    val quiet = ZIO.succeed(halt(0))
+    ProjectRoot.require(Path.of("")).foldZIO(_ => quiet, repo => catalogAt(repo, query))
+
+  private def catalogAt(repo: Path, query: CatalogQuery): ZIO[Scope, Nothing, Int] =
     val quiet = ZIO.succeed(halt(0))
     readRecord(repo).foldZIO(
       _ => quiet,
@@ -146,11 +150,16 @@ object Main extends ZIOAppDefault:
     if raw == null then Map.empty else raw.asScala.toMap
 
   private def batch(call: Call, appearance: Appearance): ZIO[Scope, Nothing, Int] =
-    val repo = Path.of("").toAbsolutePath.normalize
-    talk(repo, call, appearance).foldZIO(
-      error => ZIO.succeed(leave(CliExit.Failed.code, Some(error.message))),
-      code => ZIO.succeed(leave(code, None)),
-    )
+    ProjectRoot
+      .require(Path.of(""))
+      .foldZIO(
+        error => ZIO.succeed(leave(CliExit.Failed.code, Some(error.message))),
+        repo =>
+          talk(repo, call, appearance).foldZIO(
+            error => ZIO.succeed(leave(CliExit.Failed.code, Some(error.message))),
+            code => ZIO.succeed(leave(code, None)),
+          ),
+      )
 
   /** Print `line` when one is present, then `_exit`. `_exit` does not return. The code keeps the caller's type. */
   private def leave(code: Int, line: Option[String]): Int =

@@ -8,12 +8,10 @@ import histos.plugin.SourceSet
 import histos.process.{ChildEvent, ChildProcess}
 import histos.suite.HistosSpec
 import histos.testrun.{TestExecutionFixtures, SuiteStamp, SuiteName, QuickRecord}
-import histos.workspace.{IoFailure, IoFault, Workspace}
+import histos.workspace.{IoFailure, IoFault, ManagedRoots, Workspace}
 
 import java.nio.file.{Files, Path}
 import java.util.zip.{ZipEntry, ZipOutputStream}
-
-import _root_.scala.jdk.CollectionConverters.*
 
 import zio.{ZIO, durationInt}
 import zio.test.*
@@ -194,21 +192,22 @@ object NativeInputsSpec extends HistosSpec:
           .map(_.collect { case ChildEvent.Out(text) => text }.toList)
 
   private def archive(classes: Path, jar: Path): ZIO[Any, IoFailure, Unit] =
-    ZIO
-      .attemptBlocking:
-        val entries = Files.walk(classes)
-        val stream  = new ZipOutputStream(Files.newOutputStream(jar))
-        try
-          entries.iterator.asScala
-            .filter(Files.isRegularFile(_))
-            .toList
-            .sortBy(_.toString)
-            .foreach: path =>
-              stream.putNextEntry(new ZipEntry(classes.relativize(path).toString.replace('\\', '/')))
-              stream.write(Files.readAllBytes(path))
-              stream.closeEntry()
-        finally
-          stream.close()
-          entries.close()
-      .mapError(_ => IoFailure(jar, IoFault.Write))
+    for
+      directory <- ManagedRoots.directoryIO(ManagedRoots.Origin.Fixture, classes)
+      entries   <- directory.walk()
+      _         <- ZIO
+        .attemptBlocking:
+          val stream = new ZipOutputStream(Files.newOutputStream(jar))
+          try
+            entries
+              .filter(_.attributes.isRegularFile)
+              .map(_.path)
+              .sortBy(_.toString)
+              .foreach: path =>
+                stream.putNextEntry(new ZipEntry(directory.path.relativize(path).toString.replace('\\', '/')))
+                stream.write(Files.readAllBytes(path))
+                stream.closeEntry()
+          finally stream.close()
+        .mapError(_ => IoFailure(jar, IoFault.Write))
+    yield ()
 end NativeInputsSpec

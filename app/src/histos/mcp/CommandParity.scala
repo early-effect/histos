@@ -52,6 +52,7 @@ private[histos] object CommandParity:
     "server"                  -> "Runs the daemon in the foreground and owns its lifetime.",
     "stop"                    -> "Shuts down a shared daemon; MCP's reboot keeps a daemon available.",
     "portal"                  -> "Hosts the foreground loopback Central rehearsal server.",
+    "verify"                  -> "Runs the graph's checks in the foreground CLI process and streams their results.",
     "toolchain install"       -> "Installs a machine-wide toolchain outside the project.",
     "toolchain list"          -> "Lists machine-wide toolchains outside the project.",
     "toolchain client"        -> "Builds the host's optional native CLI client.",

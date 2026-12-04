@@ -5,13 +5,11 @@ import histos.plugin.{BootstrapError, InputKey, PluginCoordinate, PluginLoadErro
 import histos.resolve.{BuildResolvers, ClasspathScope, Repositories, Resolve, ResolveCell}
 import histos.schedule.RemoteCache
 import histos.toolchain.{HostCompilerError, HostCompilerSession, HostToolRole}
-import histos.workspace.{IoFailure, IoFault}
+import histos.workspace.{IoFailure, IoFault, ManagedRoots}
 import histos.zinc.{CompileError, CompilerStarts, Compilers, GraphCompile, Sources}
 import histos.{Module, Platform, ProjectGraph, ProjectName, ScalaVersion}
 
 import java.nio.file.{Files, Path, StandardCopyOption}
-
-import scala.jdk.CollectionConverters.*
 
 import zio.{IO, Scope, ZIO}
 
@@ -145,7 +143,7 @@ private[load] object PluginModules:
                       extra <- externals(module, version, resolve, repositories)
                       out   <- BuildFile.tempDir("histos-plugin")
                       _     <- emit(repo, module, base, found, classpath ++ extra, out, session)
-                      _     <- copyResources(base, out)
+                      _     <- copyResources(repo, base, out)
                     yield extra :+ out
 
   /** The plugin module compiler is this process. A module that names it uses that source tree. One declared version
@@ -178,7 +176,7 @@ private[load] object PluginModules:
         ZIO.fail(LoadError.HostCompiler(HostCompilerError.EntryAbsent(HostToolRole.Bridge)))
       case None =>
         for
-          mark <- resourceMark(base)
+          mark <- resourceMark(repo, base)
           _    <- BuildCache.compile(sources, classpath, out, mark, module.flags)
         yield ()
 
@@ -192,7 +190,7 @@ private[load] object PluginModules:
       session: HostCompilerSession,
   ): ZIO[BuildCache.Env, LoadError, Unit] =
     for
-      settings <- resourceSettings(base)
+      settings <- resourceSettings(repo, base)
       _        <- PluginCompiler
         .compile(
           PluginCompileJob(
@@ -246,50 +244,44 @@ private[load] object PluginModules:
                 .filterNot(histos.zinc.JvmCompile.isStandardLibrary),
           )
 
-  private def copyResources(base: Path, out: Path): IO[LoadError, Unit] =
+  private def copyResources(repo: Path, base: Path, out: Path): IO[LoadError, Unit] =
     val resources = base.resolve("main").resolve("resources")
-    ZIO
-      .attemptBlocking(copyTree(resources, out))
-      .mapError(_ => LoadError.Io(IoFailure(resources, IoFault.Read)))
-
-  private def copyTree(resources: Path, out: Path): Unit =
-    if Files.isDirectory(resources) then
-      val walk = Files.walk(resources)
-      try
-        walk.iterator.asScala.foreach: path =>
-          if Files.isRegularFile(path) then
-            val dest = out.resolve(resources.relativize(path))
+    resourceFiles(repo, resources).flatMap: (root, files) =>
+      ZIO
+        .attemptBlocking:
+          files.foreach: path =>
+            val dest = out.resolve(root.relativize(path))
             Option(dest.getParent).foreach(parent => Files.createDirectories(parent))
             Files.copy(path, dest, StandardCopyOption.REPLACE_EXISTING)
-      finally walk.close()
+        .mapError(_ => LoadError.Io(IoFailure(resources, IoFault.Read)))
 
-  private def resourceMark(base: Path): IO[LoadError, String] =
-    resourceSettings(base).map(settings => settings.map(_.value).mkString(","))
+  private def resourceMark(repo: Path, base: Path): IO[LoadError, String] =
+    resourceSettings(repo, base).map(settings => settings.map(_.value).mkString(","))
 
-  private def resourceSettings(base: Path): IO[LoadError, List[SemanticSetting]] =
+  private def resourceSettings(repo: Path, base: Path): IO[LoadError, List[SemanticSetting]] =
     val resources = base.resolve("main").resolve("resources")
-    ZIO
-      .attemptBlocking(resourceHashes(resources))
-      .mapError(_ => LoadError.Io(IoFailure(resources, IoFault.Read)))
-      .flatMap: hashes =>
-        hashes match
-          case Nil => ZIO.succeed(Nil)
-          case _   =>
-            ZIO.succeed(List(SemanticSetting(InputKey.trusted("resources"), hashes.mkString(","))))
+    resourceFiles(repo, resources).flatMap: (root, files) =>
+      if files.isEmpty then ZIO.succeed(Nil)
+      else
+        ZIO
+          .attemptBlocking:
+            val hashes = files
+              .sortBy(_.toString)
+              .map: path =>
+                val relative = root.relativize(path).toString.replace('\\', '/')
+                val bytes    = Files.readAllBytes(path)
+                s"$relative:${histos.plugin.Digests.sha256(bytes)}"
+            List(SemanticSetting(InputKey.trusted("resources"), hashes.mkString(",")))
+          .mapError(_ => LoadError.Io(IoFailure(resources, IoFault.Read)))
 
-  private def resourceHashes(resources: Path): List[String] =
-    if !Files.isDirectory(resources) then Nil
-    else
-      val walk = Files.walk(resources)
-      try
-        walk.iterator.asScala.toList
-          .filter(Files.isRegularFile(_))
-          .sortBy(_.toString)
-          .map: path =>
-            val relative = resources.relativize(path).toString.replace('\\', '/')
-            val bytes    = Files.readAllBytes(path)
-            s"$relative:${histos.plugin.Digests.sha256(bytes)}"
-      finally walk.close()
+  private def resourceFiles(repo: Path, resources: Path): IO[LoadError, (Path, List[Path])] =
+    (for
+      roots     <- ManagedRoots.project(repo, Set.empty, Set(resources))
+      directory <- ZIO.fromEither(roots.at(resources))
+      entries   <- directory.walk()
+    yield directory.path -> entries.collect {
+      case entry if entry.path != directory.path && entry.attributes.isRegularFile => entry.path
+    }).mapError(LoadError.Io(_))
 
   private def compiled(error: PluginCompileError): LoadError =
     error match

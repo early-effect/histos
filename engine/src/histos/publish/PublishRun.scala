@@ -11,8 +11,6 @@ import histos.ProjectGraph
 
 import java.nio.file.{Files, Path, StandardCopyOption}
 
-import scala.jdk.CollectionConverters.*
-
 import zio.{Chunk, IO, Scope, UIO, ZIO, ZLayer}
 
 /** Stage unsigned Maven files, then `provideLayer` the build's publisher. */
@@ -32,10 +30,25 @@ object PublishRun:
       note: String => UIO[Unit],
       plugins: Option[histos.load.PluginRuntime] = None,
   ): ZIO[histos.resolve.Resolve & histos.cache.ContentStore, LocalPublishError, Report] =
+    checkPrepared(repo, graph, tokens, jdk, env, api, scope, report, note, plugins, None)
+
+  private[histos] def checkPrepared(
+      repo: Path,
+      graph: ProjectGraph,
+      tokens: List[String],
+      jdk: JdkRuntime,
+      env: Map[String, String],
+      api: ApiDigest,
+      scope: ProofScope,
+      report: CompileFeed => UIO[Unit],
+      note: String => UIO[Unit],
+      plugins: Option[histos.load.PluginRuntime],
+      prepared: Option[histos.build.BuildRuntime],
+  ): ZIO[histos.resolve.Resolve & histos.cache.ContentStore, LocalPublishError, Report] =
     ZIO.scoped:
       for
         names  <- ZIO.fromEither(PublishSelect.resolve(graph, tokens)).tapError(error => note(error.message))
-        staged <- stage(repo, graph, names, jdk, env, PublishWrite.Check, api, report, note, plugins, scope)
+        staged <- stage(repo, graph, names, jdk, env, PublishWrite.Check, api, report, note, plugins, scope, prepared)
       yield Report(show(staged, Nil))
 
   def local(
@@ -230,7 +243,7 @@ object PublishRun:
                 .attemptBlocking(localManifest(item.id, module, item.kit))
                 .mapError(_ => LocalPublishError.Io(item.kit.toString))
               _ <- DistStock
-                .install(Path.of(machine.userHome), item.id, jar, item.kit, text)
+                .install(machine, item.id, jar, item.kit, text)
                 .mapError(error => LocalPublishError.Stock(error.message))
               _ <- note(s"HISTOS_PIN=${item.id}")
             yield ()
@@ -294,16 +307,13 @@ object PublishRun:
       note: String => UIO[Unit],
       plugins: Option[histos.load.PluginRuntime],
       scope: ProofScope,
+      prepared: Option[histos.build.BuildRuntime] = None,
   ): ZIO[histos.resolve.Resolve & histos.cache.ContentStore & Scope, LocalPublishError, StagedTree] =
     for
-      _    <- ZIO.foreachDiscard(names)(name => note(s"building ${shown(name)}"))
-      root <- ZIO.acquireRelease(
-        ZIO
-          .attemptBlocking(Files.createTempDirectory("histos-stage"))
-          .mapError(_ => LocalPublishError.Io("histos-stage"))
-      )(deleteTree)
+      _      <- ZIO.foreachDiscard(names)(name => note(s"building ${shown(name)}"))
+      root   <- Workspace.work("histos-stage").mapError(_ => LocalPublishError.Io("histos-stage"))
       output <- LocalPublish
-        .run(repo, graph, names, jdk, env, write, api, report, plugins, scope)
+        .runPrepared(repo, graph, names, jdk, env, write, api, report, plugins, scope, prepared)
         .mapError {
           case error: LocalPublishError          => error
           case error: histos.zinc.StageRootError => LocalPublishError.Scoped(histos.testrun.TestFailures.root(error))
@@ -488,13 +498,4 @@ object PublishRun:
         case Piece.Deployed(done) => acc.copy(deployed = acc.deployed :+ done)
         case Piece.Noted(lines)   => acc.copy(held = acc.held ++ lines.filter(_.nonEmpty))
 
-  private def deleteTree(dir: Path): UIO[Unit] =
-    ZIO.attemptBlocking {
-      if Files.exists(dir) then
-        val walk  = Files.walk(dir)
-        val paths =
-          try walk.iterator().asScala.toList
-          finally walk.close()
-        paths.sortBy(_.getNameCount).reverse.foreach(path => Files.deleteIfExists(path))
-    }.ignore
 end PublishRun

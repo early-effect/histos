@@ -5,12 +5,12 @@ import histos.jdk.{Machine, Toolchain}
 import histos.native.{NativeError, NativeLink, NativeLinkRequest, NativeOrigin, NativeToolchain}
 import histos.resolve.{BuildResolvers, DependencyLock, LockedTools, ResolutionService, Resolve}
 import histos.schedule.RemoteCache
+import histos.workspace.ManagedRoots
+import histos.workspace.ManagedRoots.ManagedPath
 import histos.{ClangMajor, Resolution, ToolCatalog}
 
 import java.nio.file.attribute.PosixFilePermissions
 import java.nio.file.{Files, Path, StandardCopyOption}
-
-import scala.jdk.CollectionConverters.*
 
 import zio.{Scope, ZIO, ZLayer}
 
@@ -77,13 +77,16 @@ object ClientLink:
     for
       parent <- parentOf(destination)
       work = parent.resolve("client-link")
-      linked <- ZIO.acquireRelease(prepare(work))(dir => ZIO.attemptBlocking(deleteTree(dir)).ignore).flatMap { root =>
+      roots   <- ManagedRoots.ownedDirectories(Set(parent)).mapError(_ => ClientLinkError.Work(work))
+      managed <- ZIO.fromEither(roots.at(work)).mapError(_ => ClientLinkError.Work(work))
+      linked  <- ZIO.acquireRelease(prepare(managed))(_ => managed.deleteTree.ignore).flatMap { root =>
         build(kit, destination, root)
       }
     yield linked
 
-  private def prepare(work: Path): ZIO[Any, ClientLinkError, Path] =
-    ZIO.attemptBlocking(Files.createDirectories(work)).mapBoth(_ => ClientLinkError.Work(work), _ => work)
+  private def prepare(work: ManagedPath): ZIO[Any, ClientLinkError, Path] =
+    work.stat.mapError(_ => ClientLinkError.Work(work.path)) *>
+      ZIO.attemptBlocking(Files.createDirectories(work.path)).mapError(_ => ClientLinkError.Work(work.path))
 
   private def build(kit: Path, destination: Path, root: Path): ZIO[Resolve, ClientLinkError, Path] =
     for
@@ -152,12 +155,4 @@ object ClientLink:
           Files.setPosixFilePermissions(dest, PosixFilePermissions.fromString("rwxr-xr-x"))
           dest
         .mapError(_ => ClientLinkError.Work(dest))
-
-  private def deleteTree(root: Path): Unit =
-    if Files.exists(root) then
-      val walk  = Files.walk(root)
-      val paths =
-        try walk.iterator.asScala.toList
-        finally walk.close()
-      paths.sortBy(_.getNameCount).reverse.foreach(path => Files.deleteIfExists(path))
 end ClientLink

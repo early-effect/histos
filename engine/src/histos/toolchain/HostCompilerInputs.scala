@@ -5,15 +5,13 @@ import histos.jdk.{Jdk, JdkVersion, Sha256Digest}
 import histos.plugin.{ArtifactPath, ContentHash}
 import histos.report.WireJson.given
 import histos.schedule.Digest
-import histos.workspace.{IoFailure, IoFault}
+import histos.workspace.{IoFailure, IoFault, ManagedRoots}
 import histos.ScalaVersion
 
 import java.net.URLClassLoader
 import java.nio.charset.StandardCharsets
 import java.nio.file.{Files, Path}
 import java.util.jar.JarFile
-
-import scala.jdk.CollectionConverters.*
 
 import zio.json.*
 import zio.{Chunk, Scope, ZIO, ZLayer}
@@ -55,9 +53,9 @@ object HostCompilerInputs:
       manifest <- decode(raw)
       _        <- check(manifest)
       checked  <- jdk(jdkHome, manifest.jdk)
-      lease    <- ZIO.acquireRelease(leaseDir(checked.home))(deleteDir(_).ignore)
+      lease    <- ZIO.acquireRelease(leaseDirectory)(_.deleteTree.ignore)
       tools    <- ZIO.foreach(manifest.tools.zipWithIndex) { (entry, index) =>
-        place(opened, entry, lease, index, store)
+        place(opened, entry, lease.path, index, store)
       }
       _ <- loaders(tools)
     yield HostCompilerSession(
@@ -206,7 +204,7 @@ object HostCompilerInputs:
         Files.write(dest, bytes)
         dest
       }
-      .mapError(_ => HostCompilerError.Io(IoFailure(dest, IoFault.Write)))
+      .mapError(error => HostCompilerError.Io(IoFailure.causedBy(dest, IoFault.Write)(error)))
 
   private def loaders(tools: List[MaterializedTool]): ZIO[Scope, HostCompilerError, Unit] =
     val compiler = tools.collect {
@@ -225,8 +223,7 @@ object HostCompilerInputs:
       .unit
 
   private def failedLoader(thrown: Throwable): HostCompilerError =
-    val _ = thrown
-    HostCompilerError.Io(IoFailure(Path.of("compiler-loader"), IoFault.Read))
+    HostCompilerError.Io(IoFailure.causedBy(Path.of("compiler-loader"), IoFault.Read)(thrown))
 
   private def decode(bytes: Array[Byte]): ZIO[Any, HostCompilerError, HostCompilerManifest] =
     val text = new String(bytes, StandardCharsets.UTF_8)
@@ -234,30 +231,13 @@ object HostCompilerInputs:
       .fromEither(text.fromJson[HostCompilerManifest])
       .mapError(_ => HostCompilerError.ManifestUnreadable)
 
-  private def leaseDir(home: Path): ZIO[Any, HostCompilerError, Path] =
-    val _ = home
-    leaseDirectory
-
-  private def leaseDirectory: ZIO[Any, HostCompilerError, Path] =
-    ZIO
-      .attemptBlocking(Files.createTempDirectory("histos-host-compiler"))
-      .mapError(_ => HostCompilerError.Io(IoFailure(Path.of("host-compiler"), IoFault.Temp)))
-
-  private def deleteDir(path: Path): ZIO[Any, Nothing, Unit] =
-    ZIO.attemptBlocking {
-      if Files.exists(path) then
-        val walk = Files.walk(path)
-        val all  =
-          try walk.iterator.asScala.toList
-          finally walk.close()
-        all.sortBy(_.getNameCount).reverse.foreach(file => Files.deleteIfExists(file))
-      ()
-    }.ignore
+  private def leaseDirectory: ZIO[Any, HostCompilerError, ManagedRoots.ManagedPath] =
+    ManagedRoots.temporaryDirectory("histos-host-compiler").mapError(HostCompilerError.Io(_))
 
   private def open(payload: Path): ZIO[Scope, HostCompilerError, Opened] =
     ZIO
       .attemptBlocking(Files.isDirectory(payload))
-      .mapError(_ => HostCompilerError.Io(IoFailure(payload, IoFault.Stat)))
+      .mapError(error => HostCompilerError.Io(IoFailure.causedBy(payload, IoFault.Stat)(error)))
       .flatMap: directory =>
         if directory then ZIO.succeed(Opened.Directory(payload))
         else
@@ -265,7 +245,7 @@ object HostCompilerInputs:
             .acquireRelease(
               ZIO
                 .attemptBlocking(new JarFile(payload.toFile))
-                .mapError(_ => HostCompilerError.Io(IoFailure(payload, IoFault.Read)))
+                .mapError(error => HostCompilerError.Io(IoFailure.causedBy(payload, IoFault.Read)(error)))
             )(jar => ZIO.attemptBlocking(jar.close()).ignore)
             .map(Opened.Archive(_))
 

@@ -4,13 +4,14 @@ import histos.cache.{ContentStore, ProductCache}
 import histos.jdk.JdkRuntime
 import histos.jdk.{Sha256, Sha256Digest}
 import histos.schedule.{CacheError, RemoteCache, RemoteError}
-import histos.workspace.{IoFailure, IoFault}
+import histos.workspace.{IoFailure, IoFault, ManagedRoots}
+import histos.workspace.ManagedRoots.Origin
 import histos.{Platform, ScalaVersion}
 import histos.resolve.LockedTools
 
 import java.io.{IOException, UncheckedIOException}
 import java.nio.charset.StandardCharsets
-import java.nio.file.{Files, Path}
+import java.nio.file.{Files, Path, StandardCopyOption}
 import java.util.Optional
 import java.util.zip.ZipFile
 
@@ -18,7 +19,9 @@ import scala.jdk.CollectionConverters.*
 import scala.jdk.OptionConverters.*
 
 import sbt.internal.inc.{Analysis, FileAnalysisStore, IncrementalCompilerImpl, Locate, MappedFileConverter, Stamps}
+import sbt.internal.inc.consistent.{ConsistentAnalysisFormat, ParallelGzipOutputStream, SerializerFactory}
 import sbt.util.Logger
+import xsbti.compile.analysis.ReadWriteMappers
 import xsbti.compile.{
   AnalysisContents,
   AuxiliaryClassFiles,
@@ -551,29 +554,23 @@ object JvmCompile:
 
   /** Drop the analysis and the class files so the next compile has no previous result and must write its products. */
   private def forgetPrevious(request: CompileRequest): IO[CompileError, Unit] =
+    deleteFiles(request.analysis, Origin.Cache)(_ => true) *>
+      deleteFiles(request.classes, Origin.BuildProducts)(produced)
+
+  private def deleteFiles(root: Path, origin: Origin)(include: Path => Boolean): IO[CompileError, Unit] =
     ZIO
-      .attemptBlocking {
-        deleteFiles(request.analysis)
-        deleteProduced(request.classes)
-      }
-      .mapError(_ => CompileError.Io(IoFailure(request.analysis, IoFault.Delete)))
-      .unit
+      .attemptBlocking(deleteMatching(root, origin)(include))
+      .mapError(_ => CompileError.Io(IoFailure(root, IoFault.Delete)))
+      .flatMap(result => ZIO.fromEither(result).mapError(CompileError.Io(_)))
 
-  private def deleteFiles(root: Path): Unit =
-    if Files.isDirectory(root) then
-      val walk  = Files.walk(root)
-      val files =
-        try walk.iterator.asScala.filter(path => Files.isRegularFile(path)).toList
-        finally walk.close()
-      files.foreach(path => Files.deleteIfExists(path))
-
-  private def deleteProduced(root: Path): Unit =
-    if Files.isDirectory(root) then
-      val walk  = Files.walk(root)
-      val files =
-        try walk.iterator.asScala.filter(produced).toList
-        finally walk.close()
-      files.foreach(path => Files.deleteIfExists(path))
+  private def deleteMatching(root: Path, origin: Origin)(include: Path => Boolean): Either[IoFailure, Unit] =
+    ManagedRoots
+      .directory(origin, root)
+      .flatMap(_.walkEntries())
+      .map: entries =>
+        entries.foreach: entry =>
+          if entry.attributes.isRegularFile && entry.path != root && include(entry.path) then
+            Files.deleteIfExists(entry.path)
 
   /** The sources row, hashed again after the compiler returns. A missing row or a different digest is not stored. */
   private def stable(request: CompileRequest, rows: List[CompileRow]): IO[CompileError, Boolean] =
@@ -610,6 +607,15 @@ object JvmCompile:
       ZIO.unit,
       _ => (),
     )
+
+  /** Swoval extracts its native library once. Initialize Zinc's file tree while the private scratch root exists. */
+  private[histos] def prepareDaemonFileTree(scratch: Path): IO[IoFailure, Unit] =
+    ZIO
+      .attemptBlocking {
+        val _ = java.lang.System.setProperty("swoval.tmpdir", scratch.toString)
+        val _ = sbt.nio.file.FileTreeView.default
+      }
+      .mapError(IoFailure.causedBy(scratch, IoFault.Temp))
 
   /** Scala reads logical virtual names. Java keeps a physical reader for javac. */
   private def checkoutSources(request: CompileRequest): Array[xsbti.VirtualFile] =
@@ -734,7 +740,7 @@ object JvmCompile:
     val zip    = request.analysis.resolve("inc.zip")
     try
       val result = zinc.compile(inputs, Logger.Null)
-      FileAnalysisStore.binary(zip.toFile).set(result)
+      writeAnalysis(zip, result)
       if reporter.hasErrors then Left(CompileError.Failed(reporter.diagnostics))
       else
         val recorded = result.analysis() match
@@ -815,6 +821,18 @@ object JvmCompile:
       case analysis: sbt.internal.inc.Analysis => Optional.of(analysis)
       case _                                   => Optional.empty
 
+  /** Keep Zinc's binary format and stage beside the analysis so its replacement is atomic on the same filesystem. */
+  private def writeAnalysis(zip: Path, contents: AnalysisContents): Unit =
+    val temporary = Files.createTempFile(zip.getParent, ".analysis-", ".tmp")
+    try
+      scala.util.Using.resource(Files.newOutputStream(temporary)): out =>
+        scala.util.Using.resource(new ParallelGzipOutputStream(out, Runtime.getRuntime.availableProcessors())): gzip =>
+          val format = new ConsistentAnalysisFormat(ReadWriteMappers.getEmptyMappers(), true)
+          format.write(SerializerFactory.binary.serializerFor(gzip), contents.getAnalysis, contents.getMiniSetup)
+      val _ = Files.move(temporary, zip, StandardCopyOption.ATOMIC_MOVE, StandardCopyOption.REPLACE_EXISTING)
+    finally
+      val _ = Files.deleteIfExists(temporary)
+
   private def storedAnalysis(zip: Path): Optional[CompileAnalysis] =
     FileAnalysisStore.binary(zip.toFile).get().toScala match
       case Some(contents) =>
@@ -852,7 +870,7 @@ object JvmCompile:
           .get()
           .toScala
           .foreach: contents =>
-            store.set(AnalysisContents.create(next, contents.getMiniSetup))
+            writeAnalysis(zip, AnalysisContents.create(next, contents.getMiniSetup))
       case Prior.Absent | Prior.Unreadable => ()
 
   /** Whether the previous analysis recorded a member-reference use of this binary name. An absent analysis used
@@ -869,10 +887,12 @@ object JvmCompile:
   /** Drop the previous result so the compile that follows has nothing to reuse. A missing directory is already clean.
     */
   private def forgetStored(request: CompileRequest): Unit =
-    deleteFiles(request.analysis)
-    deleteProduced(request.classes)
+    deleteMatching(request.analysis, Origin.Cache)(_ => true).fold(failedDeletion, identity)
+    deleteMatching(request.classes, Origin.BuildProducts)(produced).fold(failedDeletion, identity)
     Files.createDirectories(request.classes)
     Files.createDirectories(request.analysis)
+
+  private def failedDeletion(failure: IoFailure): Nothing = throw new IOException(failure.message)
 
   /** The previous analysis, when the store has one. An unreadable analysis is not "no previous compile": that would
     * count every source as compiled.
@@ -1020,11 +1040,12 @@ object JvmCompile:
   private def listed(root: Path): Option[List[Path]] =
     if !Files.isDirectory(root) then Some(Nil)
     else
-      try
-        val walk = Files.walk(root)
-        try Some(walk.iterator.asScala.toList)
-        finally walk.close()
-      catch case _: IOException | _: UncheckedIOException => None
+      ManagedRoots
+        .directory(Origin.BuildProducts, root)
+        .flatMap(_.walkEntries())
+        .toOption
+        .map:
+          _.collect { case entry if entry.attributes.isRegularFile => entry.path }
 
   /** Zinc deletes a `.class` and asks this for the rest of that source's product. Scala 3 reads `.tasty`, Native reads
     * `.nir`, and Scala.js reads `.sjsir`. A sibling that is not there is left alone.

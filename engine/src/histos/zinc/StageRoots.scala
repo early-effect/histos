@@ -2,12 +2,10 @@ package histos.zinc
 
 import histos.pack.Resources
 import histos.plugin.{ArtifactPath, OutputKind, OutputName, PluginTaskId, RepoPath, SourceSet}
-import histos.workspace.{IoFailure, IoFault}
+import histos.workspace.{IoFailure, IoFault, ManagedRoots}
 import histos.{AssetError, BuildError, CompilationStage, GeneratedAsset, Module, ProjectGraph, ResourceName, RootKind}
 
-import java.nio.file.{Files, Path}
-
-import scala.jdk.CollectionConverters.*
+import java.nio.file.Path
 
 import zio.{IO, ZIO}
 
@@ -136,7 +134,10 @@ final class StageRoots private (graph: ProjectGraph):
   def read(repo: Path, stage: CompilationStage, generated: GeneratedRoots): IO[StageRootError, StageFiles] =
     for
       roots    <- ZIO.fromEither(inventory(stage))
-      selected <- ZIO.foreach(roots)(readRoot(repo, stage, generated, _))
+      resolved <- ZIO.foreach(roots)(resolve(repo, _, generated))
+      (files, directories) = roots.zip(resolved).partition(_._1.extent == OutputKind.File)
+      managed  <- ManagedRoots.project(repo, files.map(_._2).toSet, directories.map(_._2).toSet).mapError(managedError)
+      selected <- ZIO.foreach(roots.zip(resolved))((root, path) => readRoot(stage, root, path, managed))
       replacements = roots
         .zip(selected)
         .collect { case (root, files) if root.origin == StageOrigin.Unmanaged => files.sources }
@@ -221,64 +222,66 @@ final class StageRoots private (graph: ProjectGraph):
     val primary = repo.resolve(root.path.value)
     root.origin match
       case StageOrigin.Conventional(Some(fallback)) =>
-        ZIO
-          .attemptBlocking(if Files.isDirectory(primary) then primary else repo.resolve(fallback.value))
-          .mapError(_ => StageRootError.Io(IoFailure(primary, IoFault.Stat)))
+        (for
+          roots <- ManagedRoots.project(repo, Set.empty, Set(primary))
+          path  <- ZIO.fromEither(roots.at(primary))
+          entry <- path.stat
+        yield if entry.exists(_.attributes.isDirectory) then primary else repo.resolve(fallback.value))
+          .mapError(managedError)
       case StageOrigin.Conventional(None) | StageOrigin.Declared | StageOrigin.Unmanaged |
           StageOrigin.Generated(_, _) =>
         ZIO.succeed(primary)
 
-  private def check(repo: Path, root: StageRoot, resolved: Path): IO[StageRootError, Unit] =
-    if !resolved.toAbsolutePath.normalize.startsWith(repo.toAbsolutePath.normalize) then
-      ZIO.fail(StageRootError.Escaped(resolved))
-    else
-      ZIO
-        .attemptBlocking {
-          val base      = repo.toAbsolutePath.normalize
-          val absolute  = resolved.toAbsolutePath.normalize
-          val ancestors = base
-            .relativize(absolute)
-            .iterator
-            .asScala
-            .toList
-            .scanLeft(base)((parent, segment) => parent.resolve(segment))
-          val present = root.extent match
-            case OutputKind.File      => Files.isRegularFile(absolute)
-            case OutputKind.Directory => Files.isDirectory(absolute)
-          val links = if !present || root.extent == OutputKind.File then ancestors
-          else
-            val walk = Files.walk(absolute)
-            try ancestors ++ walk.iterator.asScala.toList
-            finally walk.close()
-          links.find(Files.isSymbolicLink(_)) match
-            case Some(link)       => Left(StageRootError.Link(link))
-            case None if !present =>
-              root.origin match
-                case StageOrigin.Conventional(_) => Right(())
-                case StageOrigin.Unmanaged       =>
-                  root.extent match
-                    case OutputKind.Directory => Right(())
-                    case OutputKind.File      => Left(StageRootError.Missing(absolute, root.extent))
-                case StageOrigin.Declared =>
-                  root match
-                    case StageRoot.Sources(_, StageLayout.Main | StageLayout.Test, _) => Right(())
-                    case _ => Left(StageRootError.Missing(absolute, root.extent))
-                case StageOrigin.Generated(_, _) => Left(StageRootError.Missing(absolute, root.extent))
-            case None => Right(())
-        }
-        .mapError(_ => StageRootError.Io(IoFailure(resolved, IoFault.Walk)))
-        .flatMap(ZIO.fromEither)
+  private def readEntries(root: StageRoot, resolved: Path, managed: ManagedRoots): IO[StageRootError, List[Path]] =
+    (for
+      path    <- ZIO.fromEither(managed.at(resolved))
+      entries <- root.extent match
+        case OutputKind.File      => path.stat.map(_.toList)
+        case OutputKind.Directory => path.walk()
+    yield (path, entries))
+      .mapError(managedError)
+      .flatMap: (path, entries) =>
+        val present = entries.headOption.exists: entry =>
+          root.extent match
+            case OutputKind.File      => entry.attributes.isRegularFile
+            case OutputKind.Directory => entry.attributes.isDirectory
+        entries.find(_.attributes.isSymbolicLink) match
+          case Some(link)      => ZIO.fail(StageRootError.Link(link.path))
+          case None if present =>
+            ZIO.succeed(
+              entries
+                .collect {
+                  case entry if entry.attributes.isRegularFile =>
+                    resolved.resolve(path.path.relativize(entry.path))
+                }
+                .sortBy(_.toString)
+            )
+          case None =>
+            val absent  = ZIO.succeed(Nil)
+            def missing = ZIO.fail(StageRootError.Missing(resolved.toAbsolutePath.normalize, root.extent))
+            root.origin match
+              case StageOrigin.Conventional(_) => absent
+              case StageOrigin.Unmanaged       => if root.extent == OutputKind.Directory then absent else missing
+              case StageOrigin.Declared        =>
+                root match
+                  case StageRoot.Sources(_, StageLayout.Main | StageLayout.Test, _) => absent
+                  case _                                                            => missing
+              case StageOrigin.Generated(_, _) => missing
+
+  private def managedError(failure: IoFailure): StageRootError = failure.fault match
+    case IoFault.Link    => StageRootError.Link(failure.path)
+    case IoFault.Refused => StageRootError.Escaped(failure.path)
+    case _               => StageRootError.Io(failure)
 
   private def readRoot(
-      repo: Path,
       stage: CompilationStage,
-      generated: GeneratedRoots,
       root: StageRoot,
+      resolved: Path,
+      managed: ManagedRoots,
   ): IO[StageRootError, StageFiles] =
     for
-      resolved <- resolve(repo, root, generated)
-      _        <- check(repo, root, resolved)
-      files    <- root match
+      entries <- readEntries(root, resolved, managed)
+      files   <- root match
         case StageRoot.SourceFile(_, entry, _) =>
           ZIO.succeed(StageFiles(List(PackagedSource(entry.value, resolved)), Nil, Nil))
         case StageRoot.ResourceFile(_, name, _) =>
@@ -287,22 +290,15 @@ final class StageRoots private (graph: ProjectGraph):
             .mapError(StageRootError.Resource(_))
             .map(valid => StageFiles(Nil, List(valid -> resolved), Nil))
         case StageRoot.Sources(_, layout, _) =>
-          val selected = layout match
-            case StageLayout.Exact                          => Sources.exact(resolved, stage.cell.platform)
-            case StageLayout.Main | StageLayout.TestSibling =>
-              Sources.packaged(resolved, stage.cell.version, stage.cell.platform)
-            case StageLayout.Test =>
-              Sources
-                .tests(resolved, stage.cell.version, stage.cell.platform)
-                .map(paths => paths.map(path => PackagedSource(Sources.testEntry(resolved, path), path)))
-          selected.mapError(StageRootError.Source(_)).map(StageFiles(_, Nil, Nil))
+          val sources = Sources.declared(resolved, entries, layout, stage.cell.version, stage.cell.platform)
+          ZIO.succeed(StageFiles(sources, Nil, Nil))
         case StageRoot.Resources(_, layout, _) =>
           val selected = layout match
-            case StageLayout.Exact                          => Resources.filesAt(resolved)
+            case StageLayout.Exact                          => Resources.filesAt(resolved, entries)
             case StageLayout.Main | StageLayout.TestSibling =>
-              Resources.selected(resolved, stage.cell.version, stage.cell.platform, SourceSet.Main)
+              Resources.selected(resolved, entries, stage.cell.version, stage.cell.platform, SourceSet.Main)
             case StageLayout.Test =>
-              Resources.selected(resolved, stage.cell.version, stage.cell.platform, SourceSet.Test)
+              Resources.selected(resolved, entries, stage.cell.version, stage.cell.platform, SourceSet.Test)
           selected.mapError(StageRootError.Resource(_)).map(StageFiles(Nil, _, Nil))
     yield files
 

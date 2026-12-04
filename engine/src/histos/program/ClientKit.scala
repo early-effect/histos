@@ -1,6 +1,8 @@
 package histos.program
 
 import histos.pack.MainClass
+import histos.workspace.{IoFailure, ManagedRoots}
+import histos.workspace.ManagedRoots.Origin
 import histos.{ClangMajor, NativeVersion, ScalaVersion}
 
 import java.io.{BufferedInputStream, BufferedOutputStream}
@@ -45,11 +47,15 @@ object ClientKit:
         val stream = new ZipOutputStream(new BufferedOutputStream(Files.newOutputStream(destination)))
         try
           entry(stream, Descriptor, descriptor(kit).getBytes(StandardCharsets.UTF_8))
-          kit.classpath.zipWithIndex.foreach((path, index) => add(stream, index, path))
+          kit.classpath.zipWithIndex
+            .foldLeft[Either[IoFailure, Unit]](Right(())) { case (acc, (path, index)) =>
+              acc.flatMap(_ => add(stream, index, path))
+            }
+            .map(_ => destination)
         finally stream.close()
-        destination
       }
       .mapError(_ => Failure.Write(destination))
+      .flatMap(result => ZIO.fromEither(result).mapError(_ => Failure.Write(destination)))
 
   def read(archive: Path, into: Path): IO[Failure, ClientKit] =
     ZIO
@@ -70,22 +76,25 @@ object ClientKit:
     stream.write(bytes)
     stream.closeEntry()
 
-  private def add(stream: ZipOutputStream, index: Int, path: Path): Unit =
+  private def add(stream: ZipOutputStream, index: Int, path: Path): Either[IoFailure, Unit] =
     if Files.isDirectory(path) then
-      stream.putNextEntry(new ZipEntry(s"cp/$index/"))
-      stream.closeEntry()
-      val root = path.toAbsolutePath.normalize
-      val walk = Files.walk(root)
-      try
-        walk.iterator.asScala.foreach: child =>
-          if child != root && Files.isRegularFile(child) && !Files.isSymbolicLink(child) then
-            val relative = root.relativize(child).toString.replace('\\', '/')
-            val bytes    = Files.readAllBytes(child)
-            entry(stream, s"cp/$index/$relative", bytes)
-      finally walk.close()
+      ManagedRoots
+        .directory(Origin.Classpath, path)
+        .flatMap: managed =>
+          managed
+            .walkEntries()
+            .map: entries =>
+              stream.putNextEntry(new ZipEntry(s"cp/$index/"))
+              stream.closeEntry()
+              entries.foreach: child =>
+                if child.attributes.isRegularFile then
+                  val relative = managed.path.relativize(child.path).toString.replace('\\', '/')
+                  val bytes    = Files.readAllBytes(child.path)
+                  entry(stream, s"cp/$index/$relative", bytes)
     else
       val suffix = extension(path)
       entry(stream, s"cp/$index$suffix", Files.readAllBytes(path))
+      Right(())
 
   private def extension(path: Path): String =
     Option(path.getFileName).map(_.toString) match

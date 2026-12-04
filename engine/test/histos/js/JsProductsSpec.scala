@@ -7,7 +7,7 @@ import histos.process.{ChildError, ChildProcess, ChildRequest}
 import histos.resolve.{DependencyLock, LockedTools, Repositories, ResolutionService, Resolve, ResolveError}
 import histos.schedule.{CacheError, RemoteCache}
 import histos.suite.HistosSpec
-import histos.workspace.{IoFailure, IoFault, Workspace}
+import histos.workspace.{IoFailure, IoFault, ManagedRoots, Workspace}
 import histos.zinc.{CellPlatform, CompileError, CompileRequest, CompileToolchain, CompilerStarts}
 import histos.{JsOptimize, Platform, Resolution, ScalaVersion, ToolCatalog}
 
@@ -314,8 +314,8 @@ object JsProductsSpec extends HistosSpec:
             store   <- ZIO.service[ContentStore]
             entries <- store.list.mapError(Failure.Cache(_))
             expected = failed match
-              case Left(JsLinkError.Io(IoFailure(_, IoFault.Write))) => true
-              case Left(_) | Right(_)                                => false
+              case Left(JsLinkError.Io(IoFailure(_, IoFault.Write, _))) => true
+              case Left(_) | Right(_)                                   => false
           yield assertTrue(expected, entries.isEmpty)
       },
       test("the child temporary root is configured at JVM startup even with spaces and both quote characters") {
@@ -338,7 +338,7 @@ object JsProductsSpec extends HistosSpec:
                   host,
                   MainClass.trusted("histos.js.child.LinkMain"),
                   process,
-                  environment = JsProducts.temporaryEnvironment(temporary),
+                  temporary = Some(temporary),
                   arguments =
                     List(result.toString, output.toString, "nomodule", "fast", "exports", main.binary, "observed", "0"),
                 ),
@@ -575,7 +575,7 @@ object JsProductsSpec extends HistosSpec:
     yield ()
 
   private def listed(root: Path, keep: Path => Boolean): List[Path] =
-    val walk = Files.walk(root)
+    val walk = ManagedRoots.walkDirectory(ManagedRoots.Origin.Fixture, root)
     try
       walk.iterator.asScala.filter(path => Files.isRegularFile(path) && keep(path)).toList.sortBy(_.toString)
     finally walk.close()

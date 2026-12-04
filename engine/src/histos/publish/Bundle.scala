@@ -1,6 +1,9 @@
 package histos.publish
 
-import java.io.{BufferedOutputStream, IOException}
+import histos.workspace.ManagedRoots
+import histos.workspace.ManagedRoots.{Entry, Origin}
+
+import java.io.BufferedOutputStream
 import java.nio.file.{AtomicMoveNotSupportedException, Files, LinkOption, Path, StandardCopyOption}
 import java.util.zip.{ZipEntry, ZipOutputStream}
 
@@ -53,33 +56,27 @@ object Bundle:
     to.toAbsolutePath.normalize.startsWith(stage.toAbsolutePath.normalize)
 
   private def inspect(stage: Path): Either[BundleError, Chunk[Listed]] =
-    if !Files.isDirectory(stage) then Left(BundleError.Missing(stage.toString))
+    if !Files.isDirectory(stage, LinkOption.NOFOLLOW_LINKS) then Left(BundleError.Missing(stage.toString))
     else
-      val opened =
-        try Right(Files.walk(stage))
-        catch case _: IOException => Left(BundleError.Io(stage.toString))
-      opened.flatMap: walk =>
-        val paths =
-          try Right(walk.iterator().asScala.toList)
-          catch case _: IOException => Left(BundleError.Io(stage.toString))
-          finally walk.close()
-        paths.flatMap: found =>
-          found
-            .filter(path => Files.isRegularFile(path, LinkOption.NOFOLLOW_LINKS))
-            .sortBy(_.toString)
-            .foldLeft[Either[BundleError, Chunk[Listed]]](Right(Chunk.empty)):
-              case (left @ Left(_), _) => left
-              case (Right(acc), file)  => listed(stage, file).map(acc :+ _)
+      val failed = BundleError.Io(stage.toString)
+      for
+        directory <- ManagedRoots.directory(Origin.Publication, stage).left.map(_ => failed)
+        entries   <- directory.walkEntries().left.map(_ => failed)
+        files     <- entries
+          .filter(_.attributes.isRegularFile)
+          .sortBy(_.path.toString)
+          .foldLeft[Either[BundleError, Chunk[Listed]]](Right(Chunk.empty)):
+            case (left @ Left(_), _) => left
+            case (Right(acc), file)  => listed(directory.path, file).map(acc :+ _)
+      yield files
 
-  private def listed(stage: Path, file: Path): Either[BundleError, Listed] =
-    val relative = stage.relativize(file).iterator().asScala.map(_.toString).mkString("/")
-    try
-      val size = Files.size(file)
-      BundlePath
-        .from(relative)
-        .flatMap: path =>
-          if size < 0 then Left(BundleError.Size(size)) else Right(Listed(path, size, file))
-    catch case _: IOException => Left(BundleError.Io(file.toString))
+  private def listed(stage: Path, file: Entry): Either[BundleError, Listed] =
+    val relative = stage.relativize(file.path).iterator().asScala.mkString("/")
+    val size     = file.attributes.size()
+    BundlePath
+      .from(relative)
+      .flatMap: path =>
+        if size < 0 then Left(BundleError.Size(size)) else Right(Listed(path, size, file.path))
 
   private def accept(sizes: Chunk[Long], names: Chunk[String]): Either[BundleError, Unit] =
     gate(sizes).flatMap(_ => distinct(names))

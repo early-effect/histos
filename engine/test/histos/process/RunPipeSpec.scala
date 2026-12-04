@@ -3,6 +3,7 @@ package histos.process
 import histos.Platform
 import histos.pack.MainClass
 import histos.suite.HistosSpec
+import histos.workspace.ManagedRoots
 
 import java.nio.charset.StandardCharsets
 import java.nio.file.{Files, Path}
@@ -194,7 +195,7 @@ object RunPipeSpec extends HistosSpec:
 
   private def remove(root: Path): Unit =
     if Files.exists(root) then
-      val walk  = Files.walk(root)
+      val walk  = ManagedRoots.walkDirectory(ManagedRoots.Origin.Fixture, root)
       val paths =
         try walk.iterator.asScala.toList
         finally walk.close()

@@ -100,9 +100,9 @@ object PluginProductsSpec extends HistosSpec:
       ProductFixture.use: fixture =>
         for
           committed <- fixture.produce("first")
-          _         <- PluginProductFiles.delete(fixture.root.resolve("page.txt"))
-          _         <- PluginProductFiles.delete(fixture.root.resolve("site"))
-          _         <- PluginProductFiles.delete(fixture.root.resolve(".histos/products"))
+          _         <- PluginProductFiles.delete(fixture.root, fixture.root.resolve("page.txt"))
+          _         <- PluginProductFiles.delete(fixture.root, fixture.root.resolve("site"))
+          _         <- PluginProductFiles.delete(fixture.root, fixture.root.resolve(".histos/products"))
           restored  <- ZIO.scoped(fixture.products.restore(fixture.request, committed.manifest))
           page      <- fixture.read("page.txt")
           asset     <- fixture.read("site/assets/client.js")
@@ -118,9 +118,9 @@ object PluginProductsSpec extends HistosSpec:
       ProductFixture.use: fixture =>
         for
           committed <- fixture.produce("old")
-          paths     <- PluginProductFiles.paths(fixture.root.resolve(".histos/products"))
+          paths     <- PluginProductFiles.paths(fixture.root, fixture.root.resolve(".histos/products"))
           generations = paths.filter(path => Option(path.getFileName).exists(_.toString == "generations"))
-          _     <- ZIO.foreachDiscard(generations)(PluginProductFiles.delete)
+          _     <- ZIO.foreachDiscard(generations)(PluginProductFiles.delete(fixture.root, _))
           _     <- ZIO.scoped(fixture.products.restore(fixture.request, committed.manifest))
           page  <- fixture.read("site/index.html")
           count <- fixture.count.get
@@ -130,9 +130,9 @@ object PluginProductsSpec extends HistosSpec:
       ProductFixture.use: fixture =>
         for
           committed <- fixture.produce("old")
-          before    <- PluginProductFiles.paths(fixture.root.resolve(".histos/products"))
+          before    <- PluginProductFiles.paths(fixture.root, fixture.root.resolve(".histos/products"))
           _         <- ZIO.scoped(fixture.products.restore(fixture.request, committed.manifest))
-          after     <- PluginProductFiles.paths(fixture.root.resolve(".histos/products"))
+          after     <- PluginProductFiles.paths(fixture.root, fixture.root.resolve(".histos/products"))
           count     <- fixture.count.get
         yield assertTrue(before == after, count == 1)
     },
@@ -306,7 +306,7 @@ private[load] object ProductFixture:
     for
       root <- ZIO.acquireRelease(
         PluginProductFiles.io(Path.of("/tmp"), IoFault.Temp)(Files.createTempDirectory("histos-products"))
-      )(PluginProductFiles.delete(_).ignore)
+      )(root => PluginProductFiles.delete(root.getParent, root).ignore)
       products <- PluginProducts.make()
       count    <- Ref.make(0)
       value    <- body(ProductFixture(root, products, count))

@@ -103,12 +103,6 @@ private[format] final class FormatSession(repo: Path, session: ScalafmtSession):
 
   def gitOnly: UIO[Boolean] = ZIO.attemptBlocking(session.isGitOnly).orElseSucceed(false)
 
-  /** The git-tracked files the configuration's filters keep, relative to the repository. */
-  def tracked: IO[FormatError, Set[Path]] =
-    ZIO
-      .attemptBlocking(session.listFiles(repo).asScala.toList)
-      .mapBoth(thrown => FormatError.Tracked(ScalafmtEngine.text(thrown)), _.map(repo.relativize).toSet)
-
   def format(file: Path, code: String): IO[FormatFault, String] =
     ZIO
       .attemptBlocking(session.formatOrError(repo.resolve(file), code))

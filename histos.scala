@@ -1,6 +1,6 @@
 import dev.earlyeffect.specular.{Site, SiteCi, Specular}
 import histos.*
-import histos.plugin.{BuildServices, NoteKey, NoteText, PluginId, SecretName, Site as _, SitePublish}
+import histos.plugin.{BuildServices, JobName, NoteKey, NoteText, PluginId, SecretName, Site as _, SitePublish}
 import histos.doctor.DoctorPlacement
 import histos.supply.{PrAuthor, SupplyChain, UpdatePolicy}
 import zio.*
@@ -55,6 +55,7 @@ object build extends HistosBuild:
     val jackson3        = dep"tools.jackson.core:jackson-core:3.2.4"
     val jackson3Bind    = jackson3.module("jackson-databind")
     val splice          = module("splice", Jvm)(scala3)
+      .dependsOn(wire)
       .libraryDependencies(
         zio,
         dep"io.get-coursier::coursier-cache:2.1.26",
@@ -141,7 +142,7 @@ object build extends HistosBuild:
       .testDependsOn(suite)
     val library =
       ship
-        .next(0, 8, 0)(histos, api, wire, splice, central, engine)
+        .next(0, 9, 0)(histos, api, wire, splice, central, engine)
         .toolchain(launcher = histos, client = client)
     val docs = module("docs", Jvm, Js)(scala3)
       .dependsOn(Jvm)(api, histos)
@@ -190,6 +191,8 @@ object build extends HistosBuild:
       .coverageExcludes(CoverageExcludes(classlikes = List(".*Macro.*")))
       .scalafmt
       .docCheck
+      .verify(VerifyTask.InProcess(JobName("test"), VerifyRun.Tests(TestSelection())))
+      .projectTasksIn(TaskProjection.Together)
       .resolvers(
         Resolver.Maven(RepositoryUrl("https://central.sonatype.com/repository/maven-snapshots/")),
         Resolver.Central,

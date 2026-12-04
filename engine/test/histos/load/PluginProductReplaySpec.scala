@@ -44,9 +44,9 @@ object PluginProductReplaySpec extends HistosSpec:
           first <- scheduler
             .cached(action, digest, fixture.request, local)
             .provideSomeLayer[ContentStore](ZLayer.succeed(fixture.products))
-          _      <- PluginProductFiles.delete(fixture.root.resolve("site"))
-          _      <- PluginProductFiles.delete(fixture.root.resolve("page.txt"))
-          _      <- PluginProductFiles.delete(fixture.root.resolve(".histos/products"))
+          _      <- PluginProductFiles.delete(fixture.root, fixture.root.resolve("site"))
+          _      <- PluginProductFiles.delete(fixture.root, fixture.root.resolve("page.txt"))
+          _      <- PluginProductFiles.delete(fixture.root, fixture.root.resolve(".histos/products"))
           second <- scheduler
             .cached(action, digest, fixture.request, local)
             .provideSomeLayer[ContentStore](ZLayer.succeed(fixture.products))

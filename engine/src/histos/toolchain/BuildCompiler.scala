@@ -4,7 +4,7 @@ import histos.{ScalaVersion, ScalaVersionError}
 import histos.resolve.ResolveError
 import zio.{IO, ZIO, Chunk}
 import histos.jdk.{Sha256, Sha256Digest}
-import histos.workspace.{IoFailure, IoFault}
+import histos.workspace.{IoFailure, IoFault, ManagedRoots}
 import java.nio.file.{Files, Path}
 import java.nio.charset.StandardCharsets
 
@@ -25,7 +25,8 @@ object BuildCompiler:
           classOf[dotty.tools.dotc.interfaces.ReporterResult],
         )
       )(locationOf)
-      hashes <- ZIO.foreach((locations ++ boundary).distinct)(content)
+      roots  <- ManagedRoots.ownedDirectories(locations.toSet).mapError(ResolveError.Io(_))
+      hashes <- ZIO.foreach((locations ++ boundary).distinct)(content(roots, _))
     yield Sha256Digest.of(
       Chunk.fromArray(
         hashes.map(_.value).mkString("\n").getBytes(StandardCharsets.UTF_8)
@@ -47,14 +48,14 @@ object BuildCompiler:
           .mapError(_ => ResolveError.Io(IoFailure(Path.of("compiler"), IoFault.Read)))
       )
 
-  private def content(location: Path): IO[ResolveError, Sha256] =
+  private def content(roots: ManagedRoots, location: Path): IO[ResolveError, Sha256] =
     for
       regular <- ZIO
         .attemptBlocking(Files.isRegularFile(location))
         .mapError(_ => ResolveError.Io(IoFailure(location, IoFault.Stat)))
       hash <-
         if regular then RuntimeFiles.sha256(location).mapError(ResolveError.Io(_))
-        else RuntimeFiles.fingerprint(location).mapError(ResolveError.Io(_))
+        else ZIO.fromEither(roots.at(location)).flatMap(RuntimeFiles.fingerprint).mapError(ResolveError.Io(_))
     yield hash
 end BuildCompiler
 

@@ -1,15 +1,16 @@
 package histos.cache
 
+import histos.build.BuildNode
 import histos.jdk.{JdkRuntime, Sha256}
+import histos.plugin.{OutputKind, SourceSet}
 import histos.schedule.{CacheError, RemoteCache}
 import histos.testrun.TestCompile
-import histos.workspace.{IoFailure, IoFault, Workspace}
+import histos.watch.SourceWatch
+import histos.workspace.{IoFailure, IoFault, ManagedRoots, Workspace}
 import histos.zinc.{CompileError, CompileReplay, GraphCompile, GraphCompileError, ProductDigest}
-import histos.{Module, ProjectGraph, ProjectName}
+import histos.{Cell, CompilationStage, Module, ProjectGraph, ProjectName}
 
-import java.nio.file.{Files, Path}
-
-import scala.jdk.CollectionConverters.*
+import java.nio.file.{Files, Path, StandardCopyOption}
 
 import zio.{IO, ZIO, ZLayer}
 
@@ -72,7 +73,7 @@ private[histos] object CacheVerify:
       val store = ContentStore.in(cas)
       val names = intact.map(_.mark.module).distinct
       for
-        _        <- copyTree(repo, scratch)
+        _        <- copyInputs(repo, graph, names.toSet, scratch)
         compiled <- GraphCompile
           .strict(GraphCompile.console(scratch, graph, names, jdk, native, None))
           .runCollect
@@ -148,24 +149,44 @@ private[histos] object CacheVerify:
         }
         .mapError(_ => IoFailure(path, IoFault.Write))
 
-  private val Skip = Set(".histos", ".git", "target", "dist")
+  private[cache] def copyInputs(
+      repo: Path,
+      graph: ProjectGraph,
+      modules: Set[ProjectName],
+      to: Path,
+  ): IO[IoFailure, Unit] =
+    val selected = for
+      module   <- graph.projects.collect { case module: Module if modules.contains(module.name) => module }
+      version  <- module.versions.all
+      platform <- module.platforms.all
+      scope    <- List(SourceSet.Main, SourceSet.Test)
+    yield BuildNode.Compile(CompilationStage(Cell(module.name, version, platform), scope))
+    for
+      projection <- ZIO.fromEither(SourceWatch.project(repo, graph, selected)).orElseFail(IoFailure(repo, IoFault.Read))
+      (files, directories) = projection.inputs.partition(_.extent == OutputKind.File)
+      lock                 = SourceWatch.Root(repo.resolve("dependencies.lock"), OutputKind.File)
+      roots <- ManagedRoots.project(repo, (lock :: files).map(_.path).toSet, directories.map(_.path).toSet)
+      _     <- ZIO.foreachDiscard(lock :: projection.inputs): input =>
+        for
+          path <- ZIO.fromEither(roots.at(input.path))
+          relative = repo.toAbsolutePath.normalize.relativize(input.path.toAbsolutePath.normalize)
+          entries <- input.extent match
+            case OutputKind.File      => path.stat.map(_.toList)
+            case OutputKind.Directory =>
+              path.walk: entry =>
+                val original = input.path.resolve(path.path.relativize(entry))
+                projection.excluded.exists(_.contains(original))
+          _ <- ZIO
+            .attemptBlocking {
+              entries.foreach: entry =>
+                val dest = to.resolve(relative).resolve(path.path.relativize(entry.path))
+                if entry.attributes.isDirectory then Files.createDirectories(dest)
+                else if entry.attributes.isRegularFile then
+                  Files.createDirectories(dest.getParent)
+                  Files.copy(entry.path, dest, StandardCopyOption.REPLACE_EXISTING)
+            }
+            .mapError(_ => IoFailure(path.path, IoFault.Write))
+        yield ()
+    yield ()
 
-  private def copyTree(from: Path, to: Path): IO[IoFailure, Unit] =
-    ZIO.attemptBlocking(copyChildren(from, to, root = true)).mapError(_ => IoFailure(from, IoFault.Walk))
-
-  private def copyChildren(from: Path, to: Path, root: Boolean): Unit =
-    val stream = Files.newDirectoryStream(from)
-    try
-      stream.iterator.asScala.foreach: child =>
-        val name = Option(child.getFileName).map(_.toString).getOrElse("")
-        val skip = root && Skip.contains(name)
-        if !skip && !Files.isSymbolicLink(child) then
-          val dest = to.resolve(name)
-          if Files.isDirectory(child) then
-            Files.createDirectories(dest)
-            copyChildren(child, dest, root = false)
-          else if Files.isRegularFile(child) then
-            Option(dest.getParent).foreach(parent => Files.createDirectories(parent))
-            Files.copy(child, dest)
-    finally stream.close()
 end CacheVerify

@@ -1,8 +1,9 @@
 package histos.native
 
-import java.nio.file.{Files, Path}
+import histos.workspace.ManagedRoots
+import histos.workspace.ManagedRoots.Origin
 
-import scala.jdk.CollectionConverters.*
+import java.nio.file.{Files, Path}
 
 import zio.{IO, ZIO}
 
@@ -12,13 +13,17 @@ object HomebrewOpenssl:
   def discover(os: String, opt: Path = Path.of("/opt/homebrew/opt")): IO[NativeError, Option[Path]] =
     if !NativeFlags.mac(os) then ZIO.none
     else
-      val read = ZIO.scoped:
-        ZIO
-          .acquireRelease(ZIO.attemptBlocking(Files.list(opt)))(stream => ZIO.attemptBlocking(stream.close()).orDie)
-          .flatMap: stream =>
+      val read = ManagedRoots
+        .directoryIO(Origin.Toolchain, opt)
+        .flatMap: managed =>
+          managed.list.flatMap: entries =>
             ZIO.attemptBlocking:
-              select(stream.iterator.asScala.toList.filter: prefix =>
+              // Homebrew exposes the installed formulae as opt symlinks.
+              val installed = entries.collect:
+                case entry if Option(entry.path.getFileName).exists(name => formula(name.toString)) => entry.path
+              select(installed.filter: prefix =>
                 Files.isDirectory(prefix.resolve("include")) && Files.isDirectory(prefix.resolve("lib")))
+                .map(path => opt.resolve(managed.path.relativize(path)))
       ZIO
         .ifZIO(ZIO.attemptBlocking(Files.isDirectory(opt)))(read, ZIO.none)
         .mapError(_ => NativeError.Link(LinkError.Linker(s"could not discover Homebrew OpenSSL in $opt")))
@@ -26,11 +31,13 @@ object HomebrewOpenssl:
   private[native] def select(installed: List[Path]): Option[Path] =
     installed
       .flatMap(prefix => Option(prefix.getFileName).map(name => (prefix, name.toString)))
-      .filter: (_, name) =>
-        name == "openssl" || name.matches("openssl@[0-9]+(?:\\.[0-9]+)*")
+      .filter((_, name) => formula(name))
       .sortBy: (_, name) =>
         val rank = if name == "openssl@3" then 0 else if name == "openssl" then 1 else 2
         (rank, name)
       .headOption
       .map(_._1)
+
+  private def formula(name: String): Boolean =
+    name == "openssl" || name.matches("openssl@[0-9]+(?:\\.[0-9]+)*")
 end HomebrewOpenssl

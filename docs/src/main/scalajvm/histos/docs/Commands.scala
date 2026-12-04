@@ -227,8 +227,12 @@ file or each package. The run fails when a floor is missed. `--exclude-class` an
     ),
     section("affected")(
       md"""
-`histos affected --base <sha>` prints the modules whose sources differ from that commit.
-You use the list to decide what to test, or you pass it to `histos test --affected`.
+`histos affected [--base <sha|all>]` prints the affected modules as JSON without running
+any build tasks. Use the list to decide what to test or pass it to `histos test --affected`.
+Without `--base`, GitHub Actions uses the pull request base SHA or the latest successful
+push run on the same branch if its commit is an ancestor of `HEAD`. Other events and
+unusable bases select `["all"]`. Use `--base all` to force that selection.
+`histos publish check` uses the same default.
 """
     ),
     section("One native test binary")(
@@ -384,12 +388,35 @@ These commands prepare the repository for GitHub Actions and check that the tree
 what the build would generate.
 """,
     cite[histos.cli.DoctorScope.type](_.token),
+    section("verify")(
+      md"""
+`histos verify` loads the build once and runs its project tasks in prerequisite order
+in one JVM. Each task runs once. It reports `PASS`, `FAIL`, or `BLOCKED` for each task,
+continues independent work after a failure, and exits unsuccessfully if anything fails
+or is blocked.
+
+The defaults are `supply-chain` (doctor, the lock check for locked builds, and the
+dependency audit) and `workflow` (`histos workflow --check`). A catalog with ships
+also enables `versions` and `semver-check` (`histos publish check`). `docCheck`
+enables `scaladoc`. Use `withoutVerify(VerifyCheck...)` to omit defaults and
+`projectTask(ProjectTask(...))` to add tasks with typed prerequisites. Tests are
+opt-in. Append `.verify(VerifyTask.InProcess(JobName("test"), VerifyRun.Tests(TestSelection())))`
+to run the full suite after the declared checks. Histos's own build pairs this with
+`TaskProjection.Together` to compile the classes once before the checks and use them
+for the suite at the end.
+
+Generated split and mixed jobs call `histos verify --job <job-id>` to run that job's
+slice of the same graph. Jobs with cross-job dependencies expect the artifacts and
+manifest digests supplied by the workflow. Omit `--job` for a full local run.
+"""
+    ),
     section("workflow")(
       md"""
 `histos workflow --check` fails when the generated workflows in the tree are stale.
 `histos workflow --update` writes them. Run it after `histos update`, then commit the
 files. The order is update, then generate, for a release pin and for a snapshot pin.
-Neither form publishes, and neither changes the Histos pin. The CI page says what a
+Both forms run in the selected launcher JVM and leave existing daemons running.
+Neither form publishes or changes the Histos pin. The CI page says what a
 generated workflow contains and why the check fails if you skip the regenerate.
 """
     ),
@@ -507,7 +534,12 @@ the build again.
 """,
     cite[histos.bsp.Bsp.type](_.ServerName),
     section("server")(
-      md"`histos server` runs the warm process in the foreground. You use it when you want to watch that process. Ordinary commands start it for you."
+      md"""
+`histos server` runs the warm process in the foreground. Ordinary commands start it for you.
+Each server opens a private scratch directory under the Histos home and passes owned temporary
+paths to its compiler and test children. It can keep serving after the launching session's
+original temporary directory is removed.
+"""
     ),
     section("bsp")(
       md"""

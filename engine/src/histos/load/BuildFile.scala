@@ -23,13 +23,11 @@ import histos.resolve.{
   ResolveError,
   ResolvedArtifact,
 }
-import histos.workspace.{IoFailure, IoFault, Workspace}
+import histos.workspace.{IoFailure, IoFault, ManagedRoots, Workspace}
 import histos.zinc.{CompileProblem, CompileSeverity, Dotty, PositionBase}
 import histos.{Dep, HistosBuild, Platform, ProjectPath, ScalaVersion, ScalacFlags}
 
 import java.nio.file.{Files, Path}
-
-import scala.jdk.CollectionConverters.*
 
 import zio.{Chunk, IO, Scope, UIO, ZIO}
 
@@ -40,15 +38,11 @@ private[load] object BuildFile:
     Workspace.work(prefix).mapError(LoadError.Io(_))
 
   private[load] def writeTemp(text: String): ZIO[Scope, LoadError, Path] =
-    ZIO.acquireRelease(
-      ZIO
-        .attemptBlocking {
-          val path = Files.createTempFile("histos-build", ".scala")
-          Files.writeString(path, text)
-          path
-        }
-        .mapError(_ => LoadError.Io(IoFailure(Path.of("histos-build.scala"), IoFault.Temp)))
-    )(path => ZIO.attemptBlocking(Files.deleteIfExists(path)).ignore)
+    for
+      dir <- tempDir("histos-build")
+      path = dir.resolve("histos-build.scala")
+      _ <- Workspace.writeString(path, text).mapError(LoadError.Io(_))
+    yield path
 
   /** Each path is rewritten to its label in a diagnostic, which is `label:line:column: error: message` when the
     * compiler placed it. The build file compiles from a temp copy.
@@ -202,13 +196,16 @@ private[load] object BuildFile:
       ZIO.foreach(files)(loadOne(loader, out, _)).map(_.flatten)
 
   private[load] def classFiles(out: Path): IO[LoadError, List[Path]] =
-    ZIO
-      .attemptBlocking {
-        val walk = Files.walk(out)
-        try walk.iterator.asScala.filter(isClass).toList
-        finally walk.close()
-      }
-      .mapError(failed(out, IoFault.Walk))
+    ManagedRoots
+      .directoryIO(ManagedRoots.Origin.BuildProducts, out)
+      .flatMap: directory =>
+        directory
+          .walk()
+          .map(_.collect {
+            case entry if entry.attributes.isRegularFile && isClass(entry.path) =>
+              out.resolve(directory.path.relativize(entry.path))
+          })
+      .mapError(LoadError.Io(_))
 
   private[load] def isClass(path: Path): Boolean =
     Option(path.getFileName).map(_.toString) match
