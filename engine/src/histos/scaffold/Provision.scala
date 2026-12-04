@@ -7,11 +7,11 @@ import histos.Sona
 import histos.resolve.{BuildResolvers, Resolve, ResolveError}
 import histos.supply.DoctorSurface
 import histos.workflow.{CiBranch, CiError, RenderingShip, Workflow}
+import histos.workspace.ManagedRoots
+import histos.workspace.ManagedRoots.Origin
 import histos.{BuildError, ProjectName, Publishing, ToolchainIdentity}
 
-import java.nio.file.{Files, Path}
-
-import scala.jdk.CollectionConverters.*
+import java.nio.file.{Files, LinkOption, Path}
 
 import zio.{IO, UIO, URIO, ZIO, ZLayer}
 
@@ -173,27 +173,29 @@ object Provision:
     if ProjectName.from(raw).isRight then raw else "app"
 
   private def modulesOf(dir: Path): IO[ProvisionError, List[String]] =
-    ZIO
-      .attemptBlocking:
-        val children = Files.list(dir)
-        val names    =
-          try
-            children.iterator.asScala
-              .filter(child => Files.isDirectory(child))
-              .flatMap { child =>
-                val name = Option(child.getFileName).fold("")(_.toString)
-                if name.startsWith(".") || name == "project" || name == "target" then None
-                else if Files.isDirectory(child.resolve("src")) && ProjectName.from(name).isRight then Some(name)
-                else None
-              }
-              .toList
-              .sorted
-          finally children.close()
-        if names.nonEmpty then names
-        else if Files.isDirectory(dir.resolve("src")) && ProjectName.from(directoryName(dir)).isRight then
-          List(directoryName(dir))
-        else Nil
-      .mapError(_ => ProvisionError.Import(s"could not read $dir"))
+    val failed = ProvisionError.Import(s"could not read $dir")
+    for
+      directory <- ManagedRoots.directoryIO(Origin.Scaffold, dir).mapError(_ => failed)
+      children  <- directory.list.mapError(_ => failed)
+      modules   <- ZIO
+        .attemptBlocking:
+          def hasSources(path: Path): Boolean = Files.isDirectory(path.resolve("src"), LinkOption.NOFOLLOW_LINKS)
+
+          val names = children
+            .filter(_.attributes.isDirectory)
+            .flatMap: child =>
+              val name = child.path.getFileName.toString
+              Option.when(
+                !name.startsWith(".") && name != "project" && name != "target" &&
+                  ProjectName.from(name).isRight && hasSources(child.path)
+              )(name)
+          if names.nonEmpty then names.sorted
+          else if hasSources(directory.path) then List(directoryName(dir))
+          else Nil
+        .mapError(_ => failed)
+    yield modules
+    end for
+  end modulesOf
 
   private def readRequired(path: Path, missing: String): IO[ProvisionError, String] =
     ZIO

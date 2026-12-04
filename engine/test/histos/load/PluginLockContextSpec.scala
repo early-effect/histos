@@ -4,7 +4,7 @@ import histos.jdk.Sha256Digest
 import histos.plugin.{ApiDigest, ContentHash, LockRevision}
 import histos.resolve.{Classpath, LockCodec, Repository, Resolve, ResolvedArtifact}
 import histos.suite.HistosSpec
-import histos.workspace.Workspace
+import histos.workspace.{ManagedRoots, Workspace}
 import histos.Dep
 
 import java.nio.charset.StandardCharsets
@@ -237,7 +237,7 @@ object PluginLockContextSpec extends HistosSpec:
       else
         Files.createDirectories(destination.getParent)
         val out  = new ZipOutputStream(Files.newOutputStream(destination))
-        val walk = Files.walk(located)
+        val walk = ManagedRoots.walkDirectory(ManagedRoots.Origin.Fixture, located)
         try
           walk.iterator.asScala.foreach: path =>
             if Files.isRegularFile(path) then

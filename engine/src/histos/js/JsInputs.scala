@@ -1,14 +1,13 @@
 package histos.js
 
 import histos.jdk.{Sha256, Sha256Digest}
-import histos.workspace.{IoFailure, IoFault}
+import histos.workspace.{IoFailure, IoFault, ManagedRoots}
+import histos.workspace.ManagedRoots.Origin
 
 import java.io.OutputStream
 import java.nio.charset.StandardCharsets
 import java.nio.file.{Files, Path}
 import java.security.MessageDigest
-
-import scala.jdk.CollectionConverters.*
 
 import zio.{Chunk, IO, ZIO}
 
@@ -65,15 +64,15 @@ private[js] object JsInputs:
   private def inventory(root: Path): IO[JsLinkError, List[Path]] =
     io(root, IoFault.Walk) {
       if Files.isDirectory(root) then
-        val walk = Files.walk(root)
-        try
-          walk.iterator.asScala
-            .takeWhile(_ => !Thread.currentThread().isInterrupted)
-            .toList
-            .sortBy(file => root.relativize(file).toString)
-        finally walk.close()
-      else List(root)
-    }
+        ManagedRoots
+          .directory(Origin.Classpath, root)
+          .flatMap: managed =>
+            managed
+              .walkEntries(_ => Thread.currentThread().isInterrupted)
+              .map: entries =>
+                entries.map(_.path).sortBy(file => root.relativize(file).toString)
+      else Right(List(root))
+    }.flatMap(result => ZIO.fromEither(result).mapError(JsLinkError.Io(_)))
 
   private def fileContent(source: Path, destination: Option[Path]): IO[JsLinkError, (Sha256, Long)] =
     ZIO.scoped:

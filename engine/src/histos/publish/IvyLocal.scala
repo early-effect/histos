@@ -1,13 +1,13 @@
 package histos.publish
 
+import histos.workspace.{IoFailure, ManagedRoots}
+import histos.workspace.ManagedRoots.{ManagedPath, Origin}
 import histos.{PublishFault, StagedDependency, StagedModule}
 
 import java.net.URI
 import java.nio.charset.StandardCharsets
 import java.nio.file.{Files, Path}
 import java.security.MessageDigest
-
-import scala.jdk.CollectionConverters.*
 
 import zio.{IO, ULayer, ZIO, ZLayer}
 
@@ -36,14 +36,11 @@ object IvyLocal:
     base(root.repository) match
       case None       => ZIO.fail(PublishFault.Write("ivy repository has no local root"))
       case Some(path) =>
-        ZIO
-          .attemptBlocking {
-            if !Files.isDirectory(path) || path.getNameCount < 2 then Nil
-            else
-              val found = directories(path, revision, 0)
-              found.foreach(deleteTree)
-              found
-          }
+        (for
+          directory <- ManagedRoots.directoryIO(Origin.Publication, path)
+          found     <- ZIO.blocking(ZIO.suspendSucceed(ZIO.fromEither(directories(directory, revision, 0))))
+          _         <- ZIO.foreachDiscard(found)(_.deleteTree)
+        yield found.map(item => path.resolve(directory.path.relativize(item.path))))
           .mapError(_ => PublishFault.Write(revision))
 
   /** The constant prefix of the ivy pattern, which is the repository directory. */
@@ -60,25 +57,21 @@ object IvyLocal:
       case (const: coursier.ivy.Pattern.Chunk.Const) :: tail => prefix(tail, acc + const.value)
       case _                                                 => acc
 
-  private def directories(dir: Path, revision: String, depth: Int): List[Path] =
-    if depth > 8 || !Files.isDirectory(dir) then Nil
+  private def directories(dir: ManagedPath, revision: String, depth: Int): Either[IoFailure, List[ManagedPath]] =
+    if depth > 8 then Right(Nil)
     else
-      val stream = Files.list(dir)
-      try
-        stream.iterator.asScala.foldLeft(List.empty[Path]): (acc, child) =>
-          if !Files.isDirectory(child) then acc
-          else
-            val name = Option(child.getFileName).map(_.toString).getOrElse("")
-            if name == revision then child :: acc
-            else acc ++ directories(child, revision, depth + 1)
-      finally stream.close()
-
-  private def deleteTree(path: Path): Unit =
-    if Files.isDirectory(path) then
-      val stream = Files.list(path)
-      try stream.iterator.asScala.foreach(deleteTree)
-      finally stream.close()
-    Files.deleteIfExists(path)
+      dir.listEntries.flatMap: entries =>
+        entries
+          .filter(_.attributes.isDirectory)
+          .foldLeft[Either[IoFailure, List[ManagedPath]]](Right(Nil)):
+            case (found, entry) =>
+              for
+                acc   <- found
+                child <- ManagedRoots.directory(Origin.Publication, entry.path)
+                more  <-
+                  if entry.path.getFileName.toString == revision then Right(child :: acc)
+                  else directories(child, revision, depth + 1).map(acc ++ _)
+              yield more
 
   private final case class Placement(path: Path, bytes: Array[Byte])
 

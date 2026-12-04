@@ -2,8 +2,12 @@ package histos.supply
 
 import histos.suite.HistosSpec
 import histos.version.CommitSha
+import histos.workspace.ManagedRoots
 
-import java.nio.file.Files
+import java.nio.file.{Files, Path}
+import java.util.Comparator
+
+import scala.util.Using
 
 import zio.{IO, Ref, ZIO}
 import zio.test.*
@@ -140,8 +144,10 @@ object PullRequestSpec extends HistosSpec:
       .flatMap: (code, text) =>
         if code == 0 then ZIO.succeed(text) else ZIO.fail(s"${args.mkString(" ")} exited $code")
 
-  private def deleteTree(root: java.nio.file.Path): Unit =
-    if Files.exists(root) then Files.walk(root).sorted(java.util.Comparator.reverseOrder()).forEach(Files.delete)
+  private def deleteTree(root: Path): Unit =
+    if Files.exists(root) then
+      Using.resource(ManagedRoots.walkDirectory(ManagedRoots.Origin.Fixture, root)): walk =>
+        walk.sorted(Comparator.reverseOrder[Path]()).forEach(Files.delete)
 
   private def script(rest: Ref[List[Reply]], sent: Ref[List[Exchange]]): Net =
     new Net:

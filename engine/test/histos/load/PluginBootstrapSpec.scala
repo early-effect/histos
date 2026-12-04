@@ -18,7 +18,7 @@ import histos.resolve.{Classpath, DependencyLock, Repository, ResolutionService,
 import histos.schedule.{ActionCache, RemoteCache}
 import histos.suite.HistosSpec
 import histos.toolchain.HostToolRole
-import histos.workspace.{IoFailure, IoFault, Workspace}
+import histos.workspace.{IoFailure, IoFault, ManagedRoots, Workspace}
 import histos.zinc.{CompilerStarts, Compilers}
 import histos.{Dep, HistosBuild, Resolution}
 
@@ -721,7 +721,7 @@ object PluginBootstrapSpec extends HistosSpec:
       else
         Files.createDirectories(destination.getParent)
         val out  = new ZipOutputStream(Files.newOutputStream(destination))
-        val walk = Files.walk(located)
+        val walk = ManagedRoots.walkDirectory(ManagedRoots.Origin.Fixture, located)
         try
           walk.iterator.asScala.foreach { path =>
             if Files.isRegularFile(path) then
@@ -788,7 +788,7 @@ object PluginBootstrapSpec extends HistosSpec:
       jar <- ZIO.attemptBlocking {
         val zip = new ZipOutputStream(Files.newOutputStream(path))
         try
-          val walk = Files.walk(classes)
+          val walk = ManagedRoots.walkDirectory(ManagedRoots.Origin.Fixture, classes)
           try
             walk.iterator.asScala.foreach: file =>
               if Files.isRegularFile(file) then

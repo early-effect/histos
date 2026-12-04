@@ -36,7 +36,7 @@ import histos.server.{Call, ClientFrames, InvocationDesk, RunBytes, RunInput}
 import histos.task.{TaskError, TaskId}
 import histos.toolchain.{HostCompilerError, HostCompilerInputs, HostCompilerManifest, HostCompilerSession, HostToolRole}
 import histos.version.{ReleaseVersion, ShipNumber}
-import histos.workspace.{IoFailure, IoFault, Workspace}
+import histos.workspace.{IoFailure, IoFault, ManagedRoots, Workspace}
 import histos.zinc.{
   CompilationCapture,
   CompilationSnapshot,
@@ -1110,7 +1110,7 @@ object InstalledHostProofSpec extends HistosSpec:
   private def flipTasty(dest: Path, classes: Path): IO[LoadError, Path] =
     ZIO
       .attemptBlocking {
-        val walk  = Files.walk(classes)
+        val walk  = ManagedRoots.walkDirectory(ManagedRoots.Origin.Fixture, classes)
         val files =
           try walk.iterator.asScala.filter(path => Files.isRegularFile(path)).toList
           finally walk.close()
@@ -1139,7 +1139,7 @@ object InstalledHostProofSpec extends HistosSpec:
   private def treeEntries(root: Path): IO[LoadError, List[EntryBytes]] =
     ZIO
       .attemptBlocking {
-        val walk = Files.walk(root)
+        val walk = ManagedRoots.walkDirectory(ManagedRoots.Origin.Fixture, root)
         try
           walk.iterator.asScala.filter(path => Files.isRegularFile(path)).toList.map { path =>
             val name = root.relativize(path).toString.replace('\\', '/')
@@ -1298,7 +1298,7 @@ object InstalledHostProofSpec extends HistosSpec:
       .attemptBlocking {
         Option(destination.getParent).foreach(parent => Files.createDirectories(parent))
         val out  = new ZipOutputStream(Files.newOutputStream(destination))
-        val walk = Files.walk(root)
+        val walk = ManagedRoots.walkDirectory(ManagedRoots.Origin.Fixture, root)
         try
           walk.iterator.asScala.foreach { path =>
             if Files.isRegularFile(path) then
@@ -1398,7 +1398,7 @@ object InstalledHostProofSpec extends HistosSpec:
     ZIO
       .attemptBlocking {
         val out  = new ZipOutputStream(Files.newOutputStream(jar))
-        val walk = Files.walk(classes)
+        val walk = ManagedRoots.walkDirectory(ManagedRoots.Origin.Fixture, classes)
         try
           walk.iterator.asScala.foreach { file =>
             if Files.isRegularFile(file) && file.getFileName.toString.endsWith(".class") then

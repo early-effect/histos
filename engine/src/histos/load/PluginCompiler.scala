@@ -28,7 +28,7 @@ import histos.plugin.{
 import histos.process.{ChildEvent, ChildProcess, ProcessExit}
 import histos.schedule.{CacheError, Digest, RemoteCache}
 import histos.toolchain.{HostCompilerError, HostCompilerSession, HostToolRole, MaterializedTool, RuntimeIdentity}
-import histos.workspace.{IoFailure, IoFault}
+import histos.workspace.{IoFailure, IoFault, ManagedRoots}
 import histos.zinc.{
   CompilationSnapshot,
   CompileError,
@@ -44,8 +44,6 @@ import histos.{Platform, ProjectName, ScalacFlags}
 import java.io.{ByteArrayInputStream, ByteArrayOutputStream}
 import java.nio.file.{Files, Path}
 import java.util.zip.{ZipEntry, ZipInputStream, ZipOutputStream}
-
-import scala.jdk.CollectionConverters.*
 
 import zio.{Chunk, Promise, Ref, UIO, ZIO, ZLayer}
 
@@ -373,20 +371,18 @@ object PluginCompiler:
 
   /** Content of a classes directory. The absolute root is not an input. */
   private def hashDirectory(path: Path): ZIO[Any, PluginCompileError, Sha256] =
-    val names = ZIO
-      .attemptBlocking {
-        val root   = path.toAbsolutePath.normalize
-        val stream = Files.walk(root)
-        try
-          stream.iterator.asScala.filter(Files.isRegularFile(_)).map(root.relativize).toList.sortBy(_.toString)
-        finally stream.close()
-      }
-      .mapError(_ => PluginCompileError.Io(IoFailure(path, IoFault.Read)))
-    names.flatMap: listed =>
-      ZIO
-        .foreach(listed)(name => hashFile(path.resolve(name)).map(hash => s"${slash(name)} ${hash.value}"))
-        .map: lines =>
-          Sha256Digest.of(Chunk.fromArray(lines.mkString("\n").getBytes(java.nio.charset.StandardCharsets.UTF_8)))
+    (for
+      directory <- ManagedRoots.directoryIO(ManagedRoots.Origin.Classpath, path)
+      entries   <- directory.walk()
+    yield (directory.path, entries.filter(_.attributes.isRegularFile).sortBy(_.path.toString)))
+      .mapError(PluginCompileError.Io(_))
+      .flatMap: (root, entries) =>
+        ZIO
+          .foreach(entries)(entry =>
+            hashFile(entry.path).map(hash => s"${slash(root.relativize(entry.path))} ${hash.value}")
+          )
+          .map: lines =>
+            Sha256Digest.of(Chunk.fromArray(lines.mkString("\n").getBytes(java.nio.charset.StandardCharsets.UTF_8)))
 
   private def slash(path: Path): String =
     path.toString.replace('\\', '/')
@@ -431,30 +427,25 @@ object PluginCompiler:
       .flatMap(ZIO.fromEither)
 
   private def sealNow(root: Path): Either[PluginCompileError, SealedArtifactManifest] =
-    if !Files.exists(root) then SealedArtifactManifest.from(Nil).left.map(PluginCompileError.Seal(_))
-    else
-      val walk = Files.walk(root)
-      try
-        val found = walk.iterator.asScala.flatMap(entryOf(root, _)).toList
-        found
-          .foldLeft[Either[PluginCompileError, List[ArtifactEntry]]](Right(Nil)):
-            case (Left(error), _)           => Left(error)
-            case (Right(_), Left(error))    => Left(error)
-            case (Right(acc), Right(entry)) => Right(acc :+ entry)
-          .flatMap(entries => SealedArtifactManifest.from(entries).left.map(PluginCompileError.Seal(_)))
-      finally walk.close()
+    for
+      directory <- output(root).left.map(PluginCompileError.Io(_))
+      entries   <- directory.walkEntries().left.map(PluginCompileError.Io(_))
+      found     <- entries
+        .filter(_.attributes.isRegularFile)
+        .foldLeft[Either[PluginCompileError, List[ArtifactEntry]]](Right(Nil)): (acc, entry) =>
+          acc.flatMap(found => entryOf(directory.path, entry.path).map(_ :: found))
+      manifest <- SealedArtifactManifest.from(found.reverse).left.map(PluginCompileError.Seal(_))
+    yield manifest
 
-  private def entryOf(root: Path, path: Path): Option[Either[PluginCompileError, ArtifactEntry]] =
-    if !Files.isRegularFile(path) then None
-    else
-      val name = root.relativize(path).toString.replace('\\', '/')
-      Some(
-        ArtifactPath.from(name) match
-          case Left(_)      => Left(PluginCompileError.Io(IoFailure(path, IoFault.Read)))
-          case Right(entry) =>
-            val bytes = Files.readAllBytes(path)
-            Right(ArtifactEntry(entry, bytes.length.toLong, Digests.content(bytes)))
-      )
+  private def entryOf(root: Path, path: Path): Either[PluginCompileError, ArtifactEntry] =
+    val name = slash(root.relativize(path))
+    ArtifactPath
+      .from(name)
+      .left
+      .map(_ => PluginCompileError.Io(IoFailure(path, IoFault.Read)))
+      .map: entry =>
+        val bytes = Files.readAllBytes(path)
+        ArtifactEntry(entry, bytes.length.toLong, Digests.content(bytes))
 
   private def zip(root: Path): ZIO[Any, PluginCompileError, Chunk[Byte]] =
     ZIO
@@ -463,55 +454,54 @@ object PluginCompiler:
       .flatMap(packed => ZIO.fromEither(packed.left.map(PluginCompileError.Io(_))))
 
   private def zipNow(root: Path): Either[IoFailure, Chunk[Byte]] =
-    val out = new ByteArrayOutputStream
-    val zip = new ZipOutputStream(out)
-    if !Files.isDirectory(root) then
-      zip.close()
-      Right(Chunk.fromArray(out.toByteArray))
-    else
-      val walk = Files.walk(root)
+    for
+      directory <- output(root)
+      entries   <- directory.walkEntries()
+    yield
+      val out = new ByteArrayOutputStream
+      val zip = new ZipOutputStream(out)
       try
-        walk.iterator.asScala.foreach: path =>
-          if Files.isRegularFile(path) then
-            val name = root.relativize(path).toString.replace('\\', '/')
+        entries
+          .filter(entry => entry.path != directory.path && entry.attributes.isRegularFile)
+          .foreach: entry =>
+            val name = slash(directory.path.relativize(entry.path))
             if safe(name) then
               zip.putNextEntry(new ZipEntry(name))
-              zip.write(Files.readAllBytes(path))
+              zip.write(Files.readAllBytes(entry.path))
               zip.closeEntry()
-        zip.finish()
-        Right(Chunk.fromArray(out.toByteArray))
-      finally
-        zip.close()
-        walk.close()
+      finally zip.close()
+      Chunk.fromArray(out.toByteArray)
 
   private def unpack(root: Path, bytes: Chunk[Byte]): ZIO[Any, PluginCompileError, Unit] =
     ZIO
       .attemptBlocking(unpackNow(root, bytes))
       .mapError(_ => PluginCompileError.Io(IoFailure(root, IoFault.Write)))
-      .flatMap:
-        case Left(failure) => ZIO.fail(PluginCompileError.Io(failure))
-        case Right(_)      => ZIO.unit
+      .flatMap(result => ZIO.fromEither(result.left.map(PluginCompileError.Io(_))))
 
   /** The zip is the sealed tree. Files already in `root` belong to a previous key. */
   private def unpackNow(root: Path, bytes: Chunk[Byte]): Either[IoFailure, Unit] =
-    if accepted(root, bytes) then Right(replace(root, bytes))
+    if accepted(root, bytes) then resetNow(root).map(base => replace(base, bytes))
     else Left(IoFailure(root, IoFault.Read))
 
   private def reset(root: Path): ZIO[Any, PluginCompileError, Unit] =
     ZIO
       .attemptBlocking(resetNow(root))
       .mapError(_ => PluginCompileError.Io(IoFailure(root, IoFault.Write)))
+      .flatMap(result => ZIO.fromEither(result.left.map(PluginCompileError.Io(_))))
+      .unit
 
-  private def resetNow(root: Path): Unit =
-    val base = root.toAbsolutePath.normalize
-    if Files.isDirectory(base) then
-      val walk   = Files.walk(base)
-      val doomed =
-        try walk.iterator.asScala.filterNot(_.toAbsolutePath.normalize == base).toList
-        finally walk.close()
-      doomed.sortBy(_.getNameCount).reverse.foreach(path => Files.deleteIfExists(path))
-    else if Files.exists(base) then Files.delete(base)
-    Files.createDirectories(base)
+  private def resetNow(root: Path): Either[IoFailure, Path] =
+    for
+      directory <- output(root)
+      entries   <- directory.walkEntries()
+    yield
+      entries.reverseIterator
+        .filter(entry => entry.path != directory.path || !entry.attributes.isDirectory)
+        .foreach(entry => Files.deleteIfExists(entry.path))
+      Files.createDirectories(directory.path)
+
+  private def output(root: Path): Either[IoFailure, ManagedRoots.ManagedPath] =
+    ManagedRoots.directory(ManagedRoots.Origin.BuildProducts, root)
 
   private def accepted(root: Path, bytes: Chunk[Byte]): Boolean =
     val base = root.toAbsolutePath.normalize
@@ -529,9 +519,7 @@ object PluginCompiler:
       loop
     finally zip.close()
 
-  private def replace(root: Path, bytes: Chunk[Byte]): Unit =
-    val base = root.toAbsolutePath.normalize
-    resetNow(base)
+  private def replace(base: Path, bytes: Chunk[Byte]): Unit =
     val zip = new ZipInputStream(new ByteArrayInputStream(bytes.toArray))
     try
       def loop: Unit =

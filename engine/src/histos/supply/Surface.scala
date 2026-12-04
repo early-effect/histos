@@ -13,6 +13,7 @@ import histos.doctor.{
   GitHubPut,
   HistosCommand,
   JobEnv,
+  Noted,
   Outcome,
   Probe,
   Render,
@@ -201,9 +202,19 @@ object DoctorSurface:
       def area                    = Area.SupplyChain
       def needs                   = Set(Probe.Local)
       def run(ctx: DoctorContext) =
-        PinScan.faults(repo, graph) match
-          case Nil => ZIO.succeed(List(Outcome.Ok(id, "every uses is pinned")))
-          case _ => ZIO.succeed(List(Outcome.Found(SupplyDiagnostic.ShaPinPolicyOff(RepoName.trusted(repoName(repo))))))
+        PinScan
+          .faults(repo, graph)
+          .fold(
+            failure =>
+              List(
+                Outcome
+                  .Found(Noted.carry(id.value, failure.message, "The workflow pin scan failed.", "histos workflow"))
+              ),
+            {
+              case Nil => List(Outcome.Ok(id, "every uses is pinned"))
+              case _   => List(Outcome.Found(SupplyDiagnostic.ShaPinPolicyOff(RepoName.trusted(repoName(repo)))))
+            },
+          )
 
   private def githubCheck(
       repo: Path,

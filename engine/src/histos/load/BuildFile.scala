@@ -23,13 +23,11 @@ import histos.resolve.{
   ResolveError,
   ResolvedArtifact,
 }
-import histos.workspace.{IoFailure, IoFault, Workspace}
+import histos.workspace.{IoFailure, IoFault, ManagedRoots, Workspace}
 import histos.zinc.{CompileProblem, CompileSeverity, Dotty, PositionBase}
 import histos.{Dep, HistosBuild, Platform, ProjectPath, ScalaVersion, ScalacFlags}
 
 import java.nio.file.{Files, Path}
-
-import scala.jdk.CollectionConverters.*
 
 import zio.{Chunk, IO, Scope, UIO, ZIO}
 
@@ -202,13 +200,16 @@ private[load] object BuildFile:
       ZIO.foreach(files)(loadOne(loader, out, _)).map(_.flatten)
 
   private[load] def classFiles(out: Path): IO[LoadError, List[Path]] =
-    ZIO
-      .attemptBlocking {
-        val walk = Files.walk(out)
-        try walk.iterator.asScala.filter(isClass).toList
-        finally walk.close()
-      }
-      .mapError(failed(out, IoFault.Walk))
+    ManagedRoots
+      .directoryIO(ManagedRoots.Origin.BuildProducts, out)
+      .flatMap: directory =>
+        directory
+          .walk()
+          .map(_.collect {
+            case entry if entry.attributes.isRegularFile && isClass(entry.path) =>
+              out.resolve(directory.path.relativize(entry.path))
+          })
+      .mapError(LoadError.Io(_))
 
   private[load] def isClass(path: Path): Boolean =
     Option(path.getFileName).map(_.toString) match

@@ -1,15 +1,13 @@
 package histos.supply
 
 import histos.version.CommitSha
-import histos.workflow.ActionPins
-import histos.workspace.{IoFailure, IoFault, Workspace}
+import histos.workflow.{ActionPins, PinScan}
+import histos.workspace.{IoFailure, ManagedRoots, Workspace}
 
 import java.net.URLEncoder
 import java.nio.charset.StandardCharsets
-import java.nio.file.{Files, Path}
+import java.nio.file.Path
 import java.time.{Instant, LocalDate, ZoneOffset}
-
-import scala.jdk.CollectionConverters.*
 
 import zio.{IO, ZIO}
 
@@ -174,32 +172,13 @@ object Plan:
 
   /** Workflows, composite actions, and the action pin catalog under `root`. */
   def workflowFiles(root: Path): IO[IoFailure, List[Path]] =
-    val workflows = root.resolve(".github").resolve("workflows")
-    val actions   = root.resolve(".github").resolve("actions")
     val pins = root.resolve("engine").resolve("src").resolve("histos").resolve("workflow").resolve("ActionPins.scala")
     for
-      yml     <- under(workflows, Files.list(_))(_.toString.endsWith(".yml"))
-      nested  <- under(actions, Files.walk(_))(_.getFileName.toString == "action.yml")
-      catalog <- ZIO
-        .attemptBlocking(Files.isRegularFile(pins))
-        .mapBoth(_ => IoFailure(pins, IoFault.Stat), present => if present then List(pins) else Nil)
-    yield yml ++ nested ++ catalog
-
-  /** The paths `open` lists under `dir` that `keep` admits, or none when `dir` is not a directory. */
-  private def under(dir: Path, open: Path => java.util.stream.Stream[Path])(
-      keep: Path => Boolean
-  ): IO[IoFailure, List[Path]] =
-    ZIO
-      .scoped:
-        ZIO
-          .attemptBlocking(Files.isDirectory(dir))
-          .flatMap: present =>
-            if !present then ZIO.succeed(Nil)
-            else
-              ZIO
-                .fromAutoCloseable(ZIO.attemptBlocking(open(dir)))
-                .flatMap(paths => ZIO.attemptBlocking(paths.iterator.asScala.filter(keep).toList.sortBy(_.toString)))
-      .mapError(_ => IoFailure(dir, IoFault.Walk))
+      workflows <- PinScan.files(root)
+      managed   <- ManagedRoots.project(root, Set(pins), Set.empty)
+      catalog   <- ZIO.fromEither(managed.at(pins))
+      present   <- catalog.stat
+    yield workflows ++ Option.when(present.exists(_.attributes.isRegularFile))(pins).toList
 
   def rewriteDep(source: String, bump: ChosenBump): String =
     val parts = bump.from.coordinate.value.split(":", 2)

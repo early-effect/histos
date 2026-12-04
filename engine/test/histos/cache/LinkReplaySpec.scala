@@ -3,7 +3,7 @@ package histos.cache
 import histos.jdk.Sha256Digest
 import histos.schedule.CacheError
 import histos.suite.HistosSpec
-import histos.workspace.Workspace
+import histos.workspace.{ManagedRoots, Workspace}
 
 import java.nio.file.{Files, Path}
 import java.nio.file.attribute.FileTime
@@ -74,7 +74,7 @@ object LinkReplaySpec extends HistosSpec:
           exit      <- first.interrupt
           observed  <- read.join
           temporary <- ZIO.attemptBlocking {
-            val files = Files.list(root.resolve("linked"))
+            val files = ManagedRoots.listDirectory(ManagedRoots.Origin.Fixture, root.resolve("linked"))
             try files.iterator.asScala.filter(path => path.getFileName.toString.startsWith(".replay-")).toList
             finally files.close()
           }.orDie

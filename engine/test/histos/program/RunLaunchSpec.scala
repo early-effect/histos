@@ -3,6 +3,7 @@ package histos.program
 import histos.native.NativeLink
 import histos.server.RunLaunch
 import histos.suite.HistosSpec
+import histos.workspace.ManagedRoots
 import histos.{Module, Platform, Platforms, ProjectName, ScalaVersion, ScalaVersions, SourcePos, ThreadStack}
 
 import java.nio.file.{Files, Path}
@@ -133,7 +134,7 @@ object RunLaunchSpec extends HistosSpec:
 
   private def remove(root: Path): Unit =
     if Files.exists(root) then
-      val walk  = Files.walk(root)
+      val walk  = ManagedRoots.walkDirectory(ManagedRoots.Origin.Fixture, root)
       val paths =
         try walk.iterator.asScala.toList
         finally walk.close()

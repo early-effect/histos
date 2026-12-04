@@ -1,6 +1,7 @@
 package histos.native
 
 import histos.suite.HistosSpec
+import histos.workspace.ManagedRoots
 
 import java.nio.charset.StandardCharsets
 import java.nio.file.{Files, Path}
@@ -47,7 +48,7 @@ object NativeLibraryClasspathSpec extends HistosSpec:
 
   private def remove(root: Path): Unit =
     if Files.exists(root) then
-      val walk  = Files.walk(root)
+      val walk  = ManagedRoots.walkDirectory(ManagedRoots.Origin.Fixture, root)
       val paths =
         try walk.iterator.asScala.toList
         finally walk.close()

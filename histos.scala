@@ -55,6 +55,7 @@ object build extends HistosBuild:
     val jackson3        = dep"tools.jackson.core:jackson-core:3.2.4"
     val jackson3Bind    = jackson3.module("jackson-databind")
     val splice          = module("splice", Jvm)(scala3)
+      .dependsOn(wire)
       .libraryDependencies(
         zio,
         dep"io.get-coursier::coursier-cache:2.1.26",

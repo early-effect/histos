@@ -1,5 +1,7 @@
 package histos.splice
 
+import histos.workspace.ManagedRoots
+
 import org.apache.commons.compress.archivers.tar.TarArchiveInputStream
 import org.apache.commons.compress.compressors.gzip.GzipCompressorInputStream
 import zio.*
@@ -395,9 +397,10 @@ object EsbuildNative:
     ZIO.scoped:
       val entryAbs = entryPath.map(_.toAbsolutePath.normalize)
       for
-        dir <- ZIO.acquireRelease(attempt(Files.createTempDirectory("sbt-splice-esbuild-")))(dir =>
-          ZIO.attemptBlocking(deleteRecursively(dir)).ignore
-        )
+        lease <- ZIO.acquireRelease(
+          ManagedRoots.temporaryDirectory("sbt-splice-esbuild-").mapError(error => SpliceError.Io(error.message))
+        )(_.deleteTree.ignore)
+        dir = lease.path
         hidden <- ZIO.acquireRelease(attempt(entryAbs.flatMap(hideSourceMappingComment)))(hidden =>
           ZIO.attemptBlocking(restoreSourceMappingComment(entryAbs, hidden)).ignore
         )
@@ -476,11 +479,4 @@ object EsbuildNative:
         ()
       case _ => ()
 
-  private def deleteRecursively(path: Path): Unit =
-    if Files.isDirectory(path) then
-      val stream = Files.list(path)
-      try stream.forEach(p => deleteRecursively(p))
-      finally stream.close()
-    Files.deleteIfExists(path)
-    ()
 end EsbuildNative

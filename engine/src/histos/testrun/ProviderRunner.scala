@@ -1,13 +1,16 @@
 package histos.testrun
 
 import histos.pack.MainClass
+import histos.workspace.{IoFailure, IoFault, ManagedRoots}
 
-import java.nio.file.Path
+import java.nio.file.{Files, Path}
+
+import zio.{Scope, ZIO}
 
 /** What one child runs. It stays a value until spawn copies it into that process. */
 final case class ProviderNote(
     framework: String,
-    classes: Path,
+    inventory: Path,
     patterns: List[SuitePattern],
     filter: TestFilter = TestFilter.empty,
 ):
@@ -16,14 +19,14 @@ final case class ProviderNote(
       s"${ProviderRunner.PatternPrefix}$index" -> pattern.value
     Map(
       ProviderRunner.Framework    -> framework,
-      ProviderRunner.Classes      -> classes.toAbsolutePath.toString,
+      ProviderRunner.Inventory    -> inventory.toAbsolutePath.toString,
       ProviderRunner.PatternCount -> patterns.length.toString,
     ) ++ indexed ++ TestFilter.environment(filter)
 
 /** The child that loads an sbt `Framework`. The engine does not. */
 object ProviderRunner:
   private[testrun] val Framework: String     = "HISTOS_FRAMEWORK"
-  private[testrun] val Classes: String       = "HISTOS_CLASSES"
+  private[testrun] val Inventory: String     = "HISTOS_SUITE_INVENTORY"
   private[testrun] val PatternCount: String  = "HISTOS_PATTERN_COUNT"
   private[testrun] val PatternPrefix: String = "HISTOS_PATTERN_"
   val Main: MainClass                        = MainClass.trusted("subprocess.Provider")
@@ -34,7 +37,26 @@ object ProviderRunner:
   /** Suites were discovered, and none of them matched the pattern. */
   val NoneMatched: Int = 3
 
-  /** Stable source. The framework, the class directory, and the patterns arrive in this process's environment. */
+  /** The child receives a file of binary names instead of authority to enumerate its classpath. */
+  def inventory(classes: Path): ZIO[Scope, IoFailure, Path] =
+    for
+      lease <- ZIO.acquireRelease(ManagedRoots.temporaryDirectory("histos-test-inventory"))(_.deleteTree.ignore)
+      out = lease.path.resolve("suites.txt")
+      directory <- ManagedRoots.directoryIO(ManagedRoots.Origin.BuildProducts, classes)
+      entries   <- directory.walk()
+      names = entries
+        .collect {
+          case entry if entry.attributes.isRegularFile && entry.path.getFileName.toString.endsWith(".class") =>
+            classes.relativize(entry.path).toString.stripSuffix(".class").replace('\\', '.').replace('/', '.')
+        }
+        .filter(name => name.nonEmpty && !name.contains("$$"))
+        .sorted
+      _ <- ZIO
+        .attemptBlocking(Files.writeString(out, names.mkString("\n")))
+        .mapError(_ => IoFailure(out, IoFault.Write))
+    yield out
+
+  /** Stable source. The framework, suite inventory, and patterns arrive in the child's environment. */
   def source: String =
     s"""package subprocess
        |
@@ -45,11 +67,12 @@ object ProviderRunner:
        |object Provider {
        |  def main(args: Array[String]): Unit = {
        |    val frameworkName = getenv("${Framework}")
-       |    val classes = java.nio.file.Path.of(getenv("${Classes}"))
+       |    val inventory = java.nio.file.Path.of(getenv("${Inventory}"))
+       |    val names = java.nio.file.Files.readString(inventory).linesIterator.toList
        |    val loader = getClass.getClassLoader
        |    val raw = Class.forName(frameworkName, true, loader).getDeclaredConstructor().newInstance()
        |    val framework = classOf[Framework].cast(raw)
-       |    val discovered = discover(classes, framework.fingerprints, loader).filter(task => suiteAllowed(task.fullyQualifiedName()))
+       |    val discovered = discover(names, framework.fingerprints, loader).filter(task => suiteAllowed(task.fullyQualifiedName()))
        |    if (discovered.isEmpty) System.exit(if (suitePatterns.length == 0) $NoneFound else $NoneMatched)
        |    val runner = framework.runner(runnerArgs, Array.empty[String], loader)
        |    val failed = new AtomicBoolean(false)
@@ -130,8 +153,7 @@ object ProviderRunner:
        |    else suitePatterns.exists(pattern => shown.matches(pattern) || name.matches(pattern))
        |  }
        |
-       |  private def discover(root: java.nio.file.Path, fingerprints: Array[Fingerprint], loader: ClassLoader): List[TaskDef] = {
-       |    val names = classNames(root)
+       |  private def discover(names: List[String], fingerprints: Array[Fingerprint], loader: ClassLoader): List[TaskDef] = {
        |    fingerprints.toList.flatMap {
        |      case finger: SubclassFingerprint =>
        |        names.flatMap(name => matched(name, finger.isModule, finger.superclassName, loader).map { _ =>
@@ -159,34 +181,6 @@ object ProviderRunner:
        |  private def loaded(name: String, loader: ClassLoader): Option[Class[?]] =
        |    try Some(Class.forName(name, false, loader))
        |    catch { case _: ClassNotFoundException | _: NoClassDefFoundError => None }
-       |
-       |  private def classNames(root: java.nio.file.Path): List[String] = {
-       |    if (!java.nio.file.Files.isDirectory(root)) Nil
-       |    else {
-       |      val walk = java.nio.file.Files.walk(root)
-       |      val found = scala.collection.mutable.ListBuffer.empty[String]
-       |      try {
-       |        val iterator = walk.iterator()
-       |        while (iterator.hasNext()) {
-       |          val path = iterator.next()
-       |          binary(root, path).foreach(found += _)
-       |        }
-       |      } finally walk.close()
-       |      found.toList.sorted
-       |    }
-       |  }
-       |
-       |  private def binary(root: java.nio.file.Path, path: java.nio.file.Path): Option[String] = {
-       |    if (!java.nio.file.Files.isRegularFile(path)) None
-       |    else {
-       |      val name = root.relativize(path).toString.replace('\\\\', '/').replace('/', '.')
-       |      if (!name.endsWith(".class")) None
-       |      else {
-       |        val dropped = name.substring(0, name.length - ".class".length)
-       |        if (dropped.isEmpty || dropped.contains("$$")) None else Some(dropped)
-       |      }
-       |    }
-       |  }
        |}
        |""".stripMargin
 

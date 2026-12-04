@@ -1,6 +1,7 @@
 package histos.zinc
 
-import histos.workspace.{IoFailure, IoFault}
+import histos.workspace.{IoFailure, IoFault, ManagedRoots}
+import histos.workspace.ManagedRoots.Origin
 import histos.{Platform, ScalaVersion}
 
 import java.nio.file.{Files, Path}
@@ -134,7 +135,7 @@ object Sources:
   ): IO[CompileError, List[PackagedSource]] =
     for
       committed <- select(committedRoot, version, platform)
-      unmanaged <- select(unmanagedRoot, version, platform)
+      unmanaged <- collect(unmanagedRoot, version, platform, Tree.Main, Origin.BuildProducts)
     yield prefer(committedRoot, committed, unmanagedRoot, unmanaged).map: path =>
       val root = if under(unmanagedRoot, path) then unmanagedRoot else committedRoot
       PackagedSource(entryName(root, path), path)
@@ -164,20 +165,34 @@ object Sources:
       (kept ++ unmanaged).sortBy(_.toString)
 
   private def collect(root: Path, version: ScalaVersion, platform: Platform, tree: Tree): IO[CompileError, List[Path]] =
+    collect(root, version, platform, tree, Origin.ProjectInputs)
+
+  private def collect(
+      root: Path,
+      version: ScalaVersion,
+      platform: Platform,
+      tree: Tree,
+      origin: Origin,
+  ): IO[CompileError, List[Path]] =
     ZIO
-      .attemptBlocking(list(root, version, platform, tree))
+      .attemptBlocking {
+        if !Files.isDirectory(root) then Right(Nil)
+        else
+          ManagedRoots
+            .directory(origin, root)
+            .flatMap: managed =>
+              managed
+                .walkEntries()
+                .map: entries =>
+                  entries.iterator
+                    .filter(_.attributes.isRegularFile)
+                    .map(entry => root.resolve(managed.path.relativize(entry.path)))
+                    .filter(path => source(path, platform) && allows(root, path, version, platform, tree))
+                    .toList
+                    .sortBy(_.toString)
+      }
       .mapError(_ => CompileError.Io(IoFailure(root, IoFault.Walk)))
-
-  private def list(root: Path, version: ScalaVersion, platform: Platform, tree: Tree): List[Path] =
-    if !Files.isDirectory(root) then Nil
-    else
-      val walk = Files.walk(root)
-      try
-        walk.iterator.asScala.filter(path => include(root, path, version, platform, tree)).toList.sortBy(_.toString)
-      finally walk.close()
-
-  private def include(root: Path, path: Path, version: ScalaVersion, platform: Platform, tree: Tree): Boolean =
-    Files.isRegularFile(path) && source(path, platform) && allows(root, path, version, platform, tree)
+      .flatMap(result => ZIO.fromEither(result).mapError(CompileError.Io(_)))
 
   private def source(path: Path, platform: Platform): Boolean =
     Option(path.getFileName).map(_.toString) match

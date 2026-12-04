@@ -682,7 +682,7 @@ object PluginRuntimeProductsSpec extends HistosSpec:
   private def snapshot(root: Path): IO[PluginFault, List[(String, Option[Chunk[Byte]])]] =
     (for
       real    <- PluginProductFiles.io(root, histos.workspace.IoFault.Read)(root.toRealPath())
-      paths   <- PluginProductFiles.paths(real)
+      paths   <- PluginProductFiles.paths(real.getParent, real)
       entries <- ZIO.foreach(paths.sortBy(real.relativize(_).toString)) { path =>
         PluginProductFiles.io(path, histos.workspace.IoFault.Read) {
           val bytes = if Files.isDirectory(path) then None else Some(Chunk.fromArray(Files.readAllBytes(path)))

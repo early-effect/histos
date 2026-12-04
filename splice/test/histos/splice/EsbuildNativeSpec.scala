@@ -1,6 +1,7 @@
 package histos.splice
 
 import histos.suite.HistosSpec
+import histos.workspace.ManagedRoots
 
 import zio.test.*
 import zio.*
@@ -97,7 +98,7 @@ object EsbuildNativeSpec extends HistosSpec:
   /** Drops the extracted binary and leaves the Coursier tarball, so the next installs race on publish. */
   private def deleteTree(root: Path): Unit =
     if Files.exists(root) then
-      Using.resource(Files.walk(root)): walk =>
+      Using.resource(ManagedRoots.walkDirectory(ManagedRoots.Origin.Fixture, root)): walk =>
         walk.sorted(Comparator.reverseOrder[Path]()).forEach(Files.delete(_))
         ()
 end EsbuildNativeSpec

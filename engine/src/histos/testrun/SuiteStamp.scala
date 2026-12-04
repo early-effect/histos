@@ -1,13 +1,13 @@
 package histos.testrun
 
-import java.io.{IOException, UncheckedIOException}
-import java.nio.file.{AccessDeniedException, Files, NoSuchFileException, Path}
+import java.io.IOException
+import java.nio.file.{Files, LinkOption, Path}
 import java.nio.file.attribute.BasicFileAttributes
 
 import org.objectweb.asm.{ClassReader, ClassVisitor, MethodVisitor, Opcodes, Type}
 
 import histos.jdk.{Sha256, Sha256Digest}
-import histos.workspace.{IoFailure, IoFault}
+import histos.workspace.{IoFailure, IoFault, ManagedRoots}
 import histos.zinc.ProductDigest
 
 import zio.{Chunk, IO, ZIO}
@@ -111,66 +111,26 @@ object SuiteStamp:
 
   private def attributes(root: Path): IO[StampError, BasicFileAttributes] =
     ZIO
-      .attemptBlocking(Files.readAttributes(root, classOf[BasicFileAttributes]))
+      .attemptBlocking(Files.readAttributes(root, classOf[BasicFileAttributes], LinkOption.NOFOLLOW_LINKS))
       .foldZIO(failIo(root, IoFault.Stat), attrs => ZIO.succeed(attrs))
 
-  /** The directory stream closes when the fold fails or the fiber is interrupted. */
   private def scan(root: Path): IO[StampError, List[(String, Print)]] =
-    ZIO.acquireReleaseWith(
-      ZIO
-        .attemptBlocking(Files.walk(root))
-        .foldZIO(failIo(root, IoFault.Walk), walk => ZIO.succeed(walk))
-    )(walk => ZIO.attemptBlocking(walk.close()).ignore)(foldClasses(root, _))
+    for
+      directory <- ManagedRoots.directoryIO(ManagedRoots.Origin.BuildProducts, root).mapError(StampError.Io(_))
+      entries   <- directory.walk().mapError(StampError.Io(_))
+      rows      <- ZIO.foreach(entries.filter(_.attributes.isRegularFile)): entry =>
+        ZIO.blocking(ZIO.fromEither(readClass(directory.path, entry.path)))
+    yield rows.flatten
 
-  private def foldClasses(
-      root: Path,
-      walk: java.util.stream.Stream[Path],
-  ): IO[StampError, List[(String, Print)]] =
-    ZIO
-      .attemptBlocking(walk.iterator)
-      .foldZIO(failIo(root, IoFault.Walk), step(root, _, Nil))
-      .map(_.reverse)
-
-  /** `rows` is newest first. */
-  private def step(
-      root: Path,
-      paths: java.util.Iterator[Path],
-      rows: List[(String, Print)],
-  ): IO[StampError, List[(String, Print)]] =
-    ZIO
-      .attemptBlocking(paths.hasNext)
-      .foldZIO(
-        failIo(root, IoFault.Walk),
-        next =>
-          if !next then ZIO.succeed(rows)
-          else
-            ZIO
-              .attemptBlocking(paths.next())
-              .foldZIO(
-                failIo(root, IoFault.Walk),
-                path =>
-                  ZIO
-                    .fromEither(readClass(root, path))
-                    .flatMap:
-                      case Some(row) => step(root, paths, row :: rows)
-                      case None      => step(root, paths, rows),
-              ),
-      )
-
-  private def readClass(
-      root: Path,
-      path: Path,
-  ): Either[StampError, Option[(String, Print)]] =
-    if !Files.isRegularFile(path) then Right(None)
+  private def readClass(root: Path, path: Path): Either[StampError, Option[(String, Print)]] =
+    val relative = root.relativize(path).toString.replace('\\', '/')
+    if !relative.endsWith(".class") then Right(None)
     else
-      val relative = root.relativize(path).toString.replace('\\', '/')
-      if !relative.endsWith(".class") then Right(None)
+      val binary = relative.stripSuffix(".class").replace('/', '.')
+      if binary.isEmpty then Right(None)
       else
-        val binary = relative.stripSuffix(".class").replace('/', '.')
-        if binary.isEmpty then Right(None)
-        else
-          readBytes(path).flatMap: bytes =>
-            references(path, bytes).map(refs => Some(binary -> Print(path, refs)))
+        readBytes(path).flatMap: bytes =>
+          references(path, bytes).map(refs => Some(binary -> Print(path, refs)))
 
   private def readBytes(path: Path): Either[StampError, Array[Byte]] =
     try Right(Files.readAllBytes(path))
@@ -182,17 +142,8 @@ object SuiteStamp:
     if platformIo(thrown) then ZIO.fail(StampError.Io(IoFailure(path, fault)))
     else ZIO.die(thrown)
 
-  /** Platform IO, including the unchecked wrapper a directory stream throws from `next`. */
   private def platformIo(thrown: Throwable): Boolean =
-    thrown match
-      case _: NoSuchFileException          => true
-      case _: AccessDeniedException        => true
-      case _: IOException                  => true
-      case unchecked: UncheckedIOException =>
-        Option(unchecked.getCause) match
-          case Some(cause) => platformIo(cause)
-          case None        => false
-      case _ => false
+    thrown.isInstanceOf[IOException]
 
   private def fingerprints(
       names: List[String],

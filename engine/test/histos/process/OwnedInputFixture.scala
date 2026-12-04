@@ -1,6 +1,8 @@
 package histos.process
 
-import java.nio.file.{Files, Path}
+import histos.workspace.ManagedRoots
+
+import java.nio.file.Path
 import java.util.concurrent.atomic.AtomicInteger
 
 import zio.{Chunk, Console, Promise, Scope, ZIO, ZIOAppDefault}
@@ -93,7 +95,7 @@ object OwnedInputFixture extends ZIOAppDefault:
   private def descriptors =
     ZIO
       .attemptBlocking {
-        val entries = Files.list(Path.of("/dev/fd"))
+        val entries = ManagedRoots.listDirectory(ManagedRoots.Origin.ProcessDescriptors, Path.of("/dev/fd"))
         try entries.count()
         finally entries.close()
       }

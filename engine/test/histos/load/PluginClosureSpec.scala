@@ -5,7 +5,7 @@ import histos.plugin.{ApiDigest, LinkStrategy, PluginCoordinate}
 import histos.resolve.{Classpath, Repository, Resolve, ResolvedArtifact}
 import histos.suite.HistosSpec
 import histos.version.Catalog
-import histos.workspace.Workspace
+import histos.workspace.{ManagedRoots, Workspace}
 import histos.{
   Dep,
   DepKind,
@@ -149,7 +149,7 @@ object PluginClosureSpec extends HistosSpec:
     }
 
   private def packTree(zip: ZipOutputStream, root: Path): Unit =
-    val walk = Files.walk(root)
+    val walk = ManagedRoots.walkDirectory(ManagedRoots.Origin.Fixture, root)
     try
       walk.iterator.asScala.foreach: path =>
         if Files.isRegularFile(path) then

@@ -2,6 +2,7 @@ package histos.docs
 
 import histos.cli.Help
 import histos.suite.HistosSpec
+import histos.workspace.ManagedRoots
 
 import java.nio.file.{Files, Path}
 
@@ -38,13 +39,14 @@ object HelpCoverageSpec extends HistosSpec:
       .flatMap: repo =>
         zio.ZIO
           .attemptBlocking {
-            Files
-              .list(repo.resolve("docs/src/main/scalajvm/histos/docs"))
-              .toList
-              .asScala
-              .filter(_.getFileName.toString.endsWith(".scala"))
-              .map(path => Files.readString(path))
-              .mkString("\n")
+            val dir   = repo.resolve("docs/src/main/scalajvm/histos/docs")
+            val pages = ManagedRoots.listDirectory(ManagedRoots.Origin.Fixture, dir)
+            try
+              pages.iterator.asScala
+                .filter(_.getFileName.toString.endsWith(".scala"))
+                .map(path => Files.readString(path))
+                .mkString("\n")
+            finally pages.close()
           }
           .mapError(_.toString)
 

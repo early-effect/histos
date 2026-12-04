@@ -1,7 +1,7 @@
 package histos.testrun
 
-import java.io.{IOException, UncheckedIOException}
-import java.nio.file.{AccessDeniedException, DirectoryIteratorException, Files, NoSuchFileException, Path}
+import java.io.IOException
+import java.nio.file.{AccessDeniedException, Files, LinkOption, NoSuchFileException, Path}
 import java.nio.file.attribute.BasicFileAttributes
 import java.util.zip.{ZipEntry, ZipFile}
 
@@ -11,6 +11,7 @@ import org.objectweb.asm.{ClassReader, ClassVisitor, MethodVisitor, Opcodes}
 import org.objectweb.asm.tree.ClassNode
 
 import histos.native.{ClassShapeError, ClassShapes}
+import histos.workspace.ManagedRoots
 
 import zio.{IO, URIO, ZIO}
 
@@ -123,50 +124,22 @@ object SuiteNames:
       .flatMap: hits =>
         val home = hits.collect { case (path, true) => path }
         for
-          local <- scan(testClasses)
-          extra <- ZIO.foreach(home)(scan)
+          local <- scan(testClasses, ManagedRoots.Origin.BuildProducts)
+          extra <- ZIO.foreach(home)(scan(_, ManagedRoots.Origin.Classpath))
         yield (known ++ local ++ extra.flatten).distinct
 
   private def owns(path: Path, framework: String): IO[ClassShapeError, Boolean] =
     bytes(path, framework.replace('.', '/') + ".class").map(_.isDefined)
 
-  private def scan(path: Path): IO[ClassShapeError, List[Mark]] =
+  private def scan(path: Path, origin: ManagedRoots.Origin): IO[ClassShapeError, List[Mark]] =
     kind(path).flatMap:
-      case Kind.Directory => scanDirectory(path)
-      case Kind.Jar       => scanJar(path)
-      case Kind.Other     => ZIO.succeed(Nil)
-
-  private def scanDirectory(root: Path): IO[ClassShapeError, List[Mark]] =
-    walk(root, Nil)(foldMarks(root, _))
-
-  private def foldMarks(
-      root: Path,
-      opened: java.util.stream.Stream[Path],
-  ): IO[ClassShapeError, List[Mark]] =
-    ZIO.attemptBlocking(opened.iterator).foldZIO(ioMiss(root, Nil), stepMarks(root, _, Nil))
-
-  private def stepMarks(
-      root: Path,
-      paths: java.util.Iterator[Path],
-      marks: List[Mark],
-  ): IO[ClassShapeError, List[Mark]] =
-    ZIO
-      .attemptBlocking(paths.hasNext)
-      .foldZIO(
-        ioMiss(root, marks),
-        has =>
-          if !has then ZIO.succeed(marks)
-          else
-            ZIO
-              .attemptBlocking(paths.next())
-              .foldZIO(
-                ioMiss(root, marks),
-                path =>
-                  one(path).flatMap:
-                    case None        => stepMarks(root, paths, marks)
-                    case Some(found) => stepMarks(root, paths, marks :+ found),
-              ),
-      )
+      case Kind.Directory =>
+        walk(path, origin).flatMap: entries =>
+          ZIO
+            .foreach(entries.collect { case entry if entry.attributes.isRegularFile => entry.path })(one)
+            .map(_.flatten)
+      case Kind.Jar   => scanJar(path)
+      case Kind.Other => ZIO.succeed(Nil)
 
   private def one(path: Path): IO[ClassShapeError, Option[Mark]] =
     if !fileName(path).endsWith(".class") then ZIO.succeed(None)
@@ -261,23 +234,12 @@ object SuiteNames:
   private def sjsir(root: Path): IO[ClassShapeError, Boolean] =
     kind(root).flatMap:
       case Kind.Directory =>
-        walk(root, false): opened =>
-          ZIO
-            .attemptBlocking:
-              opened.iterator.asScala.exists(path => !classFile(path) && fileName(path).endsWith(".sjsir"))
-            .foldZIO(ioMiss(root, false), ZIO.succeed)
+        walk(root, ManagedRoots.Origin.BuildProducts).map: entries =>
+          entries.exists(entry => entry.attributes.isRegularFile && fileName(entry.path).endsWith(".sjsir"))
       case Kind.Jar | Kind.Other => ZIO.succeed(false)
 
-  /** The directory stream closes when the fold fails or the fiber is interrupted. */
-  private def walk[A](root: Path, missing: A)(
-      use: java.util.stream.Stream[Path] => IO[ClassShapeError, A]
-  ): IO[ClassShapeError, A] =
-    ZIO
-      .attemptBlocking(Files.walk(root))
-      .foldZIO(
-        ioMiss(root, missing),
-        opened => ZIO.acquireReleaseWith(ZIO.succeed(opened))(closeStream)(use),
-      )
+  private def walk(root: Path, origin: ManagedRoots.Origin): IO[ClassShapeError, List[ManagedRoots.Entry]] =
+    ManagedRoots.directoryIO(origin, root).flatMap(_.walk()).mapError(_ => ClassShapeError.Read(root))
 
   private def withZip[A](path: Path, missing: A)(use: ZipFile => IO[ClassShapeError, A]): IO[ClassShapeError, A] =
     ZIO
@@ -314,7 +276,7 @@ object SuiteNames:
 
   private def readFile(path: Path): IO[ClassShapeError, Option[Array[Byte]]] =
     ZIO
-      .attemptBlocking(Files.readAttributes(path, classOf[BasicFileAttributes]))
+      .attemptBlocking(Files.readAttributes(path, classOf[BasicFileAttributes], LinkOption.NOFOLLOW_LINKS))
       .foldZIO(
         ioMiss(path, None),
         attrs =>
@@ -325,7 +287,7 @@ object SuiteNames:
 
   private def kind(path: Path): IO[ClassShapeError, Kind] =
     ZIO
-      .attemptBlocking(Files.readAttributes(path, classOf[BasicFileAttributes]))
+      .attemptBlocking(Files.readAttributes(path, classOf[BasicFileAttributes], LinkOption.NOFOLLOW_LINKS))
       .foldZIO(
         thrown =>
           ioKind(thrown) match
@@ -354,26 +316,11 @@ object SuiteNames:
       case IoKind.Unexpected => ZIO.die(thrown)
 
   private def ioKind(thrown: Throwable): IoKind =
-    cause(thrown) match
+    thrown match
       case _: NoSuchFileException   => IoKind.Missing
       case _: AccessDeniedException => IoKind.Failed
       case _: IOException           => IoKind.Failed
       case _                        => IoKind.Unexpected
-
-  private def cause(thrown: Throwable): Throwable =
-    thrown match
-      case unchecked: UncheckedIOException =>
-        Option(unchecked.getCause) match
-          case Some(inner) => inner
-          case None        => unchecked
-      case iterated: DirectoryIteratorException =>
-        Option(iterated.getCause) match
-          case Some(inner) => inner
-          case None        => iterated
-      case other => other
-
-  private def closeStream(opened: java.util.stream.Stream[Path]): URIO[Any, Unit] =
-    ZIO.attemptBlocking(opened.close()).ignore
 
   private def closeZip(zip: ZipFile): URIO[Any, Unit] =
     ZIO.attemptBlocking(zip.close()).ignore
@@ -384,9 +331,6 @@ object SuiteNames:
   private def discardClose(input: java.io.InputStream): Unit =
     try input.close()
     catch case _: IOException => ()
-
-  private def classFile(path: Path): Boolean =
-    Files.isRegularFile(path) && fileName(path).endsWith(".class")
 
   private def fileName(path: Path): String =
     Option(path.getFileName).map(_.toString).getOrElse("")

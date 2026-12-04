@@ -18,12 +18,12 @@ import histos.central.{
 import histos.jdk.JdkRuntime
 import histos.plugin.ApiDigest
 import histos.version.ShipName
+import histos.workspace.{ManagedRoots, Workspace}
+import histos.workspace.ManagedRoots.Origin
 import histos.zinc.CompileFeed
 import histos.ProjectGraph
 
 import java.nio.file.{Files, Path, StandardCopyOption}
-
-import scala.jdk.CollectionConverters.*
 
 import zio.{Chunk, IO, Scope, UIO, ZIO}
 
@@ -107,7 +107,7 @@ private[publish] object ReleaseRun:
       names       <- ZIO
         .fromEither(PublishSelect.resolve(graph, tokens))
         .mapError(ReleaseError.Stage(_))
-      dir    <- ZIO.acquireRelease(directory("histos-release"))(deleteTree)
+      dir    <- directory("histos-release")
       output <- LocalPublish
         .run(repo, graph, names, jdk, env, PublishWrite.Release, api, report)
         .provideSome[histos.resolve.Resolve & histos.cache.ContentStore](Publisher.local(dir))
@@ -351,14 +351,10 @@ private[publish] object ReleaseRun:
     module.jar.flatMap(path => Option(path.getParent))
 
   private def filesUnder(dir: Path): IO[ReleaseError, List[Path]] =
-    ZIO
-      .attemptBlocking {
-        if !Files.isDirectory(dir) then Nil
-        else
-          val walk = Files.walk(dir)
-          try walk.iterator().asScala.filter(path => Files.isRegularFile(path)).toList
-          finally walk.close()
-      }
+    (for
+      path  <- ManagedRoots.directoryIO(Origin.Publication, dir)
+      files <- path.walk()
+    yield files.collect { case entry if entry.path != path.path && entry.attributes.isRegularFile => entry.path })
       .mapError(_ => ReleaseError.Io(dir.toString))
 
   private def signable(path: Path): Boolean =
@@ -406,24 +402,12 @@ private[publish] object ReleaseRun:
     ZIO.attemptBlocking(Files.writeString(path, text)).mapError(_ => ReleaseError.Io(path.toString)).unit
 
   private def directory(prefix: String): ZIO[Scope, ReleaseError, Path] =
-    ZIO.acquireRelease(
-      ZIO.attemptBlocking(Files.createTempDirectory(prefix)).mapError(_ => ReleaseError.Io(prefix))
-    )(deleteTree)
+    Workspace.work(prefix).mapError(_ => ReleaseError.Io(prefix))
 
   private def file(prefix: String): ZIO[Scope, ReleaseError, Path] =
     ZIO.acquireRelease(
       ZIO.attemptBlocking(Files.createTempFile(prefix, ".zip")).mapError(_ => ReleaseError.Io(prefix))
     )(path => ZIO.attemptBlocking(Files.deleteIfExists(path)).ignore)
-
-  private def deleteTree(dir: Path): UIO[Unit] =
-    ZIO.attemptBlocking {
-      if Files.exists(dir) then
-        val walk  = Files.walk(dir)
-        val paths =
-          try walk.iterator().asScala.toList
-          finally walk.close()
-        paths.sortBy(_.getNameCount).reverse.foreach(path => Files.deleteIfExists(path))
-    }.ignore
 
   private enum Decision:
     case Upload(ship: ShipBundle)
@@ -533,29 +517,25 @@ private[publish] object DeploymentFile:
 
   private def find(repo: Path, id: DeploymentId): IO[ReleaseError, Option[(ShipName, Record)]] =
     val root = repo.resolve(".histos").resolve("deployments")
-    ZIO.attemptBlocking(Files.isDirectory(root)).mapError(_ => ReleaseError.Io(root.toString)).flatMap {
-      case false => ZIO.succeed(None)
-      case true  =>
-        listed(root).flatMap: paths =>
-          ZIO.foldLeft(paths)(None: Option[(ShipName, Record)]): (found, path) =>
-            found match
-              case Some(_) => ZIO.succeed(found)
-              case None    =>
-                shipOf(path) match
-                  case None       => ZIO.succeed(None)
-                  case Some(ship) =>
-                    read(repo, ship).map:
-                      case Some(record) if record.id == id => Some(ship -> record)
-                      case _                               => None
-    }
+    listed(repo, root).flatMap: paths =>
+      ZIO.foldLeft(paths)(None: Option[(ShipName, Record)]): (found, path) =>
+        found match
+          case Some(_) => ZIO.succeed(found)
+          case None    =>
+            shipOf(path) match
+              case None       => ZIO.succeed(None)
+              case Some(ship) =>
+                read(repo, ship).map:
+                  case Some(record) if record.id == id => Some(ship -> record)
+                  case _                               => None
 
-  private def listed(root: Path): IO[ReleaseError, List[Path]] =
-    ZIO
-      .attemptBlocking {
-        val stream = Files.list(root)
-        try stream.iterator().asScala.toList
-        finally stream.close()
-      }
+  private def listed(repo: Path, root: Path): IO[ReleaseError, List[Path]] =
+    (for
+      managed   <- ManagedRoots.project(repo, Set.empty, Set(root))
+      directory <- ZIO.fromEither(managed.at(root))
+      present   <- directory.stat
+      entries   <- if present.exists(_.attributes.isDirectory) then directory.list else ZIO.succeed(Nil)
+    yield entries.collect { case entry if entry.attributes.isRegularFile => entry.path })
       .mapError(_ => ReleaseError.Io(root.toString))
 
   private def shipOf(path: Path): Option[ShipName] =

@@ -2,7 +2,7 @@ package histos.load
 
 import histos.jdk.Sha256Digest
 import histos.plugin.*
-import histos.workspace.{IoFailure, IoFault}
+import histos.workspace.{IoFailure, IoFault, ManagedRoots}
 import java.nio.file.{Files, LinkOption, Path}
 import java.nio.charset.StandardCharsets.UTF_8
 import scala.jdk.CollectionConverters.*
@@ -34,25 +34,34 @@ private[load] object PluginProductFiles:
       else Left(ProductError.Kind(path, OutputKind.File))
     .flatMap(ZIO.fromEither(_))
 
-  def delete(path: Path): IO[ProductError, Unit] =
-    paths(path).flatMap: entries =>
-      ZIO.foreachDiscard(entries.sortBy(_.getNameCount).reverse): entry =>
-        io(entry, IoFault.Delete)(Files.deleteIfExists(entry)).unit
+  def delete(base: Path, path: Path): IO[ProductError, Unit] =
+    val checkedParent = Option(path.getParent)
+      .fold[IO[ProductError, Unit]](ZIO.fail(ProductError.UnsafePath(path)))(ancestors(base, _))
+    checkedParent *>
+      io(path, IoFault.Stat)(Files.isSymbolicLink(path)).flatMap:
+        case true  => io(path, IoFault.Delete)(Files.deleteIfExists(path)).unit
+        case false =>
+          paths(base, path).flatMap: entries =>
+            ZIO.foreachDiscard(entries.reverse): entry =>
+              io(entry, IoFault.Delete)(Files.deleteIfExists(entry)).unit
 
-  def release(path: Path): ZIO[Any, Nothing, Unit] =
-    delete(path).catchAll(error => ZIO.logWarning(error.message))
+  def release(base: Path, path: Path): ZIO[Any, Nothing, Unit] =
+    delete(base, path).catchAll(error => ZIO.logWarning(error.message))
 
-  def paths(path: Path): IO[ProductError, List[Path]] =
-    io(path, IoFault.Walk):
-      if Files.notExists(path, NoLinks) then Nil
-      else
-        val walk = Files.walk(path)
-        try walk.iterator.asScala.toList
-        finally walk.close()
+  def paths(base: Path, path: Path): IO[ProductError, List[Path]] =
+    (for
+      managed <- ManagedRoots.project(base, Set.empty, Set(path))
+      target  <- ZIO.fromEither(managed.at(path))
+      entries <- target.walk()
+    yield entries.map(entry => path.resolve(target.path.relativize(entry.path))))
+      .mapError: failure =>
+        if failure.fault == IoFault.Link then ProductError.Link(failure.path)
+        else ProductError.Io(failure)
+      .uninterruptible
 
-  def scan(output: DeclaredOutput, root: Path): IO[ProductError, NamedProduct] =
+  def scan(base: Path, output: DeclaredOutput, root: Path): IO[ProductError, NamedProduct] =
     for
-      entries <- paths(root)
+      entries <- paths(base, root)
       _       <- ZIO.fail(ProductError.Missing(root)).when(entries.isEmpty)
       items   <- ZIO.foreach(entries.sortBy(path => root.relativize(path).toString)): path =>
         for
@@ -82,6 +91,33 @@ private[load] object PluginProductFiles:
                 relative.fold[ProductEntry](ProductEntry.RootFile(hash))(ProductEntry.File(_, hash))
         yield entry
     yield NamedProduct(output, items)
+
+  def anchor(repo: Path, task: DeclaredTask): Path =
+    val identity = task.outputs
+      .sortBy(_.name.value)
+      .map(output => s"${output.name.value} ${output.kind} ${output.path.value}")
+      .mkString("\n")
+    val key = Sha256Digest.of(Chunk.fromArray(identity.getBytes(UTF_8))).value
+    repo.toAbsolutePath.normalize.resolve(".histos/products").resolve(key)
+
+  /** Resolve only the two publication links that Histos wrote for this declared output. */
+  def published(repo: Path, task: DeclaredTask, output: DeclaredOutput): IO[ProductError, Path] =
+    val base        = repo.toAbsolutePath.normalize
+    val home        = anchor(base, task)
+    val logical     = base.resolve(output.path.value)
+    val current     = home.resolve("current")
+    val generations = home.resolve("generations")
+    for
+      _     <- ancestors(base, logical.getParent) *> ancestors(base, generations)
+      alias <- io(logical, IoFault.Read)(Files.readSymbolicLink(logical))
+      _ <- ZIO.fail(ProductError.Unmanaged(logical)).unless(alias == destination(current.resolve("outputs"), output))
+      generation <- io(current, IoFault.Read)(Files.readSymbolicLink(current))
+      _          <- ZIO
+        .fail(ProductError.UnsafePath(current))
+        .unless(
+          generation.isAbsolute && generation == generation.normalize && generation.getParent == generations
+        )
+    yield destination(generation.resolve("outputs"), output)
 
   /** Preserve declared File names for suffix-sensitive tools. */
   def destination(root: Path, output: DeclaredOutput): Path =

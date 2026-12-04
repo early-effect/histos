@@ -5,6 +5,7 @@ import histos.native.{ClangTarget, ClangText, ClangVersion, NativeKey}
 import histos.pack.{MainClass, MainClassError}
 import histos.publish.DistLayout
 import histos.suite.HistosSpec
+import histos.workspace.ManagedRoots
 import histos.{ClangMajor, NativeVersion, ScalaVersion}
 
 import java.nio.file.{Files, Path}
@@ -107,7 +108,7 @@ object ClientInstallSpec extends HistosSpec:
 
   private def remove(root: Path): Unit =
     if Files.exists(root) then
-      val walk  = Files.walk(root)
+      val walk  = ManagedRoots.walkDirectory(ManagedRoots.Origin.Fixture, root)
       val paths =
         try walk.iterator.asScala.toList
         finally walk.close()

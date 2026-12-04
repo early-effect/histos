@@ -1,6 +1,6 @@
 package histos.workspace
 
-import java.nio.file.{Files, Path}
+import java.nio.file.{Files, LinkOption, Path}
 
 import scala.jdk.CollectionConverters.*
 
@@ -47,21 +47,15 @@ object Workspace:
   /** The same walk `delete` runs. A caller already inside one blocking effect uses this.
     */
   def deleteSync(root: Path): Unit =
-    if Files.exists(root) then
-      val walk  = Files.walk(root)
-      val paths =
-        try walk.iterator.asScala.toList
-        finally walk.close()
-      paths
-        .sortBy(_.getNameCount)
-        .reverse
-        .foreach(path => Files.deleteIfExists(path))
+    if Files.isDirectory(root, LinkOption.NOFOLLOW_LINKS) then
+      val walk = ManagedRoots.walkDirectory(ManagedRoots.Origin.BuildProducts, root)
+      try walk.iterator.asScala.toList.sortBy(_.getNameCount).reverse.foreach(path => Files.deleteIfExists(path))
+      finally walk.close()
+    else
+      Files.deleteIfExists(root)
+      ()
 
   /** Removed when the scope closes, including on interrupt. */
   def work(prefix: String): ZIO[Scope, IoFailure, Path] =
-    ZIO.acquireRelease(
-      ZIO
-        .attemptBlocking(Files.createTempDirectory(prefix))
-        .mapError(_ => IoFailure(Path.of(prefix), IoFault.Temp))
-    )(path => delete(path).ignore)
+    ZIO.acquireRelease(ManagedRoots.temporaryDirectory(prefix))(_.deleteTree.ignore).map(_.path)
 end Workspace

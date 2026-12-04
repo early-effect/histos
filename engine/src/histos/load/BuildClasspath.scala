@@ -2,7 +2,7 @@ package histos.load
 
 import histos.jdk.{Sha256, Sha256Digest}
 import histos.pack.{ClassJar, JarError}
-import histos.workspace.{IoFailure, IoFault}
+import histos.workspace.{IoFailure, IoFault, ManagedRoots}
 
 import java.nio.charset.StandardCharsets
 import java.nio.file.{AtomicMoveNotSupportedException, Files, Path, StandardCopyOption}
@@ -106,34 +106,38 @@ object BuildClasspath:
 
   /** Names and bytes, in path order. Zip bytes are not the identity: a zip entry's time changes on every write. */
   private def fingerprint(classes: Path): IO[LoadError, Either[JarError, Sha256]] =
-    ZIO
-      .attemptBlocking {
-        val base = classes.toAbsolutePath.normalize
-        if !Files.isDirectory(base) then Left(JarError.NotADirectory(classes))
-        else
-          val walk  = Files.walk(base)
-          val files =
-            try walk.iterator.asScala.filter(path => Files.isRegularFile(path)).toList
-            finally walk.close()
-          val named = files
-            .map: file =>
-              val absolute = file.toAbsolutePath.normalize
-              val name     = base.relativize(absolute).iterator.asScala.map(_.toString).mkString("/")
-              (name, absolute)
-            .sortBy(_._1)
-          named match
-            case Nil => Left(JarError.Empty(classes))
-            case _   =>
-              val digest = MessageDigest.getInstance("SHA-256")
-              digest.update(domain)
-              named.foreach: (name, file) =>
-                digest.update(name.getBytes(StandardCharsets.UTF_8))
-                digest.update(0.toByte)
-                digest.update(Files.readAllBytes(file))
-                digest.update(0.toByte)
-              Right(Sha256.fromDigest(digest.digest()))
-      }
-      .mapError(_ => LoadError.Io(IoFailure(classes, IoFault.Read)))
+    ManagedRoots
+      .directoryIO(ManagedRoots.Origin.Classpath, classes)
+      .mapError(LoadError.Io(_))
+      .flatMap: directory =>
+        directory.stat
+          .mapError(LoadError.Io(_))
+          .flatMap:
+            case Some(entry) if entry.attributes.isDirectory =>
+              directory
+                .walk()
+                .mapError(LoadError.Io(_))
+                .flatMap: entries =>
+                  val named = entries.collect:
+                    case file if file.attributes.isRegularFile =>
+                      val name = directory.path.relativize(file.path).iterator.asScala.map(_.toString).mkString("/")
+                      (name, file.path)
+                  if named.isEmpty then ZIO.succeed(Left(JarError.Empty(classes)))
+                  else
+                    ZIO
+                      .attemptBlocking:
+                        val digest = MessageDigest.getInstance("SHA-256")
+                        digest.update(domain)
+                        named
+                          .sortBy(_._1)
+                          .foreach: (name, file) =>
+                            digest.update(name.getBytes(StandardCharsets.UTF_8))
+                            digest.update(0.toByte)
+                            digest.update(Files.readAllBytes(file))
+                            digest.update(0.toByte)
+                        Right(Sha256.fromDigest(digest.digest()))
+                      .mapError(_ => LoadError.Io(IoFailure(classes, IoFault.Read)))
+            case _ => ZIO.succeed(Left(JarError.NotADirectory(classes)))
 
   private val domain: Array[Byte] = "classes".getBytes(StandardCharsets.UTF_8)
 end BuildClasspath

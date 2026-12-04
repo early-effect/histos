@@ -2,6 +2,7 @@ package histos.cli
 
 import histos.server.CatalogQuery
 import histos.suite.HistosSpec
+import histos.workspace.ManagedRoots
 
 import java.nio.file.{Files, Path}
 
@@ -206,7 +207,7 @@ object CompletionSpec extends HistosSpec:
   private def remove(root: Path): UIO[Unit] =
     ZIO
       .attemptBlocking {
-        val stream = Files.walk(root)
+        val stream = ManagedRoots.walkDirectory(ManagedRoots.Origin.Fixture, root)
         try
           val files = List.from(stream.iterator.asScala).reverse
           files.foreach(file => Files.deleteIfExists(file))

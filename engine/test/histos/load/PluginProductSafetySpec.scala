@@ -118,9 +118,9 @@ object PluginProductSafetySpec extends HistosSpec:
               for
                 parsed           <- ZIO.fromEither(PluginManifest.products(PluginManifest.store(manifest)))
                 restoredManifest <- ZIO.fromOption(parsed).orElseFail(ProductError.InvalidManifest)
-                _                <- PluginProductFiles.delete(fixture.root.resolve("site"))
-                _                <- PluginProductFiles.delete(fixture.root.resolve("page.txt"))
-                _                <- PluginProductFiles.delete(fixture.root.resolve(".histos/products"))
+                _                <- PluginProductFiles.delete(fixture.root, fixture.root.resolve("site"))
+                _                <- PluginProductFiles.delete(fixture.root, fixture.root.resolve("page.txt"))
+                _                <- PluginProductFiles.delete(fixture.root, fixture.root.resolve(".histos/products"))
                 _                <- ZIO.scoped(fixture.products.restore(fixture.request, restoredManifest))
                 client           <- fixture.read("site/assets/@scope/client+v1.js")
                 page             <- fixture.read("site/notes/front page.html")

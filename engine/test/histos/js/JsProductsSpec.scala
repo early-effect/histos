@@ -7,7 +7,7 @@ import histos.process.{ChildError, ChildProcess, ChildRequest}
 import histos.resolve.{DependencyLock, LockedTools, Repositories, ResolutionService, Resolve, ResolveError}
 import histos.schedule.{CacheError, RemoteCache}
 import histos.suite.HistosSpec
-import histos.workspace.{IoFailure, IoFault, Workspace}
+import histos.workspace.{IoFailure, IoFault, ManagedRoots, Workspace}
 import histos.zinc.{CellPlatform, CompileError, CompileRequest, CompileToolchain, CompilerStarts}
 import histos.{JsOptimize, Platform, Resolution, ScalaVersion, ToolCatalog}
 
@@ -575,7 +575,7 @@ object JsProductsSpec extends HistosSpec:
     yield ()
 
   private def listed(root: Path, keep: Path => Boolean): List[Path] =
-    val walk = Files.walk(root)
+    val walk = ManagedRoots.walkDirectory(ManagedRoots.Origin.Fixture, root)
     try
       walk.iterator.asScala.filter(path => Files.isRegularFile(path) && keep(path)).toList.sortBy(_.toString)
     finally walk.close()

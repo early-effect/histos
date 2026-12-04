@@ -4,6 +4,7 @@ import histos.build.{Beat, BuildEvent}
 import histos.process.{ChildEvent, ChildProcess, RelayCommand, RunRelay}
 import histos.server.{Attendance, Call, RunLaunch, WatchPolicy}
 import histos.suite.HistosSpec
+import histos.workspace.ManagedRoots
 
 import java.nio.charset.StandardCharsets.UTF_8
 import java.nio.file.{Files, Path}
@@ -141,7 +142,7 @@ object RunStreamsSpec extends HistosSpec:
         .timeoutFail(ProbeError.Deadline)(20.seconds)
       clean <- ZIO
         .attemptBlocking {
-          val entries = Files.list(root)
+          val entries = ManagedRoots.listDirectory(ManagedRoots.Origin.Fixture, root)
           try entries.count() == 0
           finally entries.close()
         }
@@ -179,7 +180,7 @@ object RunStreamsSpec extends HistosSpec:
   private def remove(root: Path): UIO[Unit] =
     ZIO.attemptBlocking {
       if Files.isDirectory(root) then
-        val entries = Files.list(root)
+        val entries = ManagedRoots.listDirectory(ManagedRoots.Origin.Fixture, root)
         try entries.forEach(path => Files.deleteIfExists(path))
         finally entries.close()
       Files.deleteIfExists(root)

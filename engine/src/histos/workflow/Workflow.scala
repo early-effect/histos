@@ -7,7 +7,7 @@ import histos.resolve.ArtifactName
 import histos.schedule.{CacheConfig, CacheNamespace}
 import histos.Promote
 import histos.version.Ship
-import histos.workspace.{IoFailure, IoFault}
+import histos.workspace.{IoFailure, IoFault, ManagedRoots}
 import histos.{
   Aggregate,
   Axis,
@@ -34,8 +34,6 @@ import histos.{
 }
 
 import java.nio.file.{AtomicMoveNotSupportedException, Files, Path, StandardCopyOption}
-
-import scala.jdk.CollectionConverters.*
 
 import zio.{IO, ZIO}
 import zio.json.*
@@ -1665,21 +1663,16 @@ object Workflow:
   /** `histos-*.yml` files this graph did not emit. Other workflow names stay. */
   private def orphans(repo: Path, emitted: Set[String]): IO[CiError, List[Path]] =
     val dir = repo.resolve(".github").resolve("workflows")
-    ZIO
-      .attemptBlocking {
-        if Files.isDirectory(dir) then histosFiles(dir).filter(path => !emitted.contains(fileNameOf(path)))
-        else Nil
-      }
-      .mapError(_ => CiError.Io(IoFailure(dir, IoFault.Walk)))
-
-  private def histosFiles(dir: Path): List[Path] =
-    val stream = Files.list(dir)
-    val found  =
-      try stream.iterator.asScala.toList
-      finally stream.close()
-    found.filter: path =>
-      val name = fileNameOf(path)
-      name.startsWith("histos-") && name.endsWith(".yml")
+    (for
+      managed   <- ManagedRoots.project(repo, Set.empty, Set(dir))
+      directory <- ZIO.fromEither(managed.at(dir))
+      present   <- directory.stat
+      entries   <- if present.exists(_.attributes.isDirectory) then directory.list else ZIO.succeed(Nil)
+    yield entries.map(_.path))
+      .mapError(CiError.Io(_))
+      .map(_.filter: path =>
+        val name = fileNameOf(path)
+        name.startsWith("histos-") && name.endsWith(".yml") && !emitted.contains(name))
 
   private def fileNameOf(path: Path): String =
     Option(path.getFileName).map(_.toString).getOrElse("")

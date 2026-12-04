@@ -84,7 +84,7 @@ private[mcp] object RepoTools:
       case DepsOp.Alert    => DepsAction.Alert
       case DepsOp.Snapshot => DepsAction.Snapshot(submit)
 
-  def register(
+  def install(
       base: Mcp[HistosMcp.Env],
       repo: Path,
       apiJar: Path,

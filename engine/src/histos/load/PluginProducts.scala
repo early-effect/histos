@@ -5,7 +5,6 @@ import histos.jdk.{Sha256, Sha256Digest}
 import histos.plugin.*
 import histos.schedule.Digest
 import histos.workspace.IoFault
-import java.nio.charset.StandardCharsets.UTF_8
 import java.nio.file.{Files, Path, StandardCopyOption}
 import java.util.Locale
 import zio.*
@@ -71,7 +70,7 @@ final class PluginProducts private (
         io(home, IoFault.Temp):
           Files.createDirectories(home)
           Files.createTempDirectory(home, ".stage-")
-      )(release(_))
+      )(release(base(request), _))
       root = container.resolve("writes")
       _ <- io(root, IoFault.Create)(Files.createDirectories(root))
       _ <- ZIO.foreachDiscard(request.task.outputs): output =>
@@ -90,7 +89,7 @@ final class PluginProducts private (
       source = staged.container.resolve("writes")
       products <- scanAll(staged.request, source)
       ready = staged.container.resolve("ready")
-      _      <- delete(ready)
+      _      <- delete(base(staged.request), ready)
       _      <- io(ready, IoFault.Create)(Files.createDirectories(ready))
       _      <- copyTree(products, source, ready)
       copied <- scanAll(staged.request, ready)
@@ -164,8 +163,8 @@ final class PluginProducts private (
             val target = base(request).resolve(output.path.value)
             ancestors(base(request), target.getParent) *> (output.kind match
               case OutputKind.File      => unlinkFile(target)
-              case OutputKind.Directory => delete(target))
-          _ <- ancestors(base(request), anchor(request)) *> delete(anchor(request))
+              case OutputKind.Directory => delete(base(request), target))
+          _ <- ancestors(base(request), anchor(request)) *> delete(base(request), anchor(request))
         yield ())
 
   private def promote(staged: StagedOutputs, manifest: OutputManifest): IO[ProductError, CommittedOutputs] =
@@ -183,7 +182,10 @@ final class PluginProducts private (
           published.get.flatMap:
             case PublicationState.Published => ZIO.unit
             case PublicationState.Prepared  =>
-              created.get.flatMap(ZIO.foreachDiscard(_)(release(_))) *> release(generation)
+              created.get.flatMap(ZIO.foreachDiscard(_)(release(base(request), _))) *> release(
+                base(request),
+                generation,
+              )
         )
         _ <- io(generation, IoFault.Write)(
           Files.move(staged.container.resolve("ready"), generation.resolve("outputs"), StandardCopyOption.ATOMIC_MOVE)
@@ -296,7 +298,9 @@ final class PluginProducts private (
 
   private def scanAll(request: ProductRequest, root: Path): IO[ProductError, List[NamedProduct]] =
     ancestors(base(request), root) *>
-      ZIO.foreach(request.task.outputs.sortBy(_.name.value))(output => scan(output, destination(root, output)))
+      ZIO.foreach(request.task.outputs.sortBy(_.name.value))(output =>
+        scan(base(request), output, destination(root, output))
+      )
 
   private def copyTree(products: List[NamedProduct], from: Path, to: Path): IO[ProductError, Unit] =
     ZIO.foreachDiscard(products): product =>
@@ -357,13 +361,7 @@ final class PluginProducts private (
 
   private def base(request: ProductRequest): Path = request.repo.toAbsolutePath.normalize
 
-  private def anchor(request: ProductRequest): Path =
-    val identity = request.task.outputs
-      .sortBy(_.name.value)
-      .map(output => s"${output.name.value} ${output.kind} ${output.path.value}")
-      .mkString("\n")
-    val key = Sha256Digest.of(Chunk.fromArray(identity.getBytes(UTF_8))).value
-    base(request).resolve(".histos/products").resolve(key)
+  private def anchor(request: ProductRequest): Path = PluginProductFiles.anchor(request.repo, request.task)
 
   private def entryPath(root: Path, entry: ProductEntry): Path = entry match
     case ProductEntry.RootDirectory | ProductEntry.RootFile(_) => root

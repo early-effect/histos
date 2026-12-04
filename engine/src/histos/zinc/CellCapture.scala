@@ -17,7 +17,8 @@ import histos.plugin.{
   SourceKind,
   SourceProvenance,
 }
-import histos.workspace.{IoFailure, IoFault}
+import histos.workspace.{IoFailure, IoFault, ManagedRoots}
+import histos.workspace.ManagedRoots.Origin
 import histos.{CompilationStage, Platform, ProjectName, ScalaVersion}
 
 import java.nio.file.{Files, Path}
@@ -47,22 +48,24 @@ object CellCapture:
     ZIO
       .attemptBlocking {
         if Files.isDirectory(path) then
-          val walk = Files.walk(path)
-          try
-            val files = walk.iterator.asScala
-              .filter(Files.isRegularFile(_))
-              .toList
-              .sortBy(file => path.relativize(file).toString)
-            val bytes = files.flatMap { file =>
-              val name    = path.relativize(file).toString.replace('\\', '/')
-              val content = Sha256Digest.of(Chunk.fromArray(Files.readAllBytes(file))).value
-              s"$name $content\n".getBytes(java.nio.charset.StandardCharsets.UTF_8).toList
-            }
-            Sha256Digest.of(Chunk.fromIterable(bytes))
-          finally walk.close()
-        else Sha256Digest.of(Chunk.fromArray(Files.readAllBytes(path)))
+          ManagedRoots
+            .directory(Origin.Classpath, path)
+            .flatMap: managed =>
+              managed
+                .walkEntries()
+                .map: entries =>
+                  val files = entries
+                    .collect { case entry if entry.attributes.isRegularFile => entry.path }
+                    .sortBy(file => managed.path.relativize(file).toString)
+                  val bytes = files.flatMap: file =>
+                    val name    = managed.path.relativize(file).toString.replace('\\', '/')
+                    val content = Sha256Digest.of(Chunk.fromArray(Files.readAllBytes(file))).value
+                    s"$name $content\n".getBytes(java.nio.charset.StandardCharsets.UTF_8).toList
+                  Sha256Digest.of(Chunk.fromIterable(bytes))
+        else Right(Sha256Digest.of(Chunk.fromArray(Files.readAllBytes(path))))
       }
       .mapError(_ => CompileError.Io(IoFailure(path, IoFault.Read)))
+      .flatMap(result => ZIO.fromEither(result).mapError(CompileError.Io(_)))
 
   /** An implementation change must invalidate Zinc's old analysis as well as the outer compile key. */
   def refreshCompileTime(analysis: Path, classes: Path, inputs: List[Sha256]): IO[CompileError, Unit] =
@@ -95,7 +98,7 @@ object CellCapture:
       for
         inputs    <- selected(request, files.sources.map(_.path), SourceKind.Scala)
         listed    <- selected(request, files.resources.map(_._2), SourceKind.Resource)
-        outputs   <- seal(module, version, platform, request.product.classes)
+        outputs   <- seal(request.repo, module, version, platform, request.product.classes)
         closure   <- ZIO.foreach(request.product.classpath)(member(module, version, platform, _))
         compilers <- sealJars(module, version, platform, tools.bridge :: tools.compiler)
         libraries <- sealJars(module, version, platform, tools.runtime)
@@ -181,38 +184,34 @@ object CellCapture:
         )
 
   private def seal(
+      repo: Path,
       module: ProjectName,
       version: ScalaVersion,
       platform: Platform,
       classes: Path,
   ): IO[GraphCompileError, SealedArtifactManifest] =
-    ZIO
-      .attemptBlocking(entries(classes))
-      .mapError(_ => unread(module, version, platform, classes))
-      .flatMap: found =>
-        found match
-          case Left(error)   => ZIO.fail(GraphCompileError.Failed(module, version, platform, error))
-          case Right(listed) =>
-            ZIO
-              .fromEither(SealedArtifactManifest.from(listed))
-              .mapError(error => GraphCompileError.Recipe(RecipeError.Seal(error)))
-
-  private def entries(classes: Path): Either[CompileError, List[ArtifactEntry]] =
-    if !Files.isDirectory(classes) then Left(CompileError.Io(IoFailure(classes, IoFault.Read)))
-    else
-      val walk = Files.walk(classes)
-      try
-        val found = walk.iterator.asScala.filter(Files.isRegularFile(_)).toList.sortBy(_.toString)
-        found.foldLeft[Either[CompileError, List[ArtifactEntry]]](Right(Nil)):
-          case (Left(error), _)   => Left(error)
-          case (Right(acc), file) =>
-            val name = slash(classes.relativize(file))
-            ArtifactPath.from(name) match
-              case Left(_)     => Left(CompileError.InvalidPath(file))
-              case Right(path) =>
-                val bytes = Files.readAllBytes(file)
-                Right(acc :+ ArtifactEntry(path, bytes.length.toLong, Digests.content(bytes)))
-      finally walk.close()
+    val denied = unread(module, version, platform, classes)
+    for
+      roots   <- ManagedRoots.project(repo, Set.empty, Set(classes)).mapError(_ => denied)
+      managed <- ZIO.fromEither(roots.at(classes)).mapError(_ => denied)
+      found   <- managed.walk().mapError(_ => denied)
+      _       <- ZIO.fail(denied).unless(found.headOption.exists(_.attributes.isDirectory))
+      files = found.collect { case entry if entry.attributes.isRegularFile => entry.path }.sortBy(_.toString)
+      listed <- ZIO.foreach(files): file =>
+        val relative = managed.path.relativize(file)
+        ZIO
+          .fromEither(ArtifactPath.from(slash(relative)))
+          .mapError(_ =>
+            GraphCompileError.Failed(module, version, platform, CompileError.InvalidPath(classes.resolve(relative)))
+          )
+          .flatMap: path =>
+            read(module, version, platform, file).map(bytes =>
+              ArtifactEntry(path, bytes.length.toLong, Digests.content(bytes))
+            )
+      manifest <- ZIO
+        .fromEither(SealedArtifactManifest.from(listed))
+        .mapError(error => GraphCompileError.Recipe(RecipeError.Seal(error)))
+    yield manifest
 
   private def member(
       module: ProjectName,
@@ -236,19 +235,21 @@ object CellCapture:
       platform: Platform,
       path: Path,
   ): IO[GraphCompileError, Sha256] =
-    ZIO
-      .attemptBlocking {
-        val root   = path.toAbsolutePath.normalize
-        val stream = Files.walk(root)
-        try
-          stream.iterator.asScala.filter(Files.isRegularFile(_)).map(root.relativize).toList.sortBy(_.toString)
-        finally stream.close()
-      }
+    ManagedRoots
+      .directoryIO(Origin.Classpath, path)
+      .flatMap: managed =>
+        managed
+          .walk()
+          .map: entries =>
+            entries
+              .collect { case entry if entry.attributes.isRegularFile => entry.path }
+              .sortBy(_.toString)
+              .map(file => managed.path.relativize(file) -> file)
       .mapError(_ => unread(module, version, platform, path))
       .flatMap: listed =>
         ZIO
-          .foreach(listed)(name =>
-            hashFile(module, version, platform, path.resolve(name)).map(hash => s"${slash(name)} ${hash.value}")
+          .foreach(listed)((name, file) =>
+            hashFile(module, version, platform, file).map(hash => s"${slash(name)} ${hash.value}")
           )
           .map: lines =>
             Sha256Digest.of(Chunk.fromArray(lines.mkString("\n").getBytes(java.nio.charset.StandardCharsets.UTF_8)))

@@ -37,7 +37,7 @@ import histos.schedule.{ActionCache, CacheError, Digest, RemoteCache}
 import histos.suite.HistosSpec
 import histos.task.{TaskError, TaskId}
 import histos.version.Catalog
-import histos.workspace.Workspace
+import histos.workspace.{ManagedRoots, Workspace}
 import histos.zinc.{CompilerStarts, Compilers}
 import histos.{
   Dep,
@@ -495,7 +495,7 @@ object PluginTaskIdentitySpec extends HistosSpec:
       else
         Files.createDirectories(destination.getParent)
         val out  = new java.util.zip.ZipOutputStream(Files.newOutputStream(destination))
-        val walk = Files.walk(located)
+        val walk = ManagedRoots.walkDirectory(ManagedRoots.Origin.Fixture, located)
         try
           walk.iterator.asScala.foreach { path =>
             if Files.isRegularFile(path) then

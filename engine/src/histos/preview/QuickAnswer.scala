@@ -5,6 +5,7 @@ import histos.node.NodeToolchain
 import histos.resolve.{BuildResolvers, DependencyLock, LockedTools, Resolve}
 import histos.testrun.{QuickRecord, SuiteAsk, SuiteCover, SuiteMatch, SuiteName, SuitePattern, SuiteStamp}
 import histos.toolchain.RuntimeIdentity
+import histos.workspace.ManagedRoots
 import histos.zinc.{GraphCompile, UpstreamCell, UpstreamCells}
 import histos.{Module, NodePath, Platform, ProjectGraph, ProjectName, ScalaVersion}
 
@@ -12,7 +13,7 @@ import java.nio.file.{Files, Path}
 
 import scala.jdk.CollectionConverters.*
 
-import zio.{IO, UIO, ZIO, ZLayer}
+import zio.{UIO, ZIO, ZLayer}
 
 /** What a quick run would do with the classes and the lock already on disk. Preview does not launch a framework, fetch
   * a dependency, or write a record.
@@ -59,7 +60,7 @@ object QuickAnswer:
     isDirectory(classes).flatMap:
       case false => ZIO.succeed(QuickAnswer.Uncompiled)
       case true  =>
-        namesOf(classes).flatMap:
+        namesOf(repo, classes).flatMap:
           case Seen.Failed => ZIO.succeed(QuickAnswer.Partial(Nil))
           case seen        =>
             cover(repo, module, modules, version, platform, graph).flatMap:
@@ -303,40 +304,28 @@ object QuickAnswer:
     isDirectory(base).flatMap:
       case false => ZIO.succeed(Nil)
       case true  =>
-        namesOf(base).map:
+        namesOf(repo, base).map:
           case Seen.Names(found) => found
           case Seen.Inner        => Nil
           case Seen.Empty        => Nil
           case Seen.Failed       => Nil
 
   /** Quick records are path segments, not `.class` files. A failed walk is no names, not a suite. */
-  private def namesOf(root: Path): UIO[Seen] =
-    ZIO
-      .acquireReleaseWith(open(root))(close)(fold)
-      .foldZIO(
-        _ => ZIO.succeed(Seen.Failed),
-        files => ZIO.succeed(classify(root, files)),
-      )
-
-  private def open(root: Path): IO[Walk, java.util.stream.Stream[Path]] =
-    ZIO.attemptBlocking(Files.walk(root)).mapError(_ => Walk.Failed)
-
-  private def close(walk: java.util.stream.Stream[Path]): UIO[Unit] =
-    ZIO.attemptBlocking(walk.close()).ignore
-
-  private def fold(
-      walk: java.util.stream.Stream[Path]
-  ): IO[Walk, List[Path]] =
-    ZIO.attemptBlocking(walk.iterator.asScala.toList).mapError(_ => Walk.Failed)
+  private def namesOf(repo: Path, root: Path): UIO[Seen] =
+    (for
+      roots   <- ManagedRoots.project(repo, Set.empty, Set(root))
+      managed <- ZIO.fromEither(roots.at(root))
+      entries <- managed.walk()
+    yield classify(managed.path, entries.collect { case entry if entry.attributes.isRegularFile => entry.path }))
+      .orElseSucceed(Seen.Failed)
 
   private def classify(root: Path, files: List[Path]): Seen =
-    val classes = files.filter(path => Files.isRegularFile(path) && classFile(path))
+    val classes = files.filter(classFile)
     if classes.nonEmpty then
       val names = classes.flatMap(path => shown(root, path)).distinct.sorted
       if names.isEmpty then Seen.Inner else Seen.Names(names)
     else
-      val leaves = files.filter(path => Files.isRegularFile(path) && path != root)
-      val names  = leaves.flatMap(path => dotted(root, path)).distinct.sorted
+      val names = files.filterNot(_ == root).flatMap(path => dotted(root, path)).distinct.sorted
       if names.isEmpty then Seen.Empty else Seen.Names(names)
 
   private def classFile(path: Path): Boolean =
@@ -382,9 +371,6 @@ object QuickAnswer:
     case Empty
     case Inner
     case Names(names: List[String])
-
-  private enum Walk:
-    case Failed
 
   private final case class Buckets(skip: List[String], run: List[String], unknown: List[String]):
     def skipped(name: String): Buckets = copy(skip = skip :+ name)

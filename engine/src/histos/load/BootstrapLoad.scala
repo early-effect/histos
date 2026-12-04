@@ -54,7 +54,7 @@ import histos.PluginRef
 import histos.report.WireJson.given
 import histos.resolve.{DependencyLock, LinkToken, LockCodec, LockedPlugin, Resolve}
 import histos.toolchain.{HostCompilerInputs, HostCompilerSession, HostToolRole}
-import histos.workspace.{IoFailure, IoFault}
+import histos.workspace.{IoFailure, IoFault, ManagedRoots}
 import histos.{
   CatalogSpec,
   Dep,
@@ -940,15 +940,16 @@ private[load] object VerifiedClosure:
     else Some(Nil)
 
   private def tree(root: Path): Option[List[ArtifactEntry]] =
-    val walk = Files.walk(root)
-    try
-      walk.iterator.asScala.foldLeft[Option[List[ArtifactEntry]]](Some(Nil)): (acc, file) =>
-        acc.flatMap: found =>
-          if !Files.isRegularFile(file) then Some(found)
-          else
-            val name = root.relativize(file).toString.replace('\\', '/')
-            recorded(name, Files.readAllBytes(file)).map(found :+ _)
-    finally walk.close()
+    for
+      directory       <- ManagedRoots.directory(ManagedRoots.Origin.Classpath, root).toOption
+      entries         <- directory.walkEntries().toOption
+      recordedEntries <- entries
+        .filter(_.attributes.isRegularFile)
+        .foldLeft[Option[List[ArtifactEntry]]](Some(Nil)): (acc, entry) =>
+          acc.flatMap: found =>
+            val name = directory.path.relativize(entry.path).toString.replace('\\', '/')
+            recorded(name, Files.readAllBytes(entry.path)).map(found :+ _)
+    yield recordedEntries
 
   private def archive(path: Path): Option[List[ArtifactEntry]] =
     val zip = new ZipFile(path.toFile)

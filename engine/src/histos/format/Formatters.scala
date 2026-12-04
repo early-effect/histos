@@ -3,7 +3,10 @@ package histos.format
 import histos.jdk.Sha256
 import histos.workspace.Workspace
 
+import java.nio.charset.StandardCharsets
 import java.nio.file.Path
+
+import scala.jdk.CollectionConverters.*
 
 import zio.{IO, Ref, Scope, UIO, ZIO, ZLayer}
 
@@ -64,7 +67,7 @@ private final class FormattersLive(
       text     <- Workspace.readString(repo.resolve(config)).mapError(FormatError.Io(_))
       engine   <- engineFor(jars)
       session  <- engine.session(repo, config)
-      narrowed <- candidates(session, selection)
+      narrowed <- candidates(repo, session, selection)
       filtered <- ZIO.foreach(narrowed)(file => session.included(file).either.map(file -> _))
       kept    = filtered.collect { case (file, Right(true)) => file }
       refused = filtered.collect { case (_, Left(fault)) => fault }
@@ -94,13 +97,49 @@ private final class FormattersLive(
         ZIO.foreachDiscard(prior)(_._2.release) *>
           ScalafmtEngine.open(jars).tap(_ => opened.update(_ + 1)).map(engine => (engine, Some((key, engine))))
 
-  private def candidates(session: FormatSession, selection: FormatSelection): IO[FormatError, List[Path]] =
+  private def candidates(repo: Path, session: FormatSession, selection: FormatSelection): IO[FormatError, List[Path]] =
     selection.git match
       case GitFilter.Named   => ZIO.succeed(selection.files)
       case GitFilter.Tracked =>
         session.gitOnly.flatMap: only =>
-          if only then session.tracked.map(tracked => selection.files.filter(tracked.contains))
+          if only then tracked(repo, selection.files)
           else ZIO.succeed(selection.files)
+
+  private def tracked(repo: Path, files: List[Path]): IO[FormatError, List[Path]] =
+    files.find(path =>
+      path.isAbsolute || path.normalize != path || path.toString.isEmpty || path.startsWith("..")
+    ) match
+      case Some(path) => ZIO.fail(FormatError.Tracked(s"'$path' is not a repository-relative file"))
+      case None       =>
+        // Bound the argument list while keeping every pathspec literal and scoped to a selected file.
+        ZIO.foreach(files.grouped(32).toList)(batch => trackedBatch(repo, batch)).map(_.flatten)
+
+  private def trackedBatch(repo: Path, batch: List[Path]): IO[FormatError, List[Path]] =
+    def name(file: Path): String = file.iterator.asScala.mkString("/")
+    val command = List("git", "--literal-pathspecs", "-C", repo.toString, "ls-files", "-z", "--cached", "--")
+    val start   = ZIO
+      .attemptBlocking:
+        ProcessBuilder((command ++ batch.map(name))*).redirectError(ProcessBuilder.Redirect.DISCARD).start()
+      .mapError(error => FormatError.Tracked(ScalafmtEngine.text(error)))
+
+    def stop(process: Process): UIO[Unit] = ZIO.attemptBlocking(process.destroyForcibly()).ignore
+
+    ZIO.acquireReleaseWith(start)(stop): process =>
+      ZIO
+        .attemptBlockingCancelable {
+          val input = process.getInputStream
+          val text  =
+            try String(input.readAllBytes(), StandardCharsets.UTF_8)
+            finally input.close()
+          (process.waitFor(), text)
+        }(stop(process))
+        .mapError(error => FormatError.Tracked(ScalafmtEngine.text(error)))
+        .flatMap: (status, text) =>
+          if status == 0 then
+            val tracked = text.split('\u0000').toSet
+            ZIO.succeed(batch.filter(file => tracked.contains(name(file))))
+          else ZIO.fail(FormatError.Tracked(s"git ls-files exited with status $status"))
+  end trackedBatch
 
   private def one(
       repo: Path,

@@ -1,13 +1,12 @@
 package histos.zinc
 
 import histos.ScalaVersion
-import histos.workspace.{IoFailure, IoFault}
+import histos.workspace.{IoFailure, IoFault, ManagedRoots}
+import histos.workspace.ManagedRoots.Origin
 
 import java.lang.reflect.Method
 import java.net.{URL, URLClassLoader}
 import java.nio.file.{Files, Path}
-
-import scala.jdk.CollectionConverters.*
 
 import zio.{IO, ZIO}
 
@@ -59,8 +58,19 @@ private[zinc] object TastyCompat:
 
   def header(dir: Path): IO[CompileError, Option[Numbers]] =
     ZIO
-      .attemptBlocking(first(dir))
+      .attemptBlocking {
+        if !Files.isDirectory(dir) then Right(None)
+        else
+          ManagedRoots
+            .directory(Origin.BuildProducts, dir)
+            .flatMap(_.walkEntries())
+            .map: entries =>
+              entries
+                .find(entry => entry.attributes.isRegularFile && entry.path.toString.endsWith(".tasty"))
+                .flatMap(entry => read(entry.path))
+      }
       .mapError(_ => CompileError.Io(IoFailure(dir, IoFault.Read)))
+      .flatMap(result => ZIO.fromEither(result).mapError(CompileError.Io(_)))
 
   private def accepts(
       method: Method,
@@ -109,17 +119,6 @@ private[zinc] object TastyCompat:
         )
       )
     catch case _: ReflectiveOperationException => Left(unexpected)
-
-  /** The first `.tasty` header in `dir`. A directory with no TASTy file has no answer. */
-  private def first(dir: Path): Option[Numbers] =
-    if !Files.isDirectory(dir) then None
-    else
-      val walk = Files.walk(dir)
-      try
-        walk.iterator.asScala
-          .find(path => Option(path.getFileName).exists(_.toString.endsWith(".tasty")))
-          .flatMap(read)
-      finally walk.close()
 
   private def read(path: Path): Option[Numbers] =
     val bytes = Files.readAllBytes(path)

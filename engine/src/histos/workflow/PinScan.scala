@@ -3,6 +3,8 @@ package histos.workflow
 import histos.plugin.{ActionName, ActionPin, RepoPath}
 import histos.supply.SupplyFault
 import histos.version.CommitSha
+import histos.workspace.{IoFailure, IoFault, ManagedRoots}
+import histos.workspace.ManagedRoots.{Entry, ManagedPath}
 import histos.ProjectGraph
 
 import java.nio.file.{Files, Path}
@@ -14,13 +16,15 @@ import zio.{IO, ZIO}
 /** Offline scan of every workflow and composite action. Local `./` and `docker://...@sha256:` are allowed. */
 object PinScan:
   def check(repo: Path, graph: ProjectGraph): IO[CiError, Unit] =
-    faults(repo, graph) match
-      case Nil   => ZIO.unit
-      case found => ZIO.fail(CiError.Pins(report(found)))
+    faults(repo, graph)
+      .mapError(CiError.Io(_))
+      .flatMap:
+        case Nil   => ZIO.unit
+        case found => ZIO.fail(CiError.Pins(report(found)))
 
-  def faults(repo: Path, graph: ProjectGraph): List[SupplyFault] =
+  def faults(repo: Path, graph: ProjectGraph): IO[IoFailure, List[SupplyFault]] =
     val pins = ActionPins.catalog(graph.supply.extraActions)
-    files(repo).flatMap(file => scan(repo, file, pins))
+    files(repo).flatMap(paths => ZIO.foreach(paths)(file => scan(repo, file, pins))).map(_.flatten)
 
   def report(faults: List[SupplyFault]): String =
     val body  = faults.map(fault => s"workflow: ${fault.message}")
@@ -29,31 +33,37 @@ object PinScan:
     (body :+ s"$noun. Fix with './histos workflow --update' or add the action to SupplyChain.extraActions.")
       .mkString("\n")
 
-  private def files(repo: Path): List[Path] =
-    val workflows = list(repo.resolve(".github").resolve("workflows"), ".yml")
-    val actions   = walk(repo.resolve(".github").resolve("actions")).filter(_.getFileName.toString == "action.yml")
-    workflows ++ actions
+  private[histos] def files(repo: Path): IO[IoFailure, List[Path]] =
+    val workflows = repo.resolve(".github").resolve("workflows")
+    val actions   = repo.resolve(".github").resolve("actions")
+    for
+      managed <- ManagedRoots.project(repo, Set.empty, Set(workflows, actions))
+      yml     <- under(managed, workflows, _.list)(_.endsWith(".yml"))
+      nested  <- under(managed, actions, _.walk())(_ == "action.yml")
+    yield yml ++ nested
 
-  private def list(dir: Path, suffix: String): List[Path] =
-    if !Files.isDirectory(dir) then Nil
-    else
-      val stream = Files.list(dir)
-      try stream.iterator.asScala.filter(path => path.getFileName.toString.endsWith(suffix)).toList.sortBy(_.toString)
-      finally stream.close()
+  private def under(managed: ManagedRoots, dir: Path, open: ManagedPath => IO[IoFailure, List[Entry]])(
+      keep: String => Boolean
+  ): IO[IoFailure, List[Path]] =
+    for
+      directory <- ZIO.fromEither(managed.at(dir))
+      present   <- directory.stat
+      entries   <- if present.exists(_.attributes.isDirectory) then open(directory) else ZIO.succeed(Nil)
+    yield entries
+      .collect {
+        case entry if entry.attributes.isRegularFile && keep(entry.path.getFileName.toString) =>
+          dir.resolve(directory.path.relativize(entry.path))
+      }
+      .sortBy(_.toString)
 
-  private def walk(dir: Path): List[Path] =
-    if !Files.isDirectory(dir) then Nil
-    else
-      val stream = Files.walk(dir)
-      try stream.iterator.asScala.filter(Files.isRegularFile(_)).toList.sortBy(_.toString)
-      finally stream.close()
-
-  private def scan(repo: Path, file: Path, catalog: Map[String, ActionPin]): List[SupplyFault] =
+  private def scan(repo: Path, file: Path, catalog: Map[String, ActionPin]): IO[IoFailure, List[SupplyFault]] =
     val relative = repo.relativize(file).toString.replace('\\', '/')
     val path     = RepoPath.from(relative).fold(_ => RepoPath.trusted(relative), identity)
-    val lines    = Files.readAllLines(file).asScala.toList
-    lines.zipWithIndex.flatMap: (text, index) =>
-      useOf(text).flatMap((ref, tag) => fault(path, index + 1, ref, tag, catalog))
+    ZIO
+      .attemptBlocking(Files.readAllLines(file).asScala.toList)
+      .mapError(_ => IoFailure(file, IoFault.Read))
+      .map(_.zipWithIndex.flatMap: (text, index) =>
+        useOf(text).flatMap((ref, tag) => fault(path, index + 1, ref, tag, catalog)))
 
   private def useOf(text: String): Option[(String, Option[String])] =
     val trimmed = text.trim

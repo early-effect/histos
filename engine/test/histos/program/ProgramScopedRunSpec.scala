@@ -4,7 +4,7 @@ import histos.*
 import histos.server.RunLaunch
 import histos.suite.HistosSpec
 import histos.testrun.TestExecutionFixtures
-import histos.workspace.Workspace
+import histos.workspace.{ManagedRoots, Workspace}
 import java.nio.charset.StandardCharsets.UTF_8
 import zio.{Chunk, ZIO, durationInt}
 import zio.test.*
@@ -35,21 +35,17 @@ object ProgramScopedRunSpec extends HistosSpec:
               ZIO.unit,
             )
             .runCollect
-          def products = ZIO
-            .attemptBlocking {
-              val walk = java.nio.file.Files.walk(work)
-              try
-                import _root_.scala.jdk.CollectionConverters.*
-                walk.iterator.asScala
-                  .filter(path =>
-                    java.nio.file.Files.isRegularFile(path) &&
-                      (path.endsWith("main.js") || path.endsWith("full.js"))
-                  )
-                  .map(work.relativize(_))
-                  .toSet
-              finally walk.close()
-            }
-            .mapError(_ => histos.workspace.IoFailure(work, histos.workspace.IoFault.Walk))
+          def products =
+            for
+              directory <- ManagedRoots.directoryIO(ManagedRoots.Origin.Fixture, work)
+              entries   <- directory.walk()
+            yield entries.iterator
+              .filter { entry =>
+                val path = entry.path
+                entry.attributes.isRegularFile && (path.endsWith("main.js") || path.endsWith("full.js"))
+              }
+              .map(entry => directory.path.relativize(entry.path))
+              .toSet
           for
             _ <- Workspace.writeString(
               fixture.repo.resolve("app/src/demo/Chosen.scala"),

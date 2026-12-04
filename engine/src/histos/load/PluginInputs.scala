@@ -8,6 +8,7 @@ import histos.plugin.{
   DeclaredInput,
   DeclaredTask,
   MaterialInput,
+  OutputKind,
   PluginArgs,
   PluginDetail,
   PluginId,
@@ -20,13 +21,12 @@ import histos.plugin.{
   VerifiedPluginManifest,
 }
 import histos.schedule.{Input, InputName, InputValue}
+import histos.workspace.ManagedRoots
 import histos.zinc.GraphCompile
 import histos.{Module, Platform, ProjectGraph, ProjectName, ScalaVersion}
 
 import java.nio.charset.StandardCharsets
 import java.nio.file.{Files, LinkOption, Path}
-
-import _root_.scala.jdk.CollectionConverters.*
 
 import zio.{Chunk, IO, ZIO}
 
@@ -103,19 +103,13 @@ private[load] object PluginInputs:
             MaterialInput.File(path, content(sha)),
           )
       case DeclaredInput.Directory(path) =>
-        val root = repo.resolve(path.value)
-        ZIO
-          .attemptBlocking(Files.isDirectory(root))
-          .orElseFail(missing(path.value))
-          .flatMap:
-            case false => ZIO.fail(missing(path.value))
-            case true  =>
-              dirHash(root, path.value).flatMap: sha =>
-                pair(
-                  s"in:dir:${path.value}",
-                  InputValue.Hash(sha),
-                  MaterialInput.Directory(path, content(sha)),
-                )
+        declaredDirHash(repo, graph, path).flatMap: sha =>
+          pair(
+            s"in:dir:${path.value}",
+            InputValue.Hash(sha),
+            MaterialInput.Directory(path, content(sha)),
+          )
+
       case DeclaredInput.Text(name, value) =>
         pair(
           s"in:text:${name.value}",
@@ -167,11 +161,19 @@ private[load] object PluginInputs:
         val name  = cell.module.name
         val label = s"${name.value}:${cell.version.value}:${cell.platform.token}:${PluginCells.scopeToken(cell.scope)}"
         for
-          main   <- dirHash(GraphCompile.classesDir(repo, name, cell.version, cell.platform), label)
+          main <- dirHash(
+            ManagedRoots.Origin.BuildProducts,
+            GraphCompile.classesDir(repo, name, cell.version, cell.platform),
+            label,
+          )
           hashes <- cell.scope match
             case SourceSet.Main => ZIO.succeed(List(main))
             case SourceSet.Test =>
-              dirHash(histos.testrun.TestCompile.testClasses(repo, name, cell.version, cell.platform), label)
+              dirHash(
+                ManagedRoots.Origin.BuildProducts,
+                histos.testrun.TestCompile.testClasses(repo, name, cell.version, cell.platform),
+                label,
+              )
                 .map(test => List(main, test))
           sha = Sha256Digest.of(Chunk.fromArray(hashes.map(_.value).mkString("\n").getBytes(StandardCharsets.UTF_8)))
           input <- named(s"in:dep:$label", InputValue.Hash(sha))
@@ -219,7 +221,7 @@ private[load] object PluginInputs:
           .sortBy((item, target) => (item.value, target.token))
         val lines = ZIO.foreach(chosen): (item, target) =>
           val dir = GraphCompile.classesDir(repo, name, item, target)
-          dirHash(dir, s"${name.value}/${item.value}/${target.token}").map(sha =>
+          dirHash(ManagedRoots.Origin.BuildProducts, dir, s"${name.value}/${item.value}/${target.token}").map(sha =>
             s"${item.value} ${target.token} ${sha.value}"
           )
         lines.map: found =>
@@ -243,30 +245,62 @@ private[load] object PluginInputs:
             )
             .orElseFail(missing(path.value))
 
-  private def dirHash(root: Path, label: String): IO[PluginRunError, Sha256] =
-    ZIO
-      .attemptBlocking {
-        val files =
-          if !Files.isDirectory(root) then Nil
-          else
-            val walk = Files.walk(root)
-            try
-              walk.iterator.asScala
-                .filter(path => Files.isRegularFile(path, LinkOption.NOFOLLOW_LINKS))
-                .toList
-                .sortBy(path => root.relativize(path).toString)
-            finally walk.close()
-        val lines = files.map: path =>
-          val rel = root.relativize(path).toString.replace('\\', '/')
-          val sha = Sha256Digest.of(Chunk.fromArray(Files.readAllBytes(path))).value
-          s"$rel $sha"
-        Sha256Digest.of(
-          Chunk.fromArray(lines.mkString("\n").getBytes(StandardCharsets.UTF_8))
-        )
+  private def declaredDirHash(repo: Path, graph: ProjectGraph, path: RepoPath): IO[PluginRunError, Sha256] =
+    val logical                                                                        = repo.resolve(path.value)
+    def admitted(root: Path): IO[histos.workspace.IoFailure, ManagedRoots.ManagedPath] =
+      ManagedRoots.project(repo, Set.empty, Set(root)).flatMap(roots => ZIO.fromEither(roots.at(root)))
+    def existing(root: Path): IO[histos.workspace.IoFailure, Option[ManagedRoots.ManagedPath]] =
+      admitted(root).flatMap(directory => directory.stat.map(_.filter(_.attributes.isDirectory).map(_ => directory)))
+    def published: IO[PluginRunError, Option[ManagedRoots.ManagedPath]] =
+      val owner = graph.plugins.iterator
+        .flatMap(_.contribution.tasks)
+        .flatMap { task =>
+          task.outputs.iterator.collect {
+            case output if output.kind == OutputKind.Directory && output.path == path =>
+              (task, output)
+          }
+        }
+        .nextOption()
+      owner match
+        case Some((task, output)) =>
+          PluginProductFiles
+            .published(repo, task, output)
+            .orElseFail(missing(path.value))
+            .flatMap(root => existing(root).orElseFail(missing(path.value)))
+        case None => ZIO.none
+    existing(logical)
+      .catchAll { failure =>
+        if failure.fault == histos.workspace.IoFault.Link && failure.path == logical.toAbsolutePath.normalize then
+          published
+        else ZIO.fail(missing(path.value))
       }
-      .orElseFail(
-        PluginRunError.Failed(PluginDetail.trusted(s"could not read $label"))
-      )
+      .flatMap {
+        case Some(directory) => hashTree(directory, path.value)
+        case None            => ZIO.fail(missing(path.value))
+      }
+
+  private def dirHash(origin: ManagedRoots.Origin, root: Path, label: String): IO[PluginRunError, Sha256] =
+    ManagedRoots.directoryIO(origin, root).orElseFail(unreadDirectory(label)).flatMap(hashTree(_, label))
+
+  private def hashTree(directory: ManagedRoots.ManagedPath, label: String): IO[PluginRunError, Sha256] =
+    directory
+      .walk()
+      .orElseFail(unreadDirectory(label))
+      .flatMap: entries =>
+        ZIO
+          .attemptBlocking:
+            val lines = entries
+              .filter(entry => entry.path != directory.path && entry.attributes.isRegularFile)
+              .sortBy(_.path.toString)
+              .map: entry =>
+                val rel = directory.path.relativize(entry.path).toString.replace('\\', '/')
+                val sha = Sha256Digest.of(Chunk.fromArray(Files.readAllBytes(entry.path))).value
+                s"$rel $sha"
+            Sha256Digest.of(Chunk.fromArray(lines.mkString("\n").getBytes(StandardCharsets.UTF_8)))
+          .orElseFail(unreadDirectory(label))
+
+  private def unreadDirectory(label: String): PluginRunError =
+    PluginRunError.Failed(PluginDetail.trusted(s"could not read $label"))
 
   private enum PluginFile:
     case Absent, Directory, Jar
@@ -284,7 +318,7 @@ private[load] object PluginInputs:
       .orElseFail(missing(path))
       .flatMap:
         case PluginFile.Absent    => ZIO.fail(missing(path))
-        case PluginFile.Directory => dirHash(file, path).flatMap(byContent)
+        case PluginFile.Directory => dirHash(ManagedRoots.Origin.Classpath, file, path).flatMap(byContent)
         case PluginFile.Jar       =>
           ZIO
             .attemptBlocking(

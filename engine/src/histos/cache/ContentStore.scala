@@ -1,14 +1,13 @@
 package histos.cache
 
-import histos.jdk.{Sha256, Sha256Digest}
+import histos.jdk.Sha256Digest
 import histos.schedule.{ActionCache, CacheError, Digest}
-import histos.workspace.{IoFailure, IoFault}
+import histos.workspace.{IoFailure, IoFault, ManagedRoots}
 
 import java.nio.channels.FileChannel
 import java.nio.charset.StandardCharsets
-import java.nio.file.{Files, Path, StandardCopyOption, StandardOpenOption}
+import java.nio.file.{Files, LinkOption, Path, StandardCopyOption, StandardOpenOption}
 import java.time.{Duration, Instant}
-import scala.jdk.CollectionConverters.*
 
 import zio.*
 
@@ -98,7 +97,11 @@ private final class DiskStore(val root: Path) extends ContentStore:
         case Right(result) => ZIO.succeed(result)
 
   def list: IO[CacheError, List[CacheEntry]] =
-    ZIO.attemptBlocking(casEntries ++ pluginEntries).mapError(io(root, IoFault.Walk))
+    for
+      managed <- cacheRoot
+      cas     <- casEntries(managed)
+      plugins <- pluginEntries(managed)
+    yield cas ++ plugins
 
   def replace(project: CacheProject, digests: Set[Digest]): IO[CacheError, Unit] =
     withKeep(IoFault.Write)(dir => writeKeep(dir, project, digests))
@@ -124,11 +127,15 @@ private final class DiskStore(val root: Path) extends ContentStore:
     ()
 
   def kept: IO[CacheError, Set[Digest]] =
-    withKeep(IoFault.Read): dir =>
-      val listed = Files.list(dir)
-      try
-        listed.iterator.asScala.filter(Files.isRegularFile(_)).flatMap(linesOf).flatMap(Digest.from).toSet
-      finally listed.close()
+    cachePath(root.resolve("keep")).flatMap: managed =>
+      withKeep(IoFault.Read) { _ =>
+        managed.listEntries.map: entries =>
+          entries.iterator
+            .filter(_.attributes.isRegularFile)
+            .flatMap(entry => linesOf(entry.path))
+            .flatMap(Digest.from)
+            .toSet
+      }.flatMap(result => ZIO.fromEither(result).mapError(CacheError.Io(_)))
 
   def clean(now: Instant, retention: Duration, mode: CacheCleanMode): IO[CacheError, List[CacheEntry]] =
     val cutoff = now.minus(retention)
@@ -203,51 +210,57 @@ private final class DiskStore(val root: Path) extends ContentStore:
       .unit
 
   private def delete(path: Path): IO[CacheError, Unit] =
-    ZIO
-      .attemptBlocking {
-        if Files.isDirectory(path) then
-          val walk  = Files.walk(path)
-          val paths =
-            try walk.iterator.asScala.toList
-            finally walk.close()
-          paths.sortBy(_.getNameCount).reverse.foreach(file => Files.deleteIfExists(file))
-        else Files.deleteIfExists(path)
-        ()
-      }
-      .mapError(io(path, IoFault.Delete))
+    for
+      managed   <- cacheRoot
+      file      <- at(managed, path)
+      parent    <- at(managed, path.toAbsolutePath.normalize.resolve(".."))
+      _         <- parent.stat.mapError(CacheError.Io(_))
+      directory <- ZIO
+        .attemptBlocking(Files.isDirectory(file.path, LinkOption.NOFOLLOW_LINKS))
+        .mapError(io(path, IoFault.Stat))
+      _ <-
+        if directory then file.deleteTree.mapError(CacheError.Io(_))
+        else ZIO.attemptBlocking(Files.deleteIfExists(file.path)).mapError(io(path, IoFault.Delete)).unit
+    yield ()
 
-  private def casEntries: List[CacheEntry] =
-    val cas = root.resolve("cas")
-    if !Files.isDirectory(cas) then Nil
-    else
-      val walk = Files.walk(cas)
-      try walk.iterator.asScala.filter(Files.isRegularFile(_)).flatMap(entryOf).toList
-      finally walk.close()
+  private def cacheRoot: IO[CacheError, ManagedRoots] =
+    ManagedRoots.ownedDirectories(Set(root)).mapError(CacheError.Io(_))
 
-  /** Complete and incomplete plugin class directories. A `.partial-` directory is not a digest. */
-  private def pluginEntries: List[CacheEntry] =
-    val plugins = root.resolve("plugins")
-    if !Files.isDirectory(plugins) then Nil
-    else
-      val listed = Files.list(plugins)
-      try listed.iterator.asScala.flatMap(pluginEntry).toList
-      finally listed.close()
+  private def cachePath(path: Path): IO[CacheError, ManagedRoots.ManagedPath] =
+    cacheRoot.flatMap(at(_, path))
 
-  private def pluginEntry(path: Path): Option[CacheEntry] =
-    val name = Option(path.getFileName).map(_.toString).getOrElse("")
-    if !Files.isDirectory(path) then None
-    else
-      Digest
-        .from(name)
-        .map: digest =>
-          CacheEntry(digest, path, treeBytes(path), Files.getLastModifiedTime(path).toInstant)
+  private def at(managed: ManagedRoots, path: Path): IO[CacheError, ManagedRoots.ManagedPath] =
+    ZIO.fromEither(managed.at(path)).mapError(CacheError.Io(_))
 
-  private def treeBytes(path: Path): Long =
-    val walk = Files.walk(path)
-    try walk.iterator.asScala.filter(Files.isRegularFile(_)).map(Files.size).sum
-    finally walk.close()
+  private def casEntries(managed: ManagedRoots): IO[CacheError, List[CacheEntry]] =
+    for
+      cas     <- at(managed, root.resolve("cas"))
+      entries <- cas.walk().mapError(CacheError.Io(_))
+    yield entries.filter(_.attributes.isRegularFile).flatMap(entryOf)
 
-  private def entryOf(path: Path): Option[CacheEntry] =
+  /** A complete plugin class directory is named by its digest. */
+  private def pluginEntries(managed: ManagedRoots): IO[CacheError, List[CacheEntry]] =
+    for
+      plugins <- at(managed, root.resolve("plugins"))
+      entries <- plugins.list.mapError(CacheError.Io(_))
+      found   <- ZIO.foreach(entries)(entry => pluginEntry(managed, entry))
+    yield found.flatten
+
+  private def pluginEntry(managed: ManagedRoots, entry: ManagedRoots.Entry): IO[CacheError, Option[CacheEntry]] =
+    val digest = Option(entry.path.getFileName).flatMap(name => Digest.from(name.toString))
+    digest.filter(_ => entry.attributes.isDirectory) match
+      case None        => ZIO.none
+      case Some(value) =>
+        at(managed, entry.path).flatMap: directory =>
+          directory
+            .walk()
+            .mapError(CacheError.Io(_))
+            .map: entries =>
+              val bytes = entries.iterator.filter(_.attributes.isRegularFile).map(_.attributes.size()).sum
+              Some(CacheEntry(value, entry.path, bytes, entry.attributes.lastModifiedTime().toInstant))
+
+  private def entryOf(entry: ManagedRoots.Entry): Option[CacheEntry] =
+    val path   = entry.path
     val parent = Option(path.getParent).flatMap(dir => Option(dir.getFileName)).map(_.toString)
     val name   = Option(path.getFileName).map(_.toString)
     (parent, name) match
@@ -255,29 +268,21 @@ private final class DiskStore(val root: Path) extends ContentStore:
         Digest
           .from(shard + rest)
           .map: digest =>
-            CacheEntry(digest, path, Files.size(path), Files.getLastModifiedTime(path).toInstant)
+            CacheEntry(digest, path, entry.attributes.size(), entry.attributes.lastModifiedTime().toInstant)
       case _ => None
 
   /** Temps older than the cutoff are leftovers. A put that is still running stamped its file just now. */
   private def sweepTemps(cutoff: Instant): IO[CacheError, Unit] =
-    ZIO
-      .attemptBlocking {
-        val dir = root.resolve("tmp")
-        if Files.isDirectory(dir) then
-          val listed = Files.list(dir)
-          val old    =
-            try
-              listed.iterator.asScala
-                .filter(Files.isRegularFile(_))
-                .filter { path =>
-                  Files.getLastModifiedTime(path).toInstant.isBefore(cutoff)
-                }
-                .toList
-            finally listed.close()
-          old.foreach(path => Files.deleteIfExists(path))
-        ()
-      }
-      .mapError(io(root.resolve("tmp"), IoFault.Delete))
+    for
+      directory <- cachePath(root.resolve("tmp"))
+      entries   <- directory.list.mapError(CacheError.Io(_))
+      _         <- ZIO
+        .attemptBlocking:
+          entries.foreach: entry =>
+            if entry.attributes.isRegularFile && entry.attributes.lastModifiedTime().toInstant.isBefore(cutoff) then
+              Files.deleteIfExists(entry.path)
+        .mapError(io(directory.path, IoFault.Delete))
+    yield ()
 
   private def withKeep[A](fault: IoFault)(use: Path => A): IO[CacheError, A] =
     ZIO
@@ -302,7 +307,7 @@ private final class DiskStore(val root: Path) extends ContentStore:
   /** `keep` used to be one file. A directory holds one file per project, and that old file becomes `legacy`. */
   private def keepDir(): Path =
     val path = root.resolve("keep")
-    if Files.isRegularFile(path) then
+    if Files.isRegularFile(path, LinkOption.NOFOLLOW_LINKS) then
       val text = Files.readString(path)
       Files.delete(path)
       Files.createDirectories(path)

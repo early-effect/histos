@@ -1,10 +1,10 @@
 package histos.splice
 
 import histos.suite.HistosSpec
+import histos.workspace.ManagedRoots
 
 import java.nio.file.{Files, Path}
 
-import scala.jdk.CollectionConverters.*
 import scala.jdk.OptionConverters.*
 
 import zio.{IO, Ref, ZIO, durationInt}
@@ -39,14 +39,7 @@ object OwnedMinifierSpec extends HistosSpec:
           for
             root <- ZIO.acquireRelease(
               io(Path.of("owned-minifier-spec"))(Files.createTempDirectory("owned-minifier-spec-"))
-            )(root =>
-              ZIO.attemptBlocking {
-                val walk  = Files.walk(root)
-                val paths = try walk.iterator.asScala.toList.sortBy(_.getNameCount).reverse
-                finally walk.close()
-                paths.foreach(Files.deleteIfExists(_))
-              }.ignore
-            )
+            )(root => ManagedRoots.directoryIO(ManagedRoots.Origin.Fixture, root).flatMap(_.deleteTree).ignore)
             input    = root.resolve("input.js")
             ordinary = root.resolve("ordinary.js")
             observed = root.resolve("observed.js")

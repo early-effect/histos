@@ -3,6 +3,9 @@ package histos.workspace
 import java.io.IOException
 import java.nio.file.{Files, LinkOption, NoSuchFileException, Path}
 import java.nio.file.attribute.BasicFileAttributes
+import java.util.stream.Stream
+
+import scala.util.control.NonFatal
 
 import scala.annotation.tailrec
 import scala.jdk.CollectionConverters.*
@@ -29,6 +32,36 @@ end ManagedRoots
 object ManagedRoots:
   private final case class Grant(original: Path, canonical: Path, anchor: Path, tree: Boolean)
 
+  private[histos] enum Origin:
+    case ProjectInputs, BuildProducts, Cache, Toolchain, Temporary, Classpath, Publication, RepositoryMetadata,
+      Fixture, ProcessDescriptors, Scaffold
+
+  /** Admit a directory already resolved by its owner. Use `project` or `at` for descendants of a known enclosure. */
+  private[histos] def directory(origin: Origin, path: Path): Either[IoFailure, ManagedPath] =
+    val absolute = path.toAbsolutePath.normalize
+    if absolute.getParent == null || (origin == Origin.ProcessDescriptors && absolute != Path.of("/dev/fd")) then
+      Left(IoFailure(path, IoFault.Refused))
+    else
+      capture(path, IoFault.Stat):
+        val parent = canonical(absolute.getParent)
+        val target = parent.resolve(absolute.getFileName)
+        if origin == Origin.ProcessDescriptors then
+          val device = target.toRealPath()
+          new ManagedPath(device, device, true, Some(path))
+        else new ManagedPath(target, parent, true, Some(path))
+
+  private[histos] def directoryIO(origin: Origin, path: Path): IO[IoFailure, ManagedPath] =
+    ZIO.blocking(ZIO.suspendSucceed(ZIO.fromEither(directory(origin, path))))
+
+  private[histos] def walkDirectory(origin: Origin, path: Path): Stream[Path] =
+    stream(directory(origin, path).flatMap(_.walkPaths))
+
+  private[histos] def listDirectory(origin: Origin, path: Path): Stream[Path] =
+    stream(directory(origin, path).flatMap(_.listPaths))
+
+  private def stream(result: Either[IoFailure, List[Path]]): Stream[Path] =
+    result.fold(failure => throw new IOException(failure.message), _.asJava.stream())
+
   def project(repo: Path, files: Set[Path], directories: Set[Path]): IO[IoFailure, ManagedRoots] =
     val base  = repo.toAbsolutePath.normalize
     val paths = files ++ directories
@@ -36,7 +69,7 @@ object ManagedRoots:
       case Some(path) => ZIO.fail(IoFailure(path, IoFault.Refused))
       case None       =>
         blocking(repo, IoFault.Stat):
-          val anchor = base.toRealPath()
+          val anchor = canonical(base)
           new ManagedRoots(paths.map: path =>
             val original = path.toAbsolutePath.normalize
             Grant(original, anchor.resolve(base.relativize(original)), anchor, directories.contains(path)))
@@ -68,54 +101,87 @@ object ManagedRoots:
       case _: NoSuchFileException if path.getParent != null && !Files.isSymbolicLink(path) =>
         canonical(path.getParent).resolve(path.getFileName)
 
+  private def capture[A](path: Path, fault: IoFault)(run: => A): Either[IoFailure, A] =
+    try Right(run)
+    catch case NonFatal(_) => Left(IoFailure(path, fault))
+
   private def blocking[A](path: Path, fault: IoFault)(run: => A): IO[IoFailure, A] =
     ZIO.attemptBlocking(run).mapError(_ => IoFailure(path, fault))
 
   final case class Entry(path: Path, attributes: BasicFileAttributes)
 
-  final class ManagedPath private[ManagedRoots] (val path: Path, anchor: Path, tree: Boolean):
-    def stat: IO[IoFailure, Option[Entry]] = blocking(path, IoFault.Stat)(checked).flatMap(ZIO.fromEither)
+  final class ManagedPath private[ManagedRoots] (
+      canonicalPath: Path,
+      anchor: Path,
+      tree: Boolean,
+      original: Option[Path] = None,
+  ):
+    val path: Path = original.getOrElse(canonicalPath)
 
-    def list: IO[IoFailure, List[Entry]] =
-      if !tree then ZIO.fail(IoFailure(path, IoFault.Refused))
-      else
-        blocking(path, IoFault.List):
-          checked.flatMap:
-            case Some(entry) if entry.attributes.isDirectory => Right(children(entry.path))
-            case Some(_)                                     => Left(IoFailure(path, IoFault.List))
-            case None                                        => Right(Nil)
-        .flatMap(ZIO.fromEither)
+    private def visible(entry: Entry): Entry =
+      if path == canonicalPath then entry else entry.copy(path = path.resolve(canonicalPath.relativize(entry.path)))
+
+    def stat: IO[IoFailure, Option[Entry]] =
+      blocking(path, IoFault.Stat)(checked.map(_.map(visible))).flatMap(ZIO.fromEither)
+
+    def list: IO[IoFailure, List[Entry]] = ZIO.blocking(ZIO.suspendSucceed(ZIO.fromEither(listEntries)))
 
     def walk(skip: Path => Boolean = _ => false): IO[IoFailure, List[Entry]] =
-      blocking(path, IoFault.Walk):
+      ZIO.blocking(ZIO.suspendSucceed(ZIO.fromEither(walkEntries(skip))))
+
+    private[histos] def listEntries: Either[IoFailure, List[Entry]] =
+      if !tree then Left(IoFailure(path, IoFault.Refused))
+      else
+        capture(path, IoFault.List):
+          checked.flatMap:
+            case Some(entry) if entry.attributes.isDirectory => Right(children(entry.path).map(visible))
+            case Some(_)                                     => Left(IoFailure(path, IoFault.List))
+            case None                                        => Right(Nil)
+        .flatten
+
+    private[histos] def walkEntries(skip: Path => Boolean = _ => false): Either[IoFailure, List[Entry]] =
+      capture(path, IoFault.Walk):
         def scan(start: Entry): List[Entry] =
           val found                                             = List.newBuilder[Entry]
           @tailrec def visit(pending: List[Entry]): List[Entry] = pending match
             case Nil           => found.result()
             case entry :: rest =>
-              if skip(entry.path) then visit(rest)
+              val projected = visible(entry)
+              if skip(projected.path) then visit(rest)
               else
-                found += entry
+                found += projected
                 visit(if tree && entry.attributes.isDirectory then children(entry.path) ::: rest else rest)
           visit(List(start))
         checked.map(_.toList.flatMap(scan))
-      .flatMap(ZIO.fromEither)
+      .flatten
+
+    private[histos] def walkPaths: Either[IoFailure, List[Path]] = walkEntries().map(_.map(_.path))
+    private[histos] def listPaths: Either[IoFailure, List[Path]] = listEntries.map(_.map(_.path))
+
+    private[histos] def nonEmptyDirectory: Either[IoFailure, Boolean] =
+      if !tree then Left(IoFailure(path, IoFault.Refused))
+      else
+        capture(path, IoFault.List):
+          checked.map(_.exists(entry => entry.attributes.isDirectory && withChildren(entry.path)(_.hasNext)))
+        .flatten
 
     def deleteTree: IO[IoFailure, Unit] =
       walk().flatMap: entries =>
         blocking(path, IoFault.Delete)(entries.reverse.foreach(entry => Files.deleteIfExists(entry.path)))
 
     private def checked: Either[IoFailure, Option[Entry]] =
-      val parents = anchor.relativize(path).iterator.asScala.scanLeft(anchor)(_.resolve(_))
+      val parents = anchor.relativize(canonicalPath).iterator.asScala.scanLeft(anchor)(_.resolve(_))
       parents.foldLeft[Either[IoFailure, Option[Entry]]](Right(None)): (previous, part) =>
         previous.flatMap: _ =>
           read(part) match
             case Some(entry) if entry.attributes.isSymbolicLink => Left(IoFailure(part, IoFault.Link))
             case entry                                          => Right(entry)
 
-    private def children(directory: Path): List[Entry] =
+    private def children(directory: Path): List[Entry] = withChildren(directory)(_.flatMap(read).toList)
+
+    private def withChildren[A](directory: Path)(use: Iterator[Path] => A): A =
       val stream = Files.newDirectoryStream(directory)
-      try stream.iterator.asScala.flatMap(read).toList
+      try use(stream.iterator.asScala)
       finally stream.close()
 
     private def read(path: Path): Option[Entry] =

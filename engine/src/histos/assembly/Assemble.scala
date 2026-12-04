@@ -16,7 +16,7 @@ import histos.resolve.{
 }
 import histos.schedule.CacheConfig
 import histos.toolchain.HostCompilerPackage
-import histos.workspace.Workspace
+import histos.workspace.{ManagedRoots, Workspace}
 import histos.zinc.{
   CompileError,
   CompileFeed,
@@ -32,8 +32,6 @@ import histos.{Dep, Module, Platform, ProjectGraph, ProjectName, Publication, Sc
 
 import java.nio.charset.StandardCharsets
 import java.nio.file.{Files, Path, StandardCopyOption}
-
-import scala.jdk.CollectionConverters.*
 
 import zio.json.*
 import zio.{Chunk, IO, Scope, UIO, ZIO, ZLayer}
@@ -233,7 +231,7 @@ object Assemble:
       launcher: Option[ShipNumber],
   ): ZIO[Scope, AssembleError, List[AssemblyFile]] =
     for
-      nested  <- nested(dirs)
+      nested  <- nested(repo, dirs)
       shipped <- launcher match
         case Some(number) => identityFiles(repo, number)
         case None         => ZIO.succeed(Nil)
@@ -247,7 +245,7 @@ object Assemble:
     graph.catalog.ships.collectFirst:
       case ship if ship.toolchain.exists(_.launcher == name) => ship.release
 
-  private def nested(dirs: List[Path]): ZIO[Scope, AssembleError, Option[AssemblyFile]] =
+  private def nested(repo: Path, dirs: List[Path]): ZIO[Scope, AssembleError, Option[AssemblyFile]] =
     dirs match
       case Nil        => ZIO.succeed(None)
       case one :: Nil =>
@@ -260,7 +258,8 @@ object Assemble:
         for
           dir <- temp("histos-api")
           merged = dir.resolve("classes")
-          _ <- ZIO.foreachDiscard(many)(copyTree(_, merged))
+          roots <- ManagedRoots.project(repo, Set.empty, many.toSet).mapError(error => AssembleError.Io(error.path))
+          _     <- ZIO.foreachDiscard(many)(copyTree(roots, _, merged))
           jar = dir.resolve("libraries.jar")
           written <- ClassJar.write(merged, jar).mapError(AssembleError.Jar(_))
         yield Some(AssemblyFile(ApiEntry, written.path))
@@ -303,20 +302,21 @@ object Assemble:
               .mapError(_ => AssembleError.Io(path))
           yield Some(AssemblyFile(ToolchainIdentity.entry, path))
 
-  private def copyTree(from: Path, into: Path): IO[AssembleError, Unit] =
-    ZIO
-      .attemptBlocking:
-        val walk = Files.walk(from)
-        try
-          walk.forEach: path =>
-            val dest = into.resolve(from.relativize(path))
-            if Files.isDirectory(path) then Files.createDirectories(dest)
-            else
+  private def copyTree(roots: ManagedRoots, from: Path, into: Path): IO[AssembleError, Unit] =
+    for
+      managed <- ZIO.fromEither(roots.at(from)).mapError(_ => AssembleError.Io(from))
+      entries <- managed.walk().mapError(_ => AssembleError.Io(from))
+      _       <- ZIO.fail(AssembleError.Io(from)).unless(entries.headOption.exists(_.attributes.isDirectory))
+      _       <- ZIO
+        .attemptBlocking:
+          entries.foreach: entry =>
+            val dest = into.resolve(managed.path.relativize(entry.path))
+            if entry.attributes.isDirectory then Files.createDirectories(dest)
+            else if entry.attributes.isRegularFile then
               Option(dest.getParent).foreach(parent => Files.createDirectories(parent))
-              Files.copy(path, dest, StandardCopyOption.REPLACE_EXISTING)
-        finally walk.close()
-      .mapError(_ => AssembleError.Io(from))
-      .unit
+              Files.copy(entry.path, dest, StandardCopyOption.REPLACE_EXISTING)
+        .mapError(_ => AssembleError.Io(from))
+    yield ()
 
   private def pack(
       classes: List[Path],

@@ -11,8 +11,6 @@ import histos.ProjectGraph
 
 import java.nio.file.{Files, Path, StandardCopyOption}
 
-import scala.jdk.CollectionConverters.*
-
 import zio.{Chunk, IO, Scope, UIO, ZIO, ZLayer}
 
 /** Stage unsigned Maven files, then `provideLayer` the build's publisher. */
@@ -296,12 +294,8 @@ object PublishRun:
       scope: ProofScope,
   ): ZIO[histos.resolve.Resolve & histos.cache.ContentStore & Scope, LocalPublishError, StagedTree] =
     for
-      _    <- ZIO.foreachDiscard(names)(name => note(s"building ${shown(name)}"))
-      root <- ZIO.acquireRelease(
-        ZIO
-          .attemptBlocking(Files.createTempDirectory("histos-stage"))
-          .mapError(_ => LocalPublishError.Io("histos-stage"))
-      )(deleteTree)
+      _      <- ZIO.foreachDiscard(names)(name => note(s"building ${shown(name)}"))
+      root   <- Workspace.work("histos-stage").mapError(_ => LocalPublishError.Io("histos-stage"))
       output <- LocalPublish
         .run(repo, graph, names, jdk, env, write, api, report, plugins, scope)
         .mapError {
@@ -488,13 +482,4 @@ object PublishRun:
         case Piece.Deployed(done) => acc.copy(deployed = acc.deployed :+ done)
         case Piece.Noted(lines)   => acc.copy(held = acc.held ++ lines.filter(_.nonEmpty))
 
-  private def deleteTree(dir: Path): UIO[Unit] =
-    ZIO.attemptBlocking {
-      if Files.exists(dir) then
-        val walk  = Files.walk(dir)
-        val paths =
-          try walk.iterator().asScala.toList
-          finally walk.close()
-        paths.sortBy(_.getNameCount).reverse.foreach(path => Files.deleteIfExists(path))
-    }.ignore
 end PublishRun

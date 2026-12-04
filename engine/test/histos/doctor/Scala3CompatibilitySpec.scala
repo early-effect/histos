@@ -5,12 +5,10 @@ import histos.cache.ContentStore
 import histos.load.{PluginCompileError, PluginCompileJob, PluginCompileSupport, PluginCompiler}
 import histos.suite.HistosSpec
 import histos.toolchain.HostCompilerSession
-import histos.workspace.{IoFailure, IoFault}
+import histos.workspace.{IoFailure, IoFault, ManagedRoots}
 
 import java.nio.file.{Files, Path}
 import java.util.jar.{JarEntry, JarOutputStream}
-
-import scala.jdk.CollectionConverters.*
 
 import zio.{IO, Scope, ZIO, durationInt}
 import zio.test.*
@@ -129,23 +127,22 @@ object Scala3CompatibilitySpec extends HistosSpec:
   private def baselineJar(path: Path, classes: Path): IO[PluginCompileError, Path] =
     ZIO.scoped:
       for
-        jar <- ZIO.acquireRelease(
+        directory <- ManagedRoots.directoryIO(ManagedRoots.Origin.Fixture, classes).mapError(PluginCompileError.Io(_))
+        entries   <- directory.walk().mapError(PluginCompileError.Io(_))
+        jar       <- ZIO.acquireRelease(
           ZIO
             .attemptBlocking(new JarOutputStream(Files.newOutputStream(path)))
             .mapError(_ => PluginCompileError.Io(IoFailure(path, IoFault.Write)))
         )(jar => ZIO.attemptBlocking(jar.close()).orDie)
-        walk <- ZIO.acquireRelease(
-          ZIO
-            .attemptBlocking(Files.walk(classes))
-            .mapError(_ => PluginCompileError.Io(IoFailure(classes, IoFault.Read)))
-        )(walk => ZIO.attemptBlocking(walk.close()).orDie)
         _ <- ZIO
           .attemptBlocking:
-            walk.iterator.asScala.filter(Files.isRegularFile(_)).foreach { source =>
-              jar.putNextEntry(new JarEntry(classes.relativize(source).toString.replace('\\', '/')))
-              jar.write(Files.readAllBytes(source))
-              jar.closeEntry()
-            }
+            entries
+              .filter(_.attributes.isRegularFile)
+              .foreach: entry =>
+                val name = directory.path.relativize(entry.path).toString.replace('\\', '/')
+                jar.putNextEntry(new JarEntry(name))
+                jar.write(Files.readAllBytes(entry.path))
+                jar.closeEntry()
           .mapError(_ => PluginCompileError.Io(IoFailure(path, IoFault.Write)))
       yield path
 end Scala3CompatibilitySpec

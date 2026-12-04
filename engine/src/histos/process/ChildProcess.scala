@@ -4,11 +4,11 @@ import histos.Platform
 import histos.jdk.Toolchain
 import histos.pack.MainClass
 import histos.testrun.Transcript
-import histos.workspace.{IoFailure, IoFault}
+import histos.workspace.{IoFailure, IoFault, ManagedRoots}
 
 import java.io.InputStream
 import java.nio.charset.{CharacterCodingException, CodingErrorAction, StandardCharsets}
-import java.nio.file.{Files, Path}
+import java.nio.file.{Files, LinkOption, Path}
 
 import scala.jdk.CollectionConverters.*
 
@@ -329,17 +329,17 @@ object ChildProcess:
         if present then ZIO.unit else ZIO.fail(error)
 
   private def empty(work: Path): IO[ChildError, Unit] =
-    ZIO
-      .attemptBlocking {
-        if !Files.isDirectory(work) then false
-        else
-          val listed = Files.list(work)
-          try !listed.iterator.hasNext
-          finally listed.close()
-      }
-      .mapError(_ => ChildError.Io(IoFailure(work, IoFault.Walk)))
-      .flatMap: vacant =>
-        if vacant then ZIO.unit else ZIO.fail(ChildError.Work(work))
+    for
+      directory <- ZIO
+        .attemptBlocking(Files.isDirectory(work, LinkOption.NOFOLLOW_LINKS))
+        .mapError(_ => ChildError.Io(IoFailure(work, IoFault.Stat)))
+      _       <- ZIO.fail(ChildError.Work(work)).unless(directory)
+      entries <- ManagedRoots
+        .directoryIO(ManagedRoots.Origin.Temporary, work)
+        .flatMap(_.list)
+        .mapError(ChildError.Io(_))
+      _ <- ZIO.fail(ChildError.Work(work)).when(entries.nonEmpty)
+    yield ()
 
   private def javac(java: Path): Either[ChildError, Path] =
     Option(java.getParent) match

@@ -542,7 +542,7 @@ object HistosMcp:
           }
         }
       )
-      all <- RepoTools.register(diagnosed, repo, apiJar, machine)
+      all <- RepoTools.install(diagnosed, repo, apiJar, machine)
     yield all
 
   /** Absent color stays plain. A set color follows `COLORTERM` unless `truecolor` says otherwise. */
