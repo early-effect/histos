@@ -2,7 +2,7 @@ package histos.workflow
 
 import histos.build.{ProjectTaskBuild, BuildDag, BuildNode}
 import histos.doctor.Suggest
-import histos.plugin.{CiExtra, CiHeader}
+import histos.plugin.{CiExtra, CiHeader, JobCheck}
 import histos.publish.DistLayout
 import histos.resolve.ArtifactName
 import histos.schedule.{CacheConfig, CacheNamespace}
@@ -242,15 +242,19 @@ object Workflow:
       _        <- ProjectTaskBuild.validate(graph, taskPlan)
       planned  <- JobYaml.render(graph, branch.name)
       _        <- linkedVerifyTasks(graph)
-      jobs     <- plan(graph, CiEvent.Other)
-      verify   <- taskPlan.jobs.foldLeft[Either[histos.testrun.TestSelectionError, List[String]]](Right(Nil)) {
+      folded = taskPlan.foldsSuite(graph)
+      jobs   <- if folded then Right(Nil) else plan(graph, CiEvent.Other)
+      verify <- taskPlan.jobs.foldLeft[Either[histos.testrun.TestSelectionError, List[String]]](Right(Nil)) {
         (acc, job) =>
           for
             previous <- acc
             stages   <- verifyTestStages(graph, job)
           yield previous :+ verifyJob(graph, taskPlan, job, stages, lock)
       }
-    yield (document(graph, jobs, planned, branch.name, lock, verify ++ aggregateVerify(taskPlan)), planned.files)
+    yield (
+      document(graph, jobs, planned, branch.name, lock, verify ++ aggregateVerify(taskPlan), folded),
+      planned.files,
+    )
 
   private def verifyTestStages(
       graph: ProjectGraph,
@@ -388,21 +392,20 @@ object Workflow:
       branch: String,
       lock: NpmLock,
       verification: List[String],
+      folded: Boolean,
   )(using RenderingShip): String =
-    val modules = graph.projects.collect { case module: Module => module }
-    val test    = jobs match
+    val test = jobs match
       case Nil => Nil
       case _   => testJob(jobs, graph, lock)
     val coverage = graph.coverage match
       case CoverageJob.Off        => Nil
       case CoverageJob.Ask(asked) => List(coverageJob(graph, asked))
-    val format = graph.formatting match
-      case Formatting.Off         => Nil
-      case Formatting.Scalafmt(_) => List(formatJob(graph))
-    val compile = if compiles(graph) then List(compileJob(graph)) else Nil
-    val seed    = if modules.nonEmpty then List(cacheSeed(jobs, graph)) else Nil
-    val body    =
-      format ++ List(affectedJob(graph)) ++ compile ++ verification ++ test ++ coverage ++
+    val format   = if !folded && formatJobName(graph).isDefined then List(formatJob(graph)) else Nil
+    val affected = Option.when(!folded || JobCheck.usesAffected(graph))(affectedJob(graph)).toList
+    val compile  = if !folded && compiles(graph) then List(compileJob(graph)) else Nil
+    val seed     = if !folded && compiles(graph) then List(cacheSeed(jobs, graph)) else Nil
+    val body     =
+      format ++ affected ++ compile ++ verification ++ test ++ coverage ++
         planned.ci ++ seed ++ SupplyYaml.snapshot(graph).toList
     (header(planned.header, graph, branch) ++ body).mkString("\n") + "\n"
 
@@ -1066,7 +1069,10 @@ object Workflow:
     )
     (List(
       "  affected:"
-    ) ++ formatJobName(graph).map(name => s"    needs: [$name]").toList ++ List(
+    ) ++ formatJobName(graph)
+      .filterNot(_ => ProjectTaskPlan.foldsSuite(graph))
+      .map(name => s"    needs: [$name]")
+      .toList ++ List(
       s"    runs-on: $Runner"
     ) ++ jobLimit(graph) ++ List(
       "    permissions:",
@@ -1250,11 +1256,8 @@ object Workflow:
       case ""   => "all"
       case name => name
 
-  /** Restore, then the work, then save. The work writes new products into the restored store. A taken key is deleted
-    * and saved again, because GitHub will not replace one. The delete step always runs. It calls the API only when the
-    * restore hit, because a miss has no key to replace. A matrix is more than one writer, so it does not open this
-    * scope. Compile restores and saves the store. Test, verify, coverage, and site builds restore it without saving
-    * under its key. Format, deploy, and release skip the store.
+  /** The job that owns compilation saves the store for later jobs. GitHub cache keys are immutable, so a writer deletes
+    * an exact hit before replacing it. Fork pull requests lack the write token to delete caches.
     */
   private val StorePath = "~/.cache/histos"
 
@@ -1276,9 +1279,16 @@ object Workflow:
       s"          key: ${quote(storeKey)}",
     )
 
-  private def storeSave: List[String] =
+  private def storeSave: List[String] = saveStore("always()", "always()")
+
+  private def foldedStoreSave: List[String] =
+    val canReplace =
+      "github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository"
+    saveStore(s"success() && ($canReplace)", s"success() && (steps.store.outputs.cache-hit != 'true' || $canReplace)")
+
+  private def saveStore(deleteWhen: String, saveWhen: String): List[String] =
     List(
-      "      - if: \"always()\"",
+      s"      - if: ${quote(deleteWhen)}",
       "        env:",
       "          GH_TOKEN: ${{ github.token }}",
       s"          STORE_KEY: ${quote(storeKey)}",
@@ -1286,16 +1296,14 @@ object Workflow:
       "          if [ \"${{ steps.store.outputs.cache-hit }}\" = \"true\" ]; then",
       "            gh api --method DELETE /repos/${GITHUB_REPOSITORY}/actions/caches?key=${STORE_KEY}",
       "          fi",
-      "      - if: \"always()\"",
+      s"      - if: ${quote(saveWhen)}",
       s"        uses: $StoreSave",
       "        with:",
       s"          path: ${quote(StorePath)}",
       s"          key: ${quote(storeKey)}",
     )
 
-  /** Write scope for compile and test. A pull request uses `pr/<n>`; other runs use `CacheNamespace.Main`. Verify
-    * restores the compile store but does not set a write scope. A remote cache URI remains build configuration.
-    */
+  /** A pull request writes to `pr/<n>`; other runs use `CacheNamespace.Main`. */
   private val cacheNamespace: String =
     "${{ case(github.event_name == 'pull_request', format('pr/{0}', github.event.pull_request.number), 'main') }}"
 
@@ -1405,7 +1413,8 @@ object Workflow:
       )
     val lines = List(
       "  coverage:"
-    ) ++ afterCompile(graph) ++ verifyNeeds ++ List(
+    ) ++ (if ProjectTaskPlan.foldsSuite(graph) then List("    needs: [verify]") ++ verifyIf
+          else afterCompile(graph) ++ verifyNeeds) ++ List(
       s"    runs-on: $Runner"
     ) ++ jobLimit(graph) ++ List(
       "    permissions:"
@@ -1500,27 +1509,38 @@ object Workflow:
     val semver  = job.tasks.exists(_.action == PlannedAction.Stock(histos.VerifyCheck.SemverCheck))
     val exports = plan.transfers.filter(_.from == job.name)
     val imports = plan.transfers.filter(_.to.contains(job.name))
-    val actions = if semver then List("      actions: read") else Nil
+    val folded  = plan.foldsSuite(graph)
+    val actions = if folded then List("      actions: write") else if semver then List("      actions: read") else Nil
     val issues  = if supply then SupplyYaml.verifyPermissions(graph) else Nil
     val store   = if compiles(graph) then storeRestore else Nil
     val prepare =
       if supply then SupplyYaml.advisoryCache ++ SupplyYaml.verifyCredentials(graph.supply.updates.author) else Nil
+    val cacheEnv = if folded then
+      List(
+        s"          ${CacheNamespace.Key}: ${quote(cacheNamespace)}",
+        s"          ${CacheConfig.ModeKey}: ${quote("write")}",
+      )
+    else Nil
     val env = (if supply then SupplyYaml.verifyEnv(graph.supply.updates.author)
                else if semver then List(SupplyYaml.jobTokenEnv)
                else Nil) ++
-      (if semver then List(prBaseEnv) else Nil) ++ HandoffYaml.environment(imports)
-    val cli   = if plan.together then "./histos verify" else s"./histos verify --job ${job.name.value}"
-    val needs = afterAffected((compileGate(graph) ++ job.needs.map(_.value)).distinct)
+      (if semver then List(prBaseEnv) else Nil) ++ cacheEnv ++ HandoffYaml.environment(imports)
+    val cli    = if plan.together then "./histos verify" else s"./histos verify --job ${job.name.value}"
+    val needs  = if folded then Nil else afterAffected((compileGate(graph) ++ job.needs.map(_.value)).distinct)
+    val format = if folded && formatJobName(graph).isDefined then script(scalaCliCheck(graph)) else Nil
+    val deps   = if folded then coursierStep(graph.resolution) else Nil
+    val save   = if folded then foldedStoreSave else Nil
     (List(s"  ${job.name.value}:") ++ needs ++ verifyIf ++ List(s"    runs-on: $Runner") ++ jobLimit(graph) ++
       HandoffYaml.outputs(exports) ++ List(
         "    permissions:",
         "      contents: read",
-      ) ++ actions ++ issues ++ List("    steps:") ++ fullGitCheckout() ++ CiInstall.originHead ++ CiInstall
-        .steps(graph) ++ verifyTools(graph, job, testStages, lock) ++ store ++ prepare ++ imports.flatMap(
+      ) ++ actions ++ issues ++ List("    steps:") ++ fullGitCheckout() ++ format ++ CiInstall.originHead ++ CiInstall
+        .steps(graph) ++ verifyTools(graph, job, testStages, lock) ++ deps ++ store ++ prepare ++ imports.flatMap(
         HandoffYaml.download
       ) ++
       List(s"      - run: $cli") ++ HandoffYaml.step(exports) ++
-      (if env.nonEmpty then "        env:" :: env else Nil) ++ exports.flatMap(HandoffYaml.upload)).mkString("\n")
+      (if env.nonEmpty then "        env:" :: env else Nil) ++ exports.flatMap(HandoffYaml.upload) ++ save)
+      .mkString("\n")
 
   private def aggregateVerify(plan: ProjectTaskPlan): List[String] =
     if plan.together then Nil
@@ -1545,6 +1565,10 @@ object Workflow:
       )
 
   def requiredJobs(graph: ProjectGraph): List[String] =
+    if ProjectTaskPlan.foldsSuite(graph) then List("verify") ++ coverageJobNames(graph)
+    else separateRequiredJobs(graph)
+
+  private def separateRequiredJobs(graph: ProjectGraph): List[String] =
     val suite = if graph.projects.exists:
         case module: Module => module.lane == histos.TestLane.Suite
         case _: Aggregate   => false
@@ -1553,13 +1577,12 @@ object Workflow:
     val format = graph.formatting match
       case Formatting.Off         => Nil
       case Formatting.Scalafmt(_) => List("format")
-    val coverage = graph.coverage match
-      case CoverageJob.Off    => Nil
-      case CoverageJob.Ask(_) => List("coverage")
     val compiled = if compiles(graph) then List(compileJobName) else Nil
-    List(
-      "affected"
-    ) ++ compiled ++ List("verify") ++ suite ++ format ++ coverage
+    List("affected") ++ compiled ++ List("verify") ++ suite ++ format ++ coverageJobNames(graph)
+
+  private def coverageJobNames(graph: ProjectGraph): List[String] = graph.coverage match
+    case CoverageJob.Off    => Nil
+    case CoverageJob.Ask(_) => List("coverage")
 
   /** `affected` installs the toolchain. Every later job in this workflow waits for that install. */
   private def afterAffected(extra: List[String]): List[String] =
@@ -1576,7 +1599,10 @@ object Workflow:
     afterAffected(compileGate(graph) ++ List("verify"))
 
   /** Format, then compile. Empty when this graph has neither. */
-  private[workflow] def compileGate(graph: ProjectGraph): List[String] =
+  private[workflow] def buildGate(graph: ProjectGraph): List[String] =
+    if ProjectTaskPlan.foldsSuite(graph) then List("verify") else compileGate(graph)
+
+  private def compileGate(graph: ProjectGraph): List[String] =
     val compiled = if compiles(graph) then List(compileJobName) else Nil
     formatJobName(graph).toList ++ compiled
 

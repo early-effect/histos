@@ -399,7 +399,11 @@ The defaults are `supply-chain` (doctor, the lock check for locked builds, and t
 dependency audit) and `workflow` (`histos workflow --check`). A catalog with ships
 also enables `versions` and `semver-check` (`histos publish check`). `docCheck`
 enables `scaladoc`. Use `withoutVerify(VerifyCheck...)` to omit defaults and
-`projectTask(ProjectTask(...))` to add tasks with typed prerequisites.
+`projectTask(ProjectTask(...))` to add tasks with typed prerequisites. Tests are
+opt-in. Append `.verify(VerifyTask.InProcess(JobName("test"), VerifyRun.Tests(TestSelection())))`
+to run the full suite after the declared checks. Histos's own build pairs this with
+`TaskProjection.Together` to compile the classes once before the checks and use them
+for the suite at the end.
 
 Generated split and mixed jobs call `histos verify --job <job-id>` to run that job's
 slice of the same graph. Jobs with cross-job dependencies expect the artifacts and

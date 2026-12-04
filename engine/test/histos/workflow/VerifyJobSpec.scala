@@ -52,10 +52,10 @@ import zio.ZIO
 import zio.test.*
 
 object VerifyJobSpec extends HistosSpec:
-  private val ShipCommit = "0123456789abcdef0123456789abcdef01234567"
-  private val Setup      = "early-effect/histos/.github/actions/setup@"
-  private val api        = module("api", Jvm)(ScalaVersion("3.10.1"))
-  private val host       = VerifyRun.BuiltIn(TaskName("host"))
+  private val ShipCommit              = "0123456789abcdef0123456789abcdef01234567"
+  private val Setup                   = "early-effect/histos/.github/actions/setup@"
+  private val api                     = module("api", Jvm)(ScalaVersion("3.10.1"))
+  private val host: VerifyRun.BuiltIn = VerifyRun.BuiltIn(TaskName("host"))
 
   private val llvm: RunnerTools = RunnerTools(None, Some(ToolRevision("21.1.8")), None)
   private val node: RunnerTools = RunnerTools(Some(NodeFloor(25)), None, None)
@@ -333,6 +333,46 @@ object VerifyJobSpec extends HistosSpec:
         slice(body, "web-tests").isEmpty &&
         !job.contains("histos-osv-") && !job.contains("GH_TOKEN") && !job.contains("actions: read") &&
         !job.contains("PR_BASE"))
+    },
+    test("a Together projection ending in the full suite folds compile, test, format and cache seeding into verify") {
+      import histos.*
+      val pack       = TaskName("pack")
+      val docs       = SiteJob(JobName("docs"), pack, Site(RepoPath("target/site"), SitePublish.Automatic))
+      val plugin     = registered(pack, List(docs))
+      val native     = module("native", Native)(scala"3.10.1").clang(ClangMajor(21))
+      val test       = VerifyTask.InProcess(JobName("test"), VerifyRun.Tests(TestSelection()))
+      val configured = Projects.scalafmt
+        .runnerTools(browser.copy(llvm = llvm.llvm))
+        .verify(test)
+        .projectTasksIn(TaskProjection.Together)
+      val graph = configured(api, native).map(_.withPlugins(List(plugin)))
+      assertTrue(
+        graph.map(Workflow.requiredJobs) == Right(List("verify")),
+        render(graph, NpmLock.Absent).exists { body =>
+          val verify   = slice(body, "verify")
+          val commands = verify.linesIterator.filter(_.trim.startsWith("- run: ./histos ")).map(_.trim).toList
+          commands == List("- run: ./histos verify") &&
+          List("format", "affected", "compile", "test", "cache-seed").forall(slice(body, _).isEmpty) &&
+          verify.contains("fmt --check") && verify.contains("id: llvm") && verify.contains("id: playwright") &&
+          verify.contains("HISTOS_CACHE_MODE") && verify.contains("actions/cache/save@") &&
+          slice(body, "docs").contains("needs: verify") && slice(body, "pages").contains("needs: [docs, verify]") &&
+          slice(body, "dependency-snapshot").contains("needs: [verify]")
+        },
+      )
+    },
+    test("a focused test or a suite that is followed by another task keeps the stock jobs") {
+      import histos.*
+      val selection = TestSelection(platforms = PlatformSelection.only(Jvm))
+      val focused   = VerifyTask.InProcess(JobName("focused"), VerifyRun.Tests(selection))
+      val full      = VerifyTask.InProcess(JobName("full"), VerifyRun.Tests(TestSelection()))
+      val later     = VerifyTask.InProcess(JobName("after-tests"), host)
+      val together  = Projects.projectTasksIn(TaskProjection.Together)
+      val builds    = List(together.verify(focused)(api), together.verify(full).verify(later)(api))
+      assertTrue(
+        builds.forall(build =>
+          render(build, NpmLock.Absent).exists(body => List("compile", "test").forall(slice(body, _).nonEmpty))
+        )
+      )
     },
     test("a user job cannot collide with the stock verify job") {
       val task = VerifyTask(JobName("verify"), host)

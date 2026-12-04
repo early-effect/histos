@@ -2,7 +2,7 @@ package histos.workflow
 
 import histos.doctor.DoctorPlacement
 import histos.supply.{DailyAudit, MainAlert, PrAuthor, SecurityFixes, Snapshot}
-import histos.ProjectGraph
+import histos.{ProjectGraph, ProjectTaskPlan}
 
 /** Supply-chain workflows. Neither placement adds a job. */
 object SupplyYaml:
@@ -36,11 +36,12 @@ object SupplyYaml:
       case Snapshot.Off                  => None
       case Snapshot.OnPushToDefault(job) =>
         val name = job.value
+        val gate = if ProjectTaskPlan.foldsSuite(graph) then "verify" else "affected"
         Some(
           (List(
             s"  $name:"
           ) ++ List(
-            "    needs: [affected]",
+            s"    needs: [$gate]",
             s"    if: ${quote(Workflow.onDefaultPush)}",
             s"    runs-on: ${Workflow.runner}",
           ) ++ Workflow.jobLimit(graph) ++ List(

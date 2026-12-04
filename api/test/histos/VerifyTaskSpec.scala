@@ -62,6 +62,19 @@ object VerifyTaskSpec extends HistosSpec:
         Projects.withoutVerify(VerifyCheck.values*)(api).map(_.verifyChecks) == Right(Nil),
       )
     },
+    test("the Together full-suite tail covers stock compile and test jobs while keeping contributed affected needs") {
+      val test     = VerifyTask.InProcess(JobName("test"), VerifyRun.Tests(TestSelection()))
+      val task     = TaskJob(JobName("report"), TaskName("pack"), needs = List(JobName("affected")))
+      val together = Projects.scalafmt.verify(test).projectTasksIn(TaskProjection.Together)
+      val stock    = together(api)
+      val plugin   = together(Uses(List(registered(task).plugin)), api)
+      val kept     = Set(JobName("verify"), JobName("dependency-snapshot"))
+      assertTrue(
+        stock.flatMap(ProjectTaskPlan(_)).exists(_.tasks.map(_.id.value) == List("supply-chain", "workflow", "test")),
+        stock.map(JobCheck.generated) == Right(kept),
+        plugin.map(JobCheck.generated) == Right(kept + JobName("affected")),
+      )
+    },
     test("verify appends a task and does not add a publish job") {
       val task  = VerifyTask(JobName("client"), host, ClientLink.Native)
       val built = Projects.verify(task)(api)

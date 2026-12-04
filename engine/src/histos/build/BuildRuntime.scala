@@ -16,17 +16,22 @@ import zio.stream.ZStream
 final class BuildRuntime private (
     execution: BuildExecution[BuildRuntime.Env, ExecutionError],
     services: ZEnvironment[BuildRuntime.Env],
+    prepared: ExecutionProducts,
 ):
   def ensure(request: ExecutionRequest): ZIO[Scope, ExecutionError, ExecutionProducts] =
-    execution.ensure(request).provideSomeEnvironment[Scope](scope => services ++ scope)
+    execution.ensure(request, prepared).provideSomeEnvironment[Scope](scope => services ++ scope)
+
+  private[histos] def prepare(request: ExecutionRequest): ZIO[Scope, ExecutionError, BuildRuntime] =
+    ensure(request).map(products => new BuildRuntime(execution, services, products))
 
   private[histos] def compileTask(
       request: ExecutionRequest,
       stage: CompilationStage,
       imported: List[StageProduct],
   ): ZIO[Scope, ExecutionError, StageProduct] =
+    val initial = if imported.isEmpty then prepared else ExecutionProducts.compiled(imported)
     execution
-      .ensure(request, ExecutionProducts.compiled(imported))
+      .ensure(request, initial)
       .provideSomeEnvironment[Scope](scope => services ++ scope)
       .flatMap(products => ZIO.fromEither(products.require(stage)))
 
@@ -36,7 +41,7 @@ final class BuildRuntime private (
         lock  <- services.get[ResolutionService].current
         tools <- LockedTools.make(lock, asked.graph, services.get[ResolutionService]).provideEnvironment(services)
       yield ModuleTest
-        .sessionWith(execution, asked)
+        .sessionWith(execution, asked, prepared)
         .provideEnvironment(services.add(tools))
         .mapError(TestFailures(_))
 end BuildRuntime
@@ -159,5 +164,5 @@ object BuildRuntime:
               .mapError(ExecutionError.Link(_))
           yield linked,
       )
-    yield new BuildRuntime(new BuildExecution(leaves, scheduler.get[Histos]), services)
+    yield new BuildRuntime(new BuildExecution(leaves, scheduler.get[Histos]), services, ExecutionProducts.empty)
 end BuildRuntime

@@ -129,6 +129,9 @@ jobs:
           fetch-tags: "true"
       - run: git remote set-head origin --auto
       - uses: early-effect/histos/.github/actions/setup@ee798dd8add59d1beee12d992519084758b6d5c4 # ee798dd8add59d1beee12d992519084758b6d5c4
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        with:
+          node-version: "25"
       - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         id: llvm
         with:
@@ -152,6 +155,75 @@ jobs:
           else
             echo "LD_LIBRARY_PATH=$dir/lib" >> "$GITHUB_ENV"
           fi
+      - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        id: playwright
+        with:
+          path: |
+            ~/.cache/chekhov/playwright/1.62.1
+            ~/.cache/ms-playwright
+          key: "playwright-1.62.1-${{ runner.os }}-${{ runner.arch }}"
+      - run: |
+          dir="$HOME/.cache/chekhov/playwright/1.62.1"
+          if [ "${{ steps.playwright.outputs.cache-hit }}" != "true" ]; then
+            mkdir -p "$dir"
+            npm install --prefix "$dir" --no-fund --no-audit --no-progress playwright@1.62.1
+            node "$dir/node_modules/playwright/cli.js" install firefox
+          fi
+          test -d "$dir/node_modules/playwright"
+          
+          apt=$(mktemp -d)
+          trap 'rm -rf "$apt"' EXIT
+          sudo_path=$(command -v sudo)
+          sourceparts=
+          # Playwright elevates only apt. Match its request without executing its shell text as root.
+          cat > "$apt/sudo" <<'SUDO'
+          #!/bin/bash
+          prefix='apt-get update&& apt-get install -y --no-install-recommends '
+          package='[a-z0-9]([a-z0-9.+-]*[a-z0-9])?'
+          if [[ $# != 4 || $1 != -- || $2 != sh || $3 != -c || $4 != "$prefix"* ]]; then
+            echo 'Unexpected Playwright sudo request' >&2
+            exit 1
+          fi
+          names=${4#"$prefix"}
+          if [[ ! $names =~ ^$package(\ $package)*$ ]]; then
+            echo 'Unexpected Playwright apt package list' >&2
+            exit 1
+          fi
+          IFS=' ' read -r -a packages <<< "$names"
+          exec "$HISTOS_PLAYWRIGHT_SUDO" -n -- /usr/bin/timeout --kill-after=5s 180s /bin/bash -c '
+            opts=(-o Acquire::Retries=1 -o Acquire::http::Timeout=10 -o Acquire::https::Timeout=10
+                  -o APT::Update::Error-Mode=any)
+            if [[ -n $1 ]]; then opts+=(-o "Dir::Etc::sourceparts=$1"); fi
+            shift
+            apt-get "${opts[@]}" update && apt-get "${opts[@]}" install -y --no-install-recommends "$@"
+          ' histos-playwright "$HISTOS_PLAYWRIGHT_SOURCEPARTS" "${packages[@]}"
+          SUDO
+          chmod +x "$apt/sudo"
+          install_deps() {
+            PATH="$apt:$PATH" HISTOS_PLAYWRIGHT_SUDO="$sudo_path" HISTOS_PLAYWRIGHT_SOURCEPARTS="$sourceparts" \
+              node "$dir/node_modules/playwright/cli.js" install-deps firefox
+          }
+          if install_deps; then
+            exit 0
+          else
+            status=$?
+          fi
+          
+          # Bypass the runner's mirror list without editing the installed sources or their signing keys.
+          sourceparts="$apt/sources.list.d"
+          cp -R /etc/apt/sources.list.d "$sourceparts"
+          cp "$sourceparts/ubuntu.sources" "$apt/ubuntu.sources"
+          for mirror in azure.archive.ubuntu.com archive.ubuntu.com; do
+            echo "Playwright dependency install exited $status; retrying with https://$mirror/ubuntu" >&2
+            sed -E "/^URIs:/ s#(mirror\+file:/etc/apt/apt-mirrors\.txt|https?://(azure\.archive|archive|security)\.ubuntu\.com/ubuntu/?)([[:space:]]|$)#https://$mirror/ubuntu/\3#g" \
+              "$apt/ubuntu.sources" > "$apt/sources.list.d/ubuntu.sources"
+            if install_deps; then
+              exit 0
+            else
+              status=$?
+            fi
+          done
+          exit "$status"
       - uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         id: store
         with:

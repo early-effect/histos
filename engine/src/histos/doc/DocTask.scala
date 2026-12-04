@@ -26,14 +26,15 @@ object DocTask:
       machine: Machine,
       plugins: PluginRuntime,
   ): ZIO[Resolve & ContentStore & ResolutionService, TaskError, TaskResult] =
-    check(graph, repo, machine, plugins).as(TaskResult.Doc)
+    fromRepo(graph, repo, machine, plugins, None)
 
-  private def check(
+  private[histos] def fromRepo(
       graph: ProjectGraph,
       repo: Path,
       machine: Machine,
       plugins: PluginRuntime,
-  ): ZIO[Resolve & ContentStore & ResolutionService, TaskError, Unit] =
+      prepared: Option[BuildRuntime],
+  ): ZIO[Resolve & ContentStore & ResolutionService, TaskError, TaskResult] =
     val names  = graph.catalog.ships.flatMap(_.members.toList).distinct
     val stages = graph.projects
       .collect { case module: Module if names.contains(module.name) => module }
@@ -43,17 +44,18 @@ object DocTask:
           platform <- module.platforms.all
         yield module -> CompilationStage(Cell(module.name, version, platform), SourceSet.Main)
       )
-    if stages.isEmpty then ZIO.unit
-    else
+    val work = ZIO.whenDiscard(stages.nonEmpty):
       ZIO.scoped:
         for
           process <- CacheConfig.processEnv
           remote  <- CacheConfig.open(process).mapError(error => refused(error.message))
           jdk     <- GraphCompile.jdk(machine).mapError(error => refused(error.message))
           lock    <- ZIO.serviceWithZIO[ResolutionService](_.current)
-          runtime <- BuildRuntime
-            .open(Some(plugins), parallelism = Parallelism.of(graph.parallelism))
-            .provideSomeLayer(ZLayer.succeed(remote))
+          runtime <- prepared.fold(
+            BuildRuntime
+              .open(Some(plugins), parallelism = Parallelism.of(graph.parallelism))
+              .provideSomeLayer(ZLayer.succeed(remote))
+          )(ZIO.succeed(_))
           products <- runtime
             .ensure(
               ExecutionRequest(
@@ -76,6 +78,7 @@ object DocTask:
             case Some(lines) => ZIO.fail(TaskError.Doc(lines))
             case None        => ZIO.unit
         yield ()
+    work.as(TaskResult.Doc)
 
   private def one(repo: Path, module: Module, product: StageProduct): ZIO[LockedTools, TaskError, Option[String]] =
     val cell   = product.compiled

@@ -1,6 +1,6 @@
 import dev.earlyeffect.specular.{Site, SiteCi, Specular}
 import histos.*
-import histos.plugin.{BuildServices, NoteKey, NoteText, PluginId, SecretName, Site as _, SitePublish}
+import histos.plugin.{BuildServices, JobName, NoteKey, NoteText, PluginId, SecretName, Site as _, SitePublish}
 import histos.doctor.DoctorPlacement
 import histos.supply.{PrAuthor, SupplyChain, UpdatePolicy}
 import zio.*
@@ -191,6 +191,8 @@ object build extends HistosBuild:
       .coverageExcludes(CoverageExcludes(classlikes = List(".*Macro.*")))
       .scalafmt
       .docCheck
+      .verify(VerifyTask.InProcess(JobName("test"), VerifyRun.Tests(TestSelection())))
+      .projectTasksIn(TaskProjection.Together)
       .resolvers(
         Resolver.Maven(RepositoryUrl("https://central.sonatype.com/repository/maven-snapshots/")),
         Resolver.Central,

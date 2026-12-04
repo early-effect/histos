@@ -25,7 +25,7 @@ import histos.build.{
 import histos.cache.ContentStore
 import histos.jdk.Sha256
 import histos.native.NativeOrigin
-import histos.schedule.RemoteCache
+import histos.schedule.{CacheConfig, RemoteCache}
 import histos.client.CallerFacts
 import histos.jdk.Machine
 import histos.load.{LoadedBuild, Loader}
@@ -65,7 +65,10 @@ private[cli] object Verify:
             machine    <- ZIO.service[Machine]
             resolution <- ResolutionService.open(repo, loaded.graph).either
             initial    <- imports(repo, plan, selected)
-            run = new Run(repo, loaded, machine, resolution)
+            prepared   <- ZIO.foreach(Option.when(plan.foldsSuite(loaded.graph))(()))(_ =>
+              prepare(repo, loaded, machine, resolution)
+            )
+            run = new Run(repo, loaded, machine, resolution, prepared)
             compile  <- run.compiler.memoize
             outcomes <- CompileMemo.provide(
               Compilers.provide(Parallelism.of(loaded.graph.parallelism).cpu)(
@@ -79,6 +82,39 @@ private[cli] object Verify:
             _ <- ZIO.whenDiscard(ok)(exports(repo, plan, selected, outcomes))
           yield Completed(if ok then CliExit.Success else CliExit.Failed, "", "", Playback.Heard)
     yield result).catchAll(error => ZIO.succeed(failed(error)))
+
+  private def prepare(
+      repo: Path,
+      loaded: LoadedBuild,
+      machine: Machine,
+      resolution: Either[ResolveError, ResolutionService],
+  ): ZIO[Local, String, BuildRuntime] =
+    val graph = loaded.graph
+    for
+      _       <- zio.Console.printLine("verify: compiling main and test classes").ignore
+      service <- ZIO.fromEither(resolution).mapError(_.message)
+      jdk     <- GraphCompile.jdk(machine).mapError(_.message)
+      roots   <- ZIO
+        .fromEither(
+          BuildRuntime.compileRoots(
+            graph,
+            Nil,
+            histos.PlatformSelection.All,
+            sources = histos.CompileExtent.MainAndTest,
+          )
+        )
+        .mapError(_.message)
+      lock    <- service.current
+      process <- CacheConfig.processEnv
+      remote  <- CacheConfig.open(process).mapError(_.message)
+      runtime <- BuildRuntime
+        .open(Some(loaded.plugins), parallelism = Parallelism.of(graph.parallelism))
+        .provideSomeLayer[Local](ZLayer.succeed(service) ++ ZLayer.succeed(remote))
+      session = CompileSession(repo, graph, jdk, NativeOrigin.read(machine.env), lock)
+      ready <- runtime
+        .prepare(ExecutionRequest(session, roots, reportCompile))
+        .mapError(error => histos.testrun.TestFailures(error).message)
+    yield ready
 
   private[cli] enum Outcome:
     case Passed(product: Option[StageProduct])
@@ -190,6 +226,7 @@ private[cli] object Verify:
       loaded: LoadedBuild,
       machine: Machine,
       resolution: Either[ResolveError, ResolutionService],
+      prepared: Option[BuildRuntime],
   )(using appearance: Appearance):
     private val graph: ProjectGraph = loaded.graph
 
@@ -205,9 +242,11 @@ private[cli] object Verify:
         service <- ZIO.fromEither(resolution).mapError(_.message)
         jdk     <- GraphCompile.jdk(machine).mapError(_.message)
         lock    <- service.current
-        runtime <- BuildRuntime
-          .open(Some(loaded.plugins), parallelism = Parallelism.of(graph.parallelism))
-          .provideSomeLayer[Local](ZLayer.succeed(service) ++ RemoteCache.off)
+        runtime <- prepared.fold(
+          BuildRuntime
+            .open(Some(loaded.plugins), parallelism = Parallelism.of(graph.parallelism))
+            .provideSomeLayer[Local](ZLayer.succeed(service) ++ RemoteCache.off)
+        )(ZIO.succeed(_))
       yield (runtime, CompileSession(repo, graph, jdk, NativeOrigin.read(machine.env), lock))
 
     def execute(
@@ -231,11 +270,6 @@ private[cli] object Verify:
         yield (passed(s"compiled ${cell.module.value} ${cell.version.value} ${cell.platform.token}"), Some(product)))
           .catchAll(error => ZIO.succeed(failed(error) -> None))
 
-    private def reportCompile(event: CompileFeed): UIO[Unit] = event match
-      case CompileFeed.Diagnostic(_, _, _, problem) =>
-        zio.Console.printLineError(histos.cli.Lines.located(problem)).ignore
-      case _ => ZIO.unit
-
     def custom(run: VerifyRun): URIO[Needs, Completed] = run match
       case VerifyRun.BuiltIn(name)         => task(name.value)
       case VerifyRun.Plugin(id)            => task(id.render)
@@ -245,7 +279,19 @@ private[cli] object Verify:
           withJdk(jdk =>
             Cli.recorded(
               repo,
-              Calls.test(repo, graph, selection, Nil, TestMode.Run, TestFilter.empty, jdk, machine, _, loaded.plugins),
+              Calls.testPrepared(
+                repo,
+                graph,
+                selection,
+                Nil,
+                TestMode.Run,
+                TestFilter.empty,
+                jdk,
+                machine,
+                _,
+                loaded.plugins,
+                prepared,
+              ),
             )
           ).provideSomeLayer(ZLayer.succeed(service))
 
@@ -258,7 +304,19 @@ private[cli] object Verify:
             .flatMap: caller =>
               Cli.recorded(
                 repo,
-                say => Calls.task(repo, graph, loaded.plugins, machine, id, args, say, Some(caller.context)),
+                say =>
+                  Calls.taskPrepared(
+                    repo,
+                    graph,
+                    loaded.plugins,
+                    machine,
+                    id,
+                    args,
+                    say,
+                    Some(caller.context),
+                    histos.plugin.PluginEvents.closedInvocation,
+                    prepared,
+                  ),
               )
         run.provideSomeLayer(ZLayer.succeed(service))
 
@@ -273,7 +331,7 @@ private[cli] object Verify:
               .flatMap: scope =>
                 Cli.recorded(
                   repo,
-                  Calls.publishCheck(
+                  Calls.publishCheckPrepared(
                     repo,
                     graph,
                     machine,
@@ -283,6 +341,7 @@ private[cli] object Verify:
                     _,
                     loaded.plugins.launcher,
                     Some(loaded.plugins),
+                    prepared,
                   ),
                 )
 
@@ -321,6 +380,11 @@ private[cli] object Verify:
     private def withJdk[R](use: histos.jdk.JdkRuntime => URIO[R, Completed]): URIO[R, Completed] =
       GraphCompile.jdk(machine).foldZIO(error => ZIO.succeed(failed(error.message)), use)
   end Run
+
+  private def reportCompile(event: CompileFeed): UIO[Unit] = event match
+    case CompileFeed.Diagnostic(_, _, _, problem) =>
+      zio.Console.printLineError(histos.cli.Lines.located(problem)).ignore
+    case _ => ZIO.unit
 
   private def failed(text: String): Completed = Completed(CliExit.Failed, "", text, Playback.Held)
 

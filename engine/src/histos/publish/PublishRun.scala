@@ -30,10 +30,25 @@ object PublishRun:
       note: String => UIO[Unit],
       plugins: Option[histos.load.PluginRuntime] = None,
   ): ZIO[histos.resolve.Resolve & histos.cache.ContentStore, LocalPublishError, Report] =
+    checkPrepared(repo, graph, tokens, jdk, env, api, scope, report, note, plugins, None)
+
+  private[histos] def checkPrepared(
+      repo: Path,
+      graph: ProjectGraph,
+      tokens: List[String],
+      jdk: JdkRuntime,
+      env: Map[String, String],
+      api: ApiDigest,
+      scope: ProofScope,
+      report: CompileFeed => UIO[Unit],
+      note: String => UIO[Unit],
+      plugins: Option[histos.load.PluginRuntime],
+      prepared: Option[histos.build.BuildRuntime],
+  ): ZIO[histos.resolve.Resolve & histos.cache.ContentStore, LocalPublishError, Report] =
     ZIO.scoped:
       for
         names  <- ZIO.fromEither(PublishSelect.resolve(graph, tokens)).tapError(error => note(error.message))
-        staged <- stage(repo, graph, names, jdk, env, PublishWrite.Check, api, report, note, plugins, scope)
+        staged <- stage(repo, graph, names, jdk, env, PublishWrite.Check, api, report, note, plugins, scope, prepared)
       yield Report(show(staged, Nil))
 
   def local(
@@ -292,12 +307,13 @@ object PublishRun:
       note: String => UIO[Unit],
       plugins: Option[histos.load.PluginRuntime],
       scope: ProofScope,
+      prepared: Option[histos.build.BuildRuntime] = None,
   ): ZIO[histos.resolve.Resolve & histos.cache.ContentStore & Scope, LocalPublishError, StagedTree] =
     for
       _      <- ZIO.foreachDiscard(names)(name => note(s"building ${shown(name)}"))
       root   <- Workspace.work("histos-stage").mapError(_ => LocalPublishError.Io("histos-stage"))
       output <- LocalPublish
-        .run(repo, graph, names, jdk, env, write, api, report, plugins, scope)
+        .runPrepared(repo, graph, names, jdk, env, write, api, report, plugins, scope, prepared)
         .mapError {
           case error: LocalPublishError          => error
           case error: histos.zinc.StageRootError => LocalPublishError.Scoped(histos.testrun.TestFailures.root(error))

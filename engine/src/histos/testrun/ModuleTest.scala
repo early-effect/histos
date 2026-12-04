@@ -94,7 +94,11 @@ object ModuleTest:
         .mapError(TestFailures(_))
 
   /** Shared executor keeps generated read leases alive through every requested child. */
-  private[histos] def sessionWith[R, E](execution: BuildExecution[R, E], asked: TestRun): ZStream[
+  private[histos] def sessionWith[R, E](
+      execution: BuildExecution[R, E],
+      asked: TestRun,
+      prepared: ExecutionProducts = ExecutionProducts.empty,
+  ): ZStream[
     R & RunEnv & ResolutionService,
     E | Error,
     SessionFeed,
@@ -111,7 +115,7 @@ object ModuleTest:
           feed => queue.offer(Take.single(SessionFeed.Compile(feed))).unit,
         )
         work = execution
-          .ensure(request)
+          .ensure(request, prepared)
           .flatMap: products =>
             execute(asked, plan, products).runForeach(feed => queue.offer(Take.single(SessionFeed.Test(feed))).unit)
         _ <- work

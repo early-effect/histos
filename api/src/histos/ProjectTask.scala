@@ -73,7 +73,17 @@ private[histos] final case class ProjectTaskPlan(
   def separateJobs: List[JobName]                  = if together then Nil else jobs.map(_.name)
   def byId(id: ProjectTaskId): Option[PlannedTask] = tasks.find(_.id.key == id.key)
 
+  def foldsSuite(graph: ProjectGraph): Boolean =
+    val modules = graph.projects.collect { case module: Module => module }
+    graph.taskProjection.contains(TaskProjection.Together) && graph.splits.axes.isEmpty &&
+    graph.promote == Promote.Rebuild &&
+    modules.nonEmpty && modules.forall(_.lane == TestLane.Suite) &&
+    tasks.lastOption.exists(_.action == PlannedAction.Declared(ProjectAction.Check(VerifyRun.Tests(TestSelection()))))
+end ProjectTaskPlan
+
 private[histos] object ProjectTaskPlan:
+  def foldsSuite(graph: ProjectGraph): Boolean = apply(graph).exists(_.foldsSuite(graph))
+
   private val Verify       = JobName("verify")
   private val DefaultGroup = JobName("verify-checks")
 
