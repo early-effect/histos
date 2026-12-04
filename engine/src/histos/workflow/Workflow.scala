@@ -1,5 +1,6 @@
 package histos.workflow
 
+import histos.build.{ProjectTaskBuild, BuildDag, BuildNode}
 import histos.doctor.Suggest
 import histos.plugin.{CiExtra, CiHeader}
 import histos.publish.DistLayout
@@ -22,8 +23,12 @@ import histos.{
   NodeFloor,
   Platform,
   PluginGraphFault,
+  PlannedAction,
+  ProjectAction,
   ProjectGraph,
   ProjectName,
+  ProjectTaskJob,
+  ProjectTaskPlan,
   Publishing,
   Resolution,
   RunnerTools,
@@ -230,25 +235,35 @@ object Workflow:
       RenderingShip
   ): Either[CiError | BuildError | histos.testrun.TestSelectionError, (String, List[RenderedWorkflow])] =
     for
-      _       <- axes(graph)
-      _       <- limits(graph)
-      _       <- llvmPinned(graph)
-      planned <- JobYaml.render(graph, branch.name)
-      _       <- linkedVerifyTasks(graph)
-      jobs    <- plan(graph, CiEvent.Other)
-      verify  <- graph.verify
-        .foldLeft[Either[histos.testrun.TestSelectionError, List[
-          (histos.Verification, Option[histos.testrun.TestCellPlan])
-        ]]](
-          Right(Nil)
-        ): (acc, task) =>
+      _        <- axes(graph)
+      _        <- limits(graph)
+      _        <- llvmPinned(graph)
+      taskPlan <- ProjectTaskPlan(graph)
+      _        <- ProjectTaskBuild.validate(graph, taskPlan)
+      planned  <- JobYaml.render(graph, branch.name)
+      _        <- linkedVerifyTasks(graph)
+      jobs     <- plan(graph, CiEvent.Other)
+      verify   <- taskPlan.jobs.foldLeft[Either[histos.testrun.TestSelectionError, List[String]]](Right(Nil)) {
+        (acc, job) =>
           for
             previous <- acc
-            cells    <- task.run match
-              case VerifyRun.Tests(selection) => histos.testrun.TestCells.plan(graph, selection).map(Some(_))
-              case VerifyRun.BuiltIn(_) | VerifyRun.Plugin(_) | VerifyRun.PluginBeforeTests(_) => Right(None)
-          yield previous :+ (task, cells)
-    yield (document(graph, jobs, planned, branch.name, lock, verify), planned.files)
+            stages   <- verifyTestStages(graph, job)
+          yield previous :+ verifyJob(graph, taskPlan, job, stages, lock)
+      }
+    yield (document(graph, jobs, planned, branch.name, lock, verify ++ aggregateVerify(taskPlan)), planned.files)
+
+  private def verifyTestStages(
+      graph: ProjectGraph,
+      job: ProjectTaskJob,
+  ): Either[histos.testrun.TestSelectionError, List[histos.CompilationStage]] =
+    val tests = job.tasks.collect {
+      case histos.PlannedTask(_, PlannedAction.Declared(ProjectAction.Check(VerifyRun.Tests(selection))), _, _, _) =>
+        selection
+    }
+    tests.foldLeft[Either[histos.testrun.TestSelectionError, List[histos.CompilationStage]]](Right(Nil)) {
+      (acc, test) =>
+        acc.flatMap(stages => histos.testrun.TestCells.plan(graph, test).map(plan => stages ++ plan.compileStageRoots))
+    }
 
   /** Service-backed tasks attach after the build declares its graph. */
   private def linkedVerifyTasks(graph: ProjectGraph): Either[BuildError, Unit] =
@@ -372,7 +387,7 @@ object Workflow:
       planned: JobYaml.Rendered,
       branch: String,
       lock: NpmLock,
-      verification: List[(histos.Verification, Option[histos.testrun.TestCellPlan])],
+      verification: List[String],
   )(using RenderingShip): String =
     val modules = graph.projects.collect { case module: Module => module }
     val test    = jobs match
@@ -384,14 +399,10 @@ object Workflow:
     val format = graph.formatting match
       case Formatting.Off         => Nil
       case Formatting.Scalafmt(_) => List(formatJob(graph))
-    val compile     = if compiles(graph) then List(compileJob(graph)) else Nil
-    val seed        = if modules.nonEmpty then List(cacheSeed(jobs, graph)) else Nil
-    val verify      = verification.collect { case (task: VerifyTask, cells) => verifyJob(graph, task, cells) }
-    val inlineCells = verification.collect { case (_: VerifyTask.InProcess, Some(cells)) => cells }
-    val body        =
-      format ++ List(affectedJob(graph)) ++ compile ++ List(
-        verifyJob(graph, inlineCells, lock)
-      ) ++ test ++ coverage ++ verify ++
+    val compile = if compiles(graph) then List(compileJob(graph)) else Nil
+    val seed    = if modules.nonEmpty then List(cacheSeed(jobs, graph)) else Nil
+    val body    =
+      format ++ List(affectedJob(graph)) ++ compile ++ verification ++ test ++ coverage ++
         planned.ci ++ seed ++ SupplyYaml.snapshot(graph).toList
     (header(planned.header, graph, branch) ++ body).mkString("\n") + "\n"
 
@@ -1341,25 +1352,43 @@ object Workflow:
 
   private[workflow] def onDefaultPush: String = OnDefaultPush
 
-  private def verifyTools(graph: ProjectGraph, cells: List[histos.testrun.TestCellPlan], lock: NpmLock): List[String] =
-    val doc = graph.verifyChecks.exists {
-      case histos.VerifyCheck.Scaladoc                      => true
-      case VerifyTask.InProcess(_, VerifyRun.BuiltIn(name)) => name.value == histos.task.TaskId.Doc.value
-      case _                                                => false
-    }
+  private def verifyTools(
+      graph: ProjectGraph,
+      job: ProjectTaskJob,
+      testStages: List[histos.CompilationStage],
+      lock: NpmLock,
+  ): List[String] =
+    val doc = job.tasks.exists(_.action match
+      case PlannedAction.Stock(histos.VerifyCheck.Scaladoc)                     => true
+      case PlannedAction.Declared(ProjectAction.Check(VerifyRun.BuiltIn(name))) =>
+        name.value == histos.task.TaskId.Doc.value
+      case _ => false)
     val published = graph.catalog.ships.flatMap(_.members.toList).toSet
     val docStages = for
       case module: Module <- graph.projects if doc && published.contains(module.name)
       version  <- module.versions.all
       platform <- module.platforms.all
     yield histos.CompilationStage(histos.Cell(module.name, version, platform), histos.plugin.SourceSet.Main)
-    val testStages = cells.flatMap(_.compileStageRoots)
+    val compileStages = job.tasks
+      .flatMap(ProjectTaskBuild.compileOf)
+      .flatMap: stage =>
+        BuildDag
+          .plan(graph, List(BuildNode.Compile(stage)))
+          .toOption
+          .toList
+          .flatMap(_.nodes.collect { case BuildNode.Compile(cell) =>
+            cell
+          })
+    val need   = toolNeed(graph, docStages ++ testStages ++ compileStages, graph.runnerTools)
+    val client = if job.tasks.exists(_.link == ClientLink.Native) && !need.llvm then
+      llvmStep(graph.runnerTools.llvm, MatrixScope.Whole)
+    else Nil
     toolSteps(
       graph.runnerTools,
-      toolNeed(graph, docStages ++ testStages, graph.runnerTools),
+      need,
       MatrixScope.Whole,
       npmForStages(testStages, graph, lock, MatrixScope.Whole),
-    )
+    ) ++ client
 
   /** Beside the suite. It does not wait for the suite. A floor on the ask is a flag. Excludes recorded on the build are
     * flags too. No floor does not fail on a rate.
@@ -1460,12 +1489,17 @@ object Workflow:
       "./histos compile --tests",
     ) ++ storeSave).mkString("\n")
 
-  private def verifyJob(graph: ProjectGraph, cells: List[histos.testrun.TestCellPlan], lock: NpmLock)(using
-      RenderingShip
-  ): String =
-    val checks  = graph.verifyChecks
-    val supply  = checks.contains(histos.VerifyCheck.SupplyChain)
-    val semver  = checks.contains(histos.VerifyCheck.SemverCheck)
+  private def verifyJob(
+      graph: ProjectGraph,
+      plan: ProjectTaskPlan,
+      job: ProjectTaskJob,
+      testStages: List[histos.CompilationStage],
+      lock: NpmLock,
+  )(using RenderingShip): String =
+    val supply  = job.tasks.exists(_.action == PlannedAction.Stock(histos.VerifyCheck.SupplyChain))
+    val semver  = job.tasks.exists(_.action == PlannedAction.Stock(histos.VerifyCheck.SemverCheck))
+    val exports = plan.transfers.filter(_.from == job.name)
+    val imports = plan.transfers.filter(_.to.contains(job.name))
     val actions = if semver then List("      actions: read") else Nil
     val issues  = if supply then SupplyYaml.verifyPermissions(graph) else Nil
     val store   = if compiles(graph) then storeRestore else Nil
@@ -1474,16 +1508,41 @@ object Workflow:
     val env = (if supply then SupplyYaml.verifyEnv(graph.supply.updates.author)
                else if semver then List(SupplyYaml.jobTokenEnv)
                else Nil) ++
-      (if semver then List(prBaseEnv) else Nil)
-    (List("  verify:") ++ afterCompile(graph) ++ verifyIf ++ List(s"    runs-on: $Runner") ++ jobLimit(graph) ++ List(
-      "    permissions:",
-      "      contents: read",
-    ) ++ actions ++ issues ++ List(
-      "    steps:"
-    ) ++ fullGitCheckout() ++ CiInstall.originHead ++ CiInstall
-      .steps(graph) ++ verifyTools(graph, cells, lock) ++ store ++
-      prepare ++ List("      - run: ./histos verify") ++
-      (if env.nonEmpty then "        env:" :: env else Nil)).mkString("\n")
+      (if semver then List(prBaseEnv) else Nil) ++ HandoffYaml.environment(imports)
+    val cli   = if plan.together then "./histos verify" else s"./histos verify --job ${job.name.value}"
+    val needs = afterAffected((compileGate(graph) ++ job.needs.map(_.value)).distinct)
+    (List(s"  ${job.name.value}:") ++ needs ++ verifyIf ++ List(s"    runs-on: $Runner") ++ jobLimit(graph) ++
+      HandoffYaml.outputs(exports) ++ List(
+        "    permissions:",
+        "      contents: read",
+      ) ++ actions ++ issues ++ List("    steps:") ++ fullGitCheckout() ++ CiInstall.originHead ++ CiInstall
+        .steps(graph) ++ verifyTools(graph, job, testStages, lock) ++ store ++ prepare ++ imports.flatMap(
+        HandoffYaml.download
+      ) ++
+      List(s"      - run: $cli") ++ HandoffYaml.step(exports) ++
+      (if env.nonEmpty then "        env:" :: env else Nil) ++ exports.flatMap(HandoffYaml.upload)).mkString("\n")
+
+  private def aggregateVerify(plan: ProjectTaskPlan): List[String] =
+    if plan.together then Nil
+    else
+      val jobs         = plan.separateJobs.map(_.value).mkString(", ")
+      val condition    = s"always() && ($OnVerify)"
+      val unsuccessful =
+        List("failure", "cancelled", "skipped").map(result => s"contains(needs.*.result, '$result')").mkString(" || ")
+      List(
+        List(
+          "  verify:",
+          s"    needs: [$jobs]",
+          s"    if: ${quote(condition)}",
+          s"    runs-on: $Runner",
+          "    permissions: {}",
+          "    steps:",
+          "      - name: Require every projected verification job",
+          "        run: test \"$HISTOS_VERIFY_FAILED\" = false",
+          "        env:",
+          s"          HISTOS_VERIFY_FAILED: $${{ $unsuccessful }}",
+        ).mkString("\n")
+      )
 
   def requiredJobs(graph: ProjectGraph): List[String] =
     val suite = if graph.projects.exists:
@@ -1500,7 +1559,7 @@ object Workflow:
     val compiled = if compiles(graph) then List(compileJobName) else Nil
     List(
       "affected"
-    ) ++ compiled ++ List("verify") ++ suite ++ format ++ coverage ++ graph.verifyJobs.map(_.name.value)
+    ) ++ compiled ++ List("verify") ++ suite ++ format ++ coverage
 
   /** `affected` installs the toolchain. Every later job in this workflow waits for that install. */
   private def afterAffected(extra: List[String]): List[String] =
@@ -1514,8 +1573,7 @@ object Workflow:
     afterAffected(compileGate(graph))
 
   private def testPrerequisites(graph: ProjectGraph): List[String] =
-    val plugin = graph.verifyJobs.collect { case VerifyTask(name, VerifyRun.PluginBeforeTests(_), _) => name.value }
-    afterAffected(compileGate(graph) ++ List("verify") ++ plugin)
+    afterAffected(compileGate(graph) ++ List("verify"))
 
   /** Format, then compile. Empty when this graph has neither. */
   private[workflow] def compileGate(graph: ProjectGraph): List[String] =
@@ -1533,43 +1591,6 @@ object Workflow:
     graph.projects.exists:
       case _: Module    => true
       case _: Aggregate => false
-
-  private def verifyJob(graph: ProjectGraph, task: VerifyTask, cells: Option[histos.testrun.TestCellPlan])(using
-      RenderingShip
-  ): String =
-    val needs = task.run match
-      case VerifyRun.Tests(_)                                                          => testPrerequisites(graph)
-      case VerifyRun.BuiltIn(_) | VerifyRun.Plugin(_) | VerifyRun.PluginBeforeTests(_) => afterAffected(Nil)
-    val lines = List(
-      s"  ${task.name.value}:"
-    ) ++ verifyIf ++ needs ++ List(
-      s"    runs-on: $Runner"
-    ) ++ jobLimit(graph) ++ List(
-      "    permissions:",
-      "      actions: read",
-      "      contents: read",
-      "    steps:",
-      s"      - uses: $Checkout",
-    ) ++ verifySteps(graph, task, cells)
-    lines.mkString("\n")
-
-  /** Native puts clang on `PATH` before `toolchain install --client`. Skip does not add LLVM: a verify task names no
-    * other tool.
-    */
-  private def verifySteps(graph: ProjectGraph, task: VerifyTask, cells: Option[histos.testrun.TestCellPlan])(using
-      RenderingShip
-  ): List[String] =
-    val need     = toolNeed(graph, cells.toList.flatMap(_.compileStageRoots), graph.runnerTools)
-    val selected = steps(graph.runnerTools, graph.resolution, need, MatrixScope.Whole, NpmInstall.Off)
-    val clang    = task.link match
-      case ClientLink.Native if !need.llvm     => llvmStep(graph.runnerTools.llvm, MatrixScope.Whole)
-      case ClientLink.Native | ClientLink.Skip => Nil
-    val command = task.run match
-      case VerifyRun.Tests(selection) => shellArgv(selectionArgv(selection))
-      case VerifyRun.BuiltIn(_) | VerifyRun.Plugin(_) | VerifyRun.PluginBeforeTests(_) =>
-        s"./histos run ${task.run.command}"
-    val run = List(s"      - run: ${quote(command)}")
-    CiInstall.steps(graph) ++ selected ++ clang ++ run
 
   private def script(body: String): List[String] =
     List("      - run: |") ++ body.linesIterator.map(line => "          " + line).toList

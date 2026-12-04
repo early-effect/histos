@@ -20,6 +20,16 @@ final class BuildRuntime private (
   def ensure(request: ExecutionRequest): ZIO[Scope, ExecutionError, ExecutionProducts] =
     execution.ensure(request).provideSomeEnvironment[Scope](scope => services ++ scope)
 
+  private[histos] def compileTask(
+      request: ExecutionRequest,
+      stage: CompilationStage,
+      imported: List[StageProduct],
+  ): ZIO[Scope, ExecutionError, StageProduct] =
+    execution
+      .ensure(request, ExecutionProducts.compiled(imported))
+      .provideSomeEnvironment[Scope](scope => services ++ scope)
+      .flatMap(products => ZIO.fromEither(products.require(stage)))
+
   def tests(asked: TestRun): ZStream[Any, ModuleTestError, SessionFeed] =
     ZStream.unwrap:
       for

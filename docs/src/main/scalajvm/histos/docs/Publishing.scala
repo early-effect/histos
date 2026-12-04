@@ -132,7 +132,13 @@ Job preflight is product-independent: it checks prerequisites before compilation
 The `semver-check` in `histos verify` runs the same proof as `histos publish check`
 when the catalog contains a ship and the build retains that check. Preflight
 does not compile the world and then ask doctor to read classfiles. Missing or incomplete
-evidence fails the check.
+evidence fails the check. With split or mixed CI, the `verify` aggregate includes
+that proof and waits for every projected job. Use the aggregate check as the
+publishing prerequisite rather than relying on any one projected job.
+
+Project-task artifacts hand off declared products within one Actions run. Publishing
+still uses the ship catalog and its own compatibility and publication checks; it does
+not use workflow handoff artifacts as release inputs.
 
 `publish check` compiles only the selected closure, because it writes nothing. `publish
 local`, `publish snapshots`, and `publish release` still compile and write what they

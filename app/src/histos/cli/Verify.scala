@@ -1,7 +1,31 @@
 package histos.cli
 
-import histos.{ProjectGraph, Resolution, VerifyCheck, VerifyRun, VerifyTask}
+import histos.{
+  PlannedAction,
+  PlannedTask,
+  ProjectAction,
+  ProjectGraph,
+  ProjectTaskJob,
+  ProjectTaskPlan,
+  Resolution,
+  TaskHandoff,
+  TaskTransfer,
+  VerifyCheck,
+  VerifyRun,
+}
+import histos.build.{
+  BuildNode,
+  BuildRuntime,
+  ExecutionRequest,
+  HandoffStore,
+  HandoffValue,
+  ProjectTaskBuild,
+  StageProduct,
+}
 import histos.cache.ContentStore
+import histos.jdk.Sha256
+import histos.native.NativeOrigin
+import histos.schedule.RemoteCache
 import histos.client.CallerFacts
 import histos.jdk.Machine
 import histos.load.{LoadedBuild, Loader}
@@ -14,48 +38,148 @@ import histos.supply.{CommandRunner, DoctorSurface}
 import histos.task.TaskId
 import histos.testrun.{TestFilter, TestMode}
 import histos.workflow.{DiffBase, WorkflowAction}
-import histos.zinc.{CompileMemo, Compilers, GraphCompile}
+import histos.zinc.{CompileFeed, CompileMemo, CompileSession, Compilers, GraphCompile}
 
-import java.nio.file.Path
+import java.nio.file.{Files, Path, StandardOpenOption}
 
-import zio.{Config, Scope, UIO, URIO, ZIO, ZLayer}
+import zio.{Config, IO, Scope, UIO, URIO, ZIO, ZLayer}
 
 private[cli] object Verify:
   type Local             = Loader & Scope & Resolve & ContentStore & Machine & Stdio
   private type Needs     = Local & Compilers & CompileMemo
   private type TaskNeeds = Loader & Resolve & ContentStore & ResolutionService
 
-  def run(repo: Path, apiJar: Path)(using Appearance): URIO[Local, Completed] =
-    ZIO
-      .serviceWithZIO[Loader](_.load(repo, apiJar))
-      .foldZIO(
-        error => ZIO.succeed(failed(error.message)),
-        loaded =>
-          val checks = loaded.graph.verifyChecks
-          if checks.isEmpty then ZIO.succeed(Completed(CliExit.Success, "verify: no checks", "", Playback.Held))
-          else
-            ZIO.serviceWithZIO[Machine]: machine =>
-              ResolutionService
-                .open(repo, loaded.graph)
-                .either
-                .flatMap: resolution =>
-                  val run   = new Run(repo, loaded, machine, resolution)
-                  val named = checks.map:
-                    case check: VerifyCheck         => check.name(loaded.graph) -> run.stock(check)
-                    case task: VerifyTask.InProcess => task.name                -> run.custom(task.run)
-                  CompileMemo.provide(
-                    Compilers.provide(Parallelism.of(loaded.graph.parallelism).cpu)(chain(named))
-                  ),
+  def run(repo: Path, apiJar: Path, job: Option[JobName])(using Appearance): URIO[Local, Completed] =
+    (for
+      loaded   <- ZIO.serviceWithZIO[Loader](_.load(repo, apiJar)).mapError(_.message)
+      plan     <- ZIO.fromEither(ProjectTaskPlan(loaded.graph)).mapError(_.message)
+      _        <- ZIO.fromEither(ProjectTaskBuild.validate(loaded.graph, plan)).mapError(_.message)
+      selected <- ZIO.foreach(job)(name =>
+        ZIO.fromOption(plan.jobs.find(_.name.key == name.key)).orElseFail(s"unknown verify job ${name.value}")
       )
+      tasks = selected.fold(plan.tasks)(_.tasks)
+      result <-
+        if tasks.isEmpty then ZIO.succeed(passed("verify: no checks"))
+        else
+          for
+            machine    <- ZIO.service[Machine]
+            resolution <- ResolutionService.open(repo, loaded.graph).either
+            initial    <- imports(repo, plan, selected)
+            run = new Run(repo, loaded, machine, resolution)
+            compile  <- run.compiler.memoize
+            outcomes <- CompileMemo.provide(
+              Compilers.provide(Parallelism.of(loaded.graph.parallelism).cpu)(
+                schedule(tasks, initial)((task, products) => run.execute(task, products, compile))
+              )
+            )
+            ok = outcomes.values.forall {
+              case Outcome.Passed(_)                => true
+              case Outcome.Failed | Outcome.Blocked => false
+            }
+            _ <- ZIO.whenDiscard(ok)(exports(repo, plan, selected, outcomes))
+          yield Completed(if ok then CliExit.Success else CliExit.Failed, "", "", Playback.Heard)
+    yield result).catchAll(error => ZIO.succeed(failed(error)))
 
-  private[cli] def chain[R](checks: List[(JobName, URIO[R, Completed])]): URIO[R, Completed] =
-    ZIO
-      .foreach(checks) { (name, check) =>
-        check.flatMap: done =>
-          val status = if done.exit == CliExit.Success then "PASS" else "FAIL"
-          emit(done) *> zio.Console.printLine(s"$status ${name.value}").ignore.as(done)
-      }
-      .map(aggregate)
+  private[cli] enum Outcome:
+    case Passed(product: Option[StageProduct])
+    case Failed, Blocked
+
+  private[cli] type Outcomes = Map[JobName, Outcome]
+
+  private[cli] def schedule[R](tasks: List[PlannedTask], initial: Outcomes)(
+      execute: (PlannedTask, List[StageProduct]) => URIO[R, (Completed, Option[StageProduct])]
+  ): URIO[R, Outcomes] =
+    ZIO.foldLeft(tasks)(initial): (completed, task) =>
+      val blocked = task.needs.filterNot(need =>
+        completed.get(need.task.key).exists {
+          case Outcome.Passed(product)          => need.handoff != Some(TaskHandoff.Product) || product.nonEmpty
+          case Outcome.Failed | Outcome.Blocked => false
+        }
+      )
+      val report = if blocked.nonEmpty then
+        zio.Console
+          .printLine(s"BLOCKED ${task.id.value}: ${blocked.map(_.task.value).mkString(", ")}")
+          .ignore
+          .as(Outcome.Blocked)
+      else
+        val products = task.needs.flatMap: need =>
+          completed.get(need.task.key).collect {
+            case Outcome.Passed(Some(product)) if need.handoff.contains(TaskHandoff.Product) => product
+          }
+        execute(task, products).flatMap: (done, product) =>
+          val ok     = done.exit == CliExit.Success
+          val status = if ok then "PASS" else "FAIL"
+          emit(done) *> zio.Console
+            .printLine(s"$status ${task.id.value}")
+            .ignore
+            .as(
+              if ok then Outcome.Passed(product) else Outcome.Failed
+            )
+      report.map(outcome => completed.updated(task.id.key, outcome))
+
+  private def imports(repo: Path, plan: ProjectTaskPlan, job: Option[ProjectTaskJob]): ZIO[Scope, String, Outcomes] =
+    val cuts = plan.transfers.filter(transfer => job.exists(selected => transfer.to.contains(selected.name)))
+    ZIO.foldLeft(cuts)(Map.empty[JobName, Outcome]): (seen, transfer) =>
+      val digest = Config
+        .string(HandoffStore.digestConfig(transfer))
+        .mapOrFail(raw =>
+          Sha256.from(raw).left.map(_ => Config.Error.InvalidData(message = "expected a SHA-256 handoff digest"))
+        )
+      for
+        expected <- ZIO
+          .config(digest)
+          .mapError(_ => s"missing or malformed manifest digest for ${transfer.producer.id.value}")
+        imported <- ZIO
+          .serviceWithZIO[HandoffStore](_.open(transfer, repo, expected))
+          .provideSomeLayer[Scope](HandoffStore.layer(HandoffStore.backend(transfer)))
+          .mapError(error => s"import ${transfer.producer.id.value}: ${error.detail}")
+      yield
+        val key = transfer.producer.id.key
+        imported match
+          case HandoffValue.Receipt => if seen.contains(key) then seen else seen.updated(key, Outcome.Passed(None))
+          case HandoffValue.Classes(product) => seen.updated(key, Outcome.Passed(Some(product)))
+          case HandoffValue.Image(_)         => seen.updated(key, Outcome.Failed)
+
+  private def exports(
+      repo: Path,
+      plan: ProjectTaskPlan,
+      job: Option[ProjectTaskJob],
+      outcomes: Outcomes,
+  ): IO[String, Unit] =
+    val cuts = plan.transfers.filter(transfer => job.exists(_.name == transfer.from))
+    ZIO.whenDiscard(cuts.nonEmpty):
+      val destination = Config
+        .string("GITHUB_OUTPUT")
+        .mapOrFail(raw =>
+          try Right(Path.of(raw))
+          catch
+            case _: java.nio.file.InvalidPathException =>
+              Left(Config.Error.InvalidData(message = "expected an output file path"))
+        )
+      for
+        output <- ZIO.config(destination).mapError(_ => "project task exports require GITHUB_OUTPUT")
+        rows   <- ZIO.foreach(cuts): transfer =>
+          val classes = outcomes.get(transfer.producer.id.key).collect { case Outcome.Passed(value) => value }.flatten
+          val product = transfer.handoff match
+            case TaskHandoff.Receipt => ZIO.succeed(HandoffValue.Receipt)
+            case TaskHandoff.Product =>
+              ZIO
+                .fromOption(classes.map(HandoffValue.Classes(_)))
+                .orElseFail(
+                  s"missing classes from ${transfer.producer.id.value}"
+                )
+          product
+            .flatMap(value =>
+              ZIO
+                .serviceWithZIO[HandoffStore](_.stage(transfer, repo, value))
+                .provideLayer(HandoffStore.layer(HandoffStore.backend(transfer)))
+                .mapError(error => s"export ${transfer.producer.id.value}: ${error.detail}")
+            )
+            .map(sha => s"${transfer.token}-sha=${sha.value}\n")
+        _ <- ZIO
+          .attemptBlocking(Files.writeString(output, rows.mkString, StandardOpenOption.APPEND))
+          .mapError(error => s"could not write handoff job outputs: $error")
+      yield ()
 
   private def aggregate(results: List[Completed]): Completed =
     val exit = if results.forall(_.exit == CliExit.Success) then CliExit.Success else CliExit.Failed
@@ -76,10 +200,47 @@ private[cli] object Verify:
       case VerifyCheck.SemverCheck => semver
       case VerifyCheck.Scaladoc    => task(TaskId.Doc.value)
 
-    def custom(run: VerifyRun.Local): URIO[Needs, Completed] = run match
-      case VerifyRun.BuiltIn(name)    => task(name.value)
-      case VerifyRun.Plugin(id)       => task(id.render)
-      case VerifyRun.Tests(selection) =>
+    def compiler: ZIO[Local, String, (BuildRuntime, CompileSession)] =
+      for
+        service <- ZIO.fromEither(resolution).mapError(_.message)
+        jdk     <- GraphCompile.jdk(machine).mapError(_.message)
+        lock    <- service.current
+        runtime <- BuildRuntime
+          .open(Some(loaded.plugins), parallelism = Parallelism.of(graph.parallelism))
+          .provideSomeLayer[Local](ZLayer.succeed(service) ++ RemoteCache.off)
+      yield (runtime, CompileSession(repo, graph, jdk, NativeOrigin.read(machine.env), lock))
+
+    def execute(
+        planned: PlannedTask,
+        products: List[StageProduct],
+        compiler: ZIO[Local, String, (BuildRuntime, CompileSession)],
+    ): URIO[Needs, (Completed, Option[StageProduct])] = planned.action match
+      case PlannedAction.Stock(check)                          => stock(check).map(_ -> None)
+      case PlannedAction.Declared(ProjectAction.Check(check))  => custom(check).map(_ -> None)
+      case PlannedAction.Declared(ProjectAction.Compile(cell)) =>
+        val stage = ProjectTaskBuild.stage(cell)
+        (for
+          (runtime, session) <- compiler
+          product            <- runtime
+            .compileTask(
+              ExecutionRequest(session, List(BuildNode.Compile(stage)), reportCompile),
+              stage,
+              products,
+            )
+            .mapError(error => histos.testrun.TestFailures(error).message)
+        yield (passed(s"compiled ${cell.module.value} ${cell.version.value} ${cell.platform.token}"), Some(product)))
+          .catchAll(error => ZIO.succeed(failed(error) -> None))
+
+    private def reportCompile(event: CompileFeed): UIO[Unit] = event match
+      case CompileFeed.Diagnostic(_, _, _, problem) =>
+        zio.Console.printLineError(histos.cli.Lines.located(problem)).ignore
+      case _ => ZIO.unit
+
+    def custom(run: VerifyRun): URIO[Needs, Completed] = run match
+      case VerifyRun.BuiltIn(name)         => task(name.value)
+      case VerifyRun.Plugin(id)            => task(id.render)
+      case VerifyRun.PluginBeforeTests(id) => task(id.render)
+      case VerifyRun.Tests(selection)      =>
         withResolution: service =>
           withJdk(jdk =>
             Cli.recorded(

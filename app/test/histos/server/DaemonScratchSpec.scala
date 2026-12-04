@@ -40,19 +40,17 @@ object DaemonScratchSpec extends HistosSpec:
             .await(repo, version)
             .mapError(error => new IOException(error.message))
             .tapError(_ => show(log))
-          _         <- ZIO.addFinalizer(Attach.stop(repo, socket).ignore)
-          _         <- ZIO.attemptBlocking(Files.delete(launchTemp))
-          _         <- write(repo.resolve("histos.scala"), build + "\n// Reload with a new build fingerprint.\n")
-          _         <- compile(socket, Call.Reload)
-          _         <- compile(socket, Call.Compile(List(ProjectName("app"))))
-          leftovers <- ZIO.attemptBlocking:
-            if Files.notExists(launchTemp) then None
-            else Some(scala.util.Using.resource(Files.list(launchTemp))(_.toList.toString))
+          _        <- ZIO.addFinalizer(Attach.stop(repo, socket).ignore)
+          _        <- ZIO.attemptBlocking(Files.delete(launchTemp))
+          _        <- write(repo.resolve("histos.scala"), build + "\n// Reload with a new build fingerprint.\n")
+          _        <- compile(socket, Call.Reload)
+          _        <- compile(socket, Call.Compile(List(ProjectName("app"))))
+          removed  <- ZIO.attemptBlocking(Files.notExists(launchTemp))
           compiled <- ZIO.attemptBlocking(
             Files.isRegularFile(repo.resolve(".histos/classes/app/3.10.1/jvm/Main.class"))
           )
           live <- ZIO.succeed(server.isAlive)
-        yield assertTrue(leftovers.isEmpty, compiled, live)
+        yield assertTrue(removed, compiled, live)
     },
     test("the daemon re-creates its missing private root and releases it with the server scope") {
       ZIO.scoped:

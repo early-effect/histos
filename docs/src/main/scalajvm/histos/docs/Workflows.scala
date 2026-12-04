@@ -72,16 +72,54 @@ Projects
   .verify(VerifyTask.InProcess(JobName("host-check"), VerifyRun.BuiltIn(TaskName("host"))))
 ```
 
-The retained defaults run first, followed by `InProcess` declarations in order.
-`VerifyRun.Plugin` and `VerifyRun.Tests` also work in-process. Existing
-`verify(VerifyTask(...))` declarations still run as separate CI lanes, for example
-when a plugin task must run before the test jobs.
+With no prerequisite edges, the retained defaults run first, followed by the
+configured tasks in order. `VerifyRun.Plugin` and `VerifyRun.Tests` also work
+in-process. Existing `VerifyTask(...)` declarations select named CI lanes when no
+explicit projection is set. Their tasks also run during local verification.
 
 `histos publish local` writes to the local Ivy repository on your machine; it does
 not upload artifacts that a runner could install.
 """,
       cite[histos.workflow.CiInstall.type](_.ActionPath),
       cite[histos.workflow.Workflow.type](_.requiredJobs),
+    ),
+    section("Project task dependencies and job projection")(
+      md"""
+Use `ProjectNeed` to declare a prerequisite. By default tasks share the `verify`
+job. `TaskProjection.Split` gives each task a `verify-<task-id>` job.
+`TaskProjection.Mixed` assigns tasks to named `TaskGroup`s, with any remaining
+checks sharing `verify-checks`. `TaskProjection.Together` explicitly groups every
+task. Job dependencies follow task dependencies. Keep `verify` and `test` as
+required checks; `verify` aggregates all projected jobs and fails if any required
+job fails, is cancelled, or is skipped.
+
+For example, when the JVM module `app` depends on `core`:
+
+```scala
+val coreClasses = ProjectTaskId.named("core-classes")
+val appClasses = ProjectTaskId.named("app-classes")
+val version = ScalaVersion("3.10.1")
+Projects
+  .projectTask(ProjectTask(coreClasses, ProjectAction.Compile(Cell(ProjectName("core"), version, Jvm)),
+    product = Some(ProjectProduct.Classes())))
+  .projectTask(ProjectTask(appClasses, ProjectAction.Compile(Cell(ProjectName("app"), version, Jvm)),
+    needs = List(ProjectNeed(coreClasses, Some(TaskHandoff.Product)))))
+  .projectTasksIn(TaskProjection.Split)(core, app)
+```
+
+A cross-job edge must name `TaskHandoff.Product` or `TaskHandoff.Receipt`. A receipt
+proves a status-only prerequisite completed. JVM main-class products include the
+class directory and the metadata the downstream compiler reads. Declare the complete
+upstream class closure as product needs; cuts through generated inputs are rejected.
+
+The Actions artifact store stages products for one workflow run, uploads with one-day
+retention, and passes the exact artifact ID and manifest SHA-256 to downstream jobs.
+Histos verifies the manifest identity, paths, and every file digest before it exposes a
+scoped copy to the consumer. Missing, extra, or tampered content fails verification.
+Caches such as Coursier, LLVM, and the Histos compile store only speed up work; a cache
+hit cannot satisfy a handoff. The OCI digest contract is reserved for a future registry
+transport; workflows that request that backend fail generation today.
+"""
     ),
     section("Job timeout")(
       md"""

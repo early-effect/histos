@@ -128,6 +128,12 @@ end ExecutionProducts
 object ExecutionProducts:
   val empty: ExecutionProducts = new ExecutionProducts(Map.empty)
 
+  private[histos] def compiled(products: List[StageProduct]): ExecutionProducts =
+    new ExecutionProducts(
+      products.map(value => BuildNode.Compile(value.stage) -> ExecutionProduct.Compiled(value)).toMap
+    )
+end ExecutionProducts
+
 /** Leaves receive only completed products. They never recursively enter a compile or plugin executor. */
 final case class ExecutionLeaves[R, E](
     main: (ExecutionRequest, CompilationStage, ExecutionProducts) => ZIO[R & Scope, E | ExecutionError, StageProduct],
@@ -143,38 +149,44 @@ final class BuildExecution[R, E](leaves: ExecutionLeaves[R, E], scheduler: Histo
   import BuildExecution.given
   private type NodeStep = HermeticStep[R, E | ExecutionError, Unit]
 
-  def ensure(request: ExecutionRequest): ZIO[R & Scope, E | ExecutionError, ExecutionProducts] =
+  def ensure(
+      request: ExecutionRequest,
+      imported: ExecutionProducts = ExecutionProducts.empty,
+  ): ZIO[R & Scope, E | ExecutionError, ExecutionProducts] =
     for
       plan <- ZIO.fromEither(BuildDag.plan(request.session.graph, request.roots)).mapError(ExecutionError.Graph(_))
       leaseScope <- ZIO.scope
-      products   <- Ref.make(ExecutionProducts.empty)
-      steps <- ZIO.fromEither(plan.nodes.foldLeft[Either[ExecutionError, Map[BuildNode, NodeStep]]](Right(Map.empty)) {
-        (acc, node) =>
-          acc.flatMap { built =>
-            plan.dependencies(node).left.map(ExecutionError.Graph(_)).flatMap { dependencies =>
-              lookup(dependencies, built).map { previous =>
-                val effect = for
-                  allowed   <- ZIO.fromEither(plan.prerequisites(node)).mapError(ExecutionError.Graph(_))
-                  completed <- products.get.map(_.visible(allowed))
-                  product   <- runLeaf(request, node, completed, leaseScope)
-                  _         <- products
-                    .modify { state =>
-                      state.add(node, product) match
-                        case Left(error) => (Left(error), state)
-                        case Right(next) => (Right(()), next)
-                    }
-                    .flatMap(ZIO.fromEither)
-                yield ()
-                val info = infoOf(node)
-                val step = combine(previous) match
-                  case None           => Step.hermetic[Unit](info)(effect)
-                  case Some(upstream) => upstream.andThenHermetic[Unit](info)(_ => effect)
-                built.updated(node, step)
+      products   <- Ref.make(imported)
+      steps      <- ZIO.fromEither(
+        plan.nodes
+          .filterNot(imported.nodes.contains)
+          .foldLeft[Either[ExecutionError, Map[BuildNode, NodeStep]]](Right(Map.empty)) { (acc, node) =>
+            acc.flatMap { built =>
+              plan.dependencies(node).left.map(ExecutionError.Graph(_)).flatMap { dependencies =>
+                lookup(dependencies.filterNot(imported.nodes.contains), built).map { previous =>
+                  val effect = for
+                    allowed   <- ZIO.fromEither(plan.prerequisites(node)).mapError(ExecutionError.Graph(_))
+                    completed <- products.get.map(_.visible(allowed))
+                    product   <- runLeaf(request, node, completed, leaseScope)
+                    _         <- products
+                      .modify { state =>
+                        state.add(node, product) match
+                          case Left(error) => (Left(error), state)
+                          case Right(next) => (Right(()), next)
+                      }
+                      .flatMap(ZIO.fromEither)
+                  yield ()
+                  val info = infoOf(node)
+                  val step = combine(previous) match
+                    case None           => Step.hermetic[Unit](info)(effect)
+                    case Some(upstream) => upstream.andThenHermetic[Unit](info)(_ => effect)
+                  built.updated(node, step)
+                }
               }
             }
           }
-      })
-      roots <- ZIO.fromEither(lookup(plan.roots, steps))
+      )
+      roots <- ZIO.fromEither(lookup(plan.roots.filterNot(imported.nodes.contains), steps))
       _     <- combine(roots) match
         case None       => ZIO.unit
         case Some(goal) =>

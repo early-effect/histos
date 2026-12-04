@@ -17,8 +17,11 @@ private[histos] object GraphContracts:
 
   def verify(graph: ProjectGraph): Either[BuildError, Unit] =
     val modules = graph.projects.collect { case module: Module => module }
-    val problem = graph.verify.flatMap: task =>
-      task.run match
+    val checks  = graph.verify.map(_.run) ++ graph.projectTasks.collect {
+      case ProjectTask(_, ProjectAction.Check(run), _, _) => run
+    }
+    val problem = checks.flatMap: run =>
+      run match
         case VerifyRun.BuiltIn(_) | VerifyRun.Plugin(_) | VerifyRun.PluginBeforeTests(_) => Nil
         case VerifyRun.Tests(selection)                                                  =>
           selection.targets match
@@ -37,16 +40,7 @@ private[histos] object GraphContracts:
                       case Left(error) => List(ContractFault.TestSelection(error))
                       case Right(_)    => Nil
                     platforms ++ versions
-    val names = graph.verifyChecks.map:
-      case stock: VerifyCheck         => stock.name(graph)
-      case task: VerifyTask.InProcess => task.name
-    val duplicate = names.zipWithIndex.collectFirst {
-      case (name, index) if names.take(index).exists(_.key == name.key) => name
-    }
-    for
-      _ <- problem.headOption.toLeft(()).left.map(BuildError.Contract(_))
-      _ <- duplicate.toLeft(()).left.map(name => BuildError.Ci(CiFault.DuplicateVerify(name)))
-    yield ()
+    problem.headOption.toLeft(()).left.map(BuildError.Contract(_))
 
   private def moduleShapes(modules: List[Module]): Either[BuildError, Unit] =
     val defaults = modules.flatMap: module =>

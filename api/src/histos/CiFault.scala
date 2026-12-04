@@ -22,6 +22,7 @@ enum CiFault:
   case DuplicateVerify(name: JobName)
   case VerifyJobTaken(name: JobName)
   case RenderedJob(name: JobName)
+  case TaskPlan(detail: String)
 
   def message: String = this match
     case IllegalSite(name)      => s"job ${name.value} does not render one site"
@@ -45,4 +46,5 @@ enum CiFault:
     case DuplicateVerify(name)     => s"verify task ${name.value} is declared twice"
     case VerifyJobTaken(name)      => s"verify task ${name.value} uses a job this graph already renders"
     case RenderedJob(name)         => s"job ${name.value} is already rendered by this graph"
+    case TaskPlan(detail)          => detail
 end CiFault

@@ -123,7 +123,7 @@ enum Command:
   case CacheVerify(projects: List[ProjectName])
   case Resolve(action: ResolveAction)
   case Workflow(action: WorkflowAction)
-  case Verify
+  case Verify(job: Option[histos.plugin.JobName])
   case Fmt(targets: histos.format.FormatTargets, mode: histos.format.FormatMode)
   case Reload
   case Reboot
@@ -919,7 +919,7 @@ object Cli:
         attach(repo, call, locally(repo, apiJar, call))
       case Command.Resolve(action)    => resolve(repo, apiJar, action)
       case Command.Workflow(action)   => workflow(repo, apiJar, action)
-      case Command.Verify             => Verify.run(repo, apiJar)
+      case Command.Verify(job)        => Verify.run(repo, apiJar, job)
       case Command.Fmt(targets, mode) =>
         val call = Call.Format(targets, mode)
         attach(repo, call, locally(repo, apiJar, call))
@@ -2968,8 +2968,8 @@ object Cli:
           Call.Resolve(action),
           inProcessReady(repo)((api, machine) => withLocal(machine)(resolveLocal(repo, api, action))),
         )
-      case Command.Verify =>
-        inProcessReady(repo)((api, machine) => withLocal(machine)(Verify.run(repo, api)))
+      case Command.Verify(job) =>
+        inProcessReady(repo)((api, machine) => withLocal(machine)(Verify.run(repo, api, job)))
       case Command.Workflow(action) =>
         attach(
           repo,

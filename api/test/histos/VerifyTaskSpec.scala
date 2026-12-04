@@ -88,7 +88,7 @@ object VerifyTaskSpec extends HistosSpec:
       val built = Projects.verify(VerifyTask(JobName("test"), host))(api)
       assertTrue(built == Left(BuildError.Ci(CiFault.VerifyJobTaken(JobName("test")))))
     },
-    test("the audit step label does not occupy a job ID") {
+    test("stock task IDs are unique, while plugin job names have their own namespace") {
       val name   = JobName("security-check")
       val supply = SupplyChain(checkName = name)
       val verify = Projects.testLog.supplyChain(supply).verify(VerifyTask(name, host))(api)
@@ -96,13 +96,59 @@ object VerifyTaskSpec extends HistosSpec:
         .supplyChain(supply)(api)
         .flatMap: graph =>
           JobCheck.arrange(graph.withPlugins(List(registered(TaskJob(name, TaskName("pack"))))))
-      assertTrue(verify.isRight, plugin.isRight)
+      assertTrue(verify == Left(BuildError.Ci(CiFault.DuplicateVerify(name))), plugin.isRight)
     },
-    test("stock check names are available as separate job IDs") {
-      val catalog = ships(Ship("libs").next(0, 1, 0)(api))
-      val built = List("workflow", "versions", "semver-check", "scaladoc", "supply-chain").foldLeft(Projects.docCheck):
-        (configured, raw) => configured.verify(VerifyTask(JobName.trusted(raw), host))
-      assertTrue(built(catalog, api).isRight)
+    test("project tasks share one plan for together, split, and mixed projections") {
+      val first      = ProjectTaskId.named("first")
+      val second     = ProjectTaskId.named("second")
+      val third      = ProjectTaskId.named("third")
+      val action     = ProjectAction.Check(host)
+      val configured = Projects
+        .withoutVerify(VerifyCheck.values*)
+        .projectTask(ProjectTask(second, action, List(ProjectNeed(first, Some(TaskHandoff.Receipt)))))
+        .projectTask(ProjectTask(first, action))
+        .projectTask(ProjectTask(third, action, List(ProjectNeed(second, Some(TaskHandoff.Receipt)))))
+      val together = configured(api).flatMap(ProjectTaskPlan(_))
+      val split    = configured.projectTasksIn(TaskProjection.Split)(api).flatMap(ProjectTaskPlan(_))
+      val mixed    = configured
+        .projectTasksIn(TaskProjection.Mixed(List(TaskGroup(JobName("build-checks"), List(first, second)))))(api)
+        .flatMap(ProjectTaskPlan(_))
+      assertTrue(
+        together.exists(p => p.together && p.tasks.map(_.id) == List(first, second, third) && p.transfers.isEmpty),
+        split.exists(p =>
+          p.jobs.map(_.name.value) == List("verify-first", "verify-second", "verify-third") && p.transfers.size == 2
+        ),
+        mixed.exists(p =>
+          p.jobs.map(_.tasks.map(_.id)) == List(List(first, second), List(third)) &&
+            p.jobs.last.needs == List(JobName("build-checks")) && p.transfers.size == 1
+        ),
+      )
+    },
+    test("missing declarations, task cycles, and cycles introduced by grouping are rejected") {
+      val a      = ProjectTaskId.named("a")
+      val b      = ProjectTaskId.named("b")
+      val c      = ProjectTaskId.named("c")
+      val off    = Projects.withoutVerify(VerifyCheck.values*)
+      val check  = ProjectAction.Check(host)
+      val first  = ProjectTask(a, check)
+      val second = ProjectTask(b, check, List(ProjectNeed(a, Some(TaskHandoff.Receipt))))
+      val third  = ProjectTask(c, check, List(ProjectNeed(b, Some(TaskHandoff.Receipt))))
+      val ready  = off.projectTask(first).projectTask(second).projectTask(third)
+      val badCut = off
+        .projectTasksIn(TaskProjection.Split)
+        .projectTask(first)
+        .projectTask(second.copy(needs = List(ProjectNeed(a))))(api)
+      val cycle        = off.projectTask(first.copy(needs = List(ProjectNeed(b)))).projectTask(second)(api)
+      val groupedCycle = ready.projectTasksIn(TaskProjection.Mixed(List(TaskGroup(JobName("cycle"), List(a, c)))))(api)
+      val disabled     = off.projectTask(first.copy(needs = List(ProjectNeed(ProjectTaskId.named("workflow")))))(api)
+      val duplicate = ready.projectTasksIn(TaskProjection.Mixed(List(TaskGroup(JobName("duplicate"), List(a, a)))))(api)
+      assertTrue(
+        badCut.left.toOption.exists(_.message.contains("declare a receipt or product handoff")),
+        cycle.left.toOption.exists(_.message.contains("task dependency cycle")),
+        groupedCycle.left.toOption.exists(_.message.contains("verify job dependency cycle")),
+        disabled.left.toOption.exists(_.message.contains("unknown or disabled task workflow")),
+        duplicate.left.toOption.exists(_.message.contains("assigned to multiple verify groups")),
+      )
     },
     test("stock job collisions are checked before collapsing IDs and ignore case") {
       val snapshot  = JobName("compile")

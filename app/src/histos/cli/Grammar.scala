@@ -39,7 +39,8 @@ import zio.cli.{
   */
 object Grammar:
   private enum Wire:
-    case Version, Graph, Mcp, Bsp, Server, Portal, CachePath, CacheList, Reload, Reboot, Stop, ToolchainClient, Verify
+    case Version, Graph, Mcp, Bsp, Server, Portal, CachePath, CacheList, Reload, Reboot, Stop, ToolchainClient
+    case Verify(job: Option[String])
     case Cancel(id: String)
     case New(name: String, bare: Boolean, yes: Boolean, branch: Option[String])
     case Init(bare: Boolean, yes: Boolean, from: Option[String], branch: Option[String])
@@ -197,7 +198,7 @@ object Grammar:
       case _            => Right(WorkflowAction.Check)
   private val workflow =
     CliCommand("workflow", workflowAction).map(Wire.Workflow(_))
-  private val projectVerify = CliCommand("verify").map(_ => Wire.Verify)
+  private val projectVerify = CliCommand("verify", Options.text("job").optional).map(Wire.Verify(_))
   private val fmt           =
     CliCommand("fmt", Options.boolean("check") ++ Options.boolean("file"), Args.text("target").*).map {
       case ((check, files), args) => Wire.Fmt(check, files, args.toList)
@@ -490,9 +491,14 @@ object Grammar:
         ZIO.fromEither(forgotten(target)).map(Command.CacheForget(_))
       case Wire.CacheVerify(projects) =>
         projectList("cache verify", projects).map(Command.CacheVerify(_))
-      case Wire.Resolve(action)         => ZIO.succeed(Command.Resolve(action))
-      case Wire.Workflow(action)        => ZIO.succeed(Command.Workflow(action))
-      case Wire.Verify                  => ZIO.succeed(Command.Verify)
+      case Wire.Resolve(action)  => ZIO.succeed(Command.Resolve(action))
+      case Wire.Workflow(action) => ZIO.succeed(Command.Workflow(action))
+      case Wire.Verify(job)      =>
+        ZIO
+          .foreach(job)(raw =>
+            ZIO.fromEither(histos.plugin.JobName.from(raw)).mapError(error => CliParseError.Pattern(error.message))
+          )
+          .map(Command.Verify(_))
       case Wire.Fmt(check, files, args) => ZIO.fromEither(fmtOf(check, files, args))
       case Wire.Test(tokens)            =>
         tested(

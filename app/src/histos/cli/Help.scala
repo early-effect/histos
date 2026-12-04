@@ -156,7 +156,12 @@ object Help:
       "Check the lock, or write it. --refresh revalidates retained snapshot locators: offer by default, --lock=update commits, no selector means every retained locator, no fetch, and a dependency lock is not rewritten.",
     ),
     Entry("deps", "dependencies", "histos deps check", "Check, update, audit, or snapshot dependencies."),
-    Entry("verify", "ci", "histos verify", "Run the build's verification checks in one process."),
+    Entry(
+      "verify",
+      "ci",
+      "histos verify [--job <name>]",
+      "Run the build's project tasks or one projected CI job in one process.",
+    ),
     Entry(
       "workflow",
       "ci",
