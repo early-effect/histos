@@ -536,55 +536,16 @@ private[histos] object BootstrapLoad:
               found.organization == dependency.organization && found.name == dependency.name &&
               found.revision == dependency.revision
             case PluginCoordinate.Module(_) => false
-    copyCoordinates(graph, coordinates)
+    graph.withBootstrap(graph.resolution, coordinates)
 
   private def normalize(catalog: Resolution, graph: ProjectGraph): Either[BootstrapError, ProjectGraph] =
     graph.intent match
       case ResolutionIntent.Inherit =>
-        Right(copyResolution(graph, catalog))
+        Right(graph.withBootstrap(catalog, graph.coordinates))
       case ResolutionIntent.Select(selected) if selected == catalog =>
         Right(graph)
       case ResolutionIntent.Select(selected) =>
         Left(BootstrapError.ResolutionConflict(catalog, selected))
-
-  private def copyResolution(graph: ProjectGraph, resolution: Resolution): ProjectGraph =
-    copy(graph, resolution, graph.coordinates)
-
-  private def copyCoordinates(graph: ProjectGraph, coordinates: List[PluginCoordinate]): ProjectGraph =
-    copy(graph, graph.resolution, coordinates)
-
-  private def copy(
-      graph: ProjectGraph,
-      resolution: Resolution,
-      coordinates: List[PluginCoordinate],
-  ): ProjectGraph =
-    ProjectGraph.trusted(
-      graph.projects,
-      graph.splits,
-      graph.catalog,
-      graph.organization,
-      graph.resolvers,
-      graph.plugins,
-      graph.tools,
-      graph.runnerTools,
-      graph.facts,
-      graph.promote,
-      graph.testLog,
-      resolution,
-      graph.docCheck,
-      graph.ci,
-      graph.supply,
-      graph.coverage,
-      graph.coverageExcludes,
-      graph.formatting,
-      coordinates,
-      graph.ciSetup,
-      graph.theme,
-      graph.intent,
-      graph.verify,
-      graph.excludedVerify,
-      graph.parallelism,
-    )
 
   /** A module `val` is a field on some Scala encodings and only an accessor on others. The accessor and the field are
     * the same value.

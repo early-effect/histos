@@ -189,6 +189,9 @@ final case class ProjectGraph private (
   def withPlugins(registered: List[RegisteredPlugin]): ProjectGraph =
     copy(plugins = registered)
 
+  private[histos] def withBootstrap(resolution: Resolution, coordinates: List[PluginCoordinate]): ProjectGraph =
+    copy(resolution = resolution, coordinates = coordinates)
+
   def get(name: ProjectName): Option[Project] =
     projects.find(_.name == name)
 
