@@ -2,11 +2,10 @@ package histos.publish
 
 import histos.jdk.Machine
 import histos.version.{CommitSha, Ship, SnapshotCoordinate}
+import histos.workspace.ManagedRoots
 import histos.ProjectGraph
 
-import java.nio.file.{Files, Path}
-
-import scala.jdk.CollectionConverters.*
+import java.nio.file.Path
 
 import zio.{IO, ZIO}
 
@@ -29,7 +28,14 @@ object LocalWithdraw:
       ivy  <- ZIO.foreach(names)(name =>
         IvyLocal.removeRevision(root, name).mapError(error => LocalPublishError.Stock(error.message))
       )
-      tools <- ZIO.foreach(names)(name => toolchain(Path.of(machine.userHome), name))
+      tools <- ZIO
+        .when(names.nonEmpty) {
+          machine.managedRoots
+            .mapError(error => LocalPublishError.Io(error.message))
+            .flatMap: roots =>
+              ZIO.foreach(names)(toolchain(machine.toolchains, roots, _))
+        }
+        .map(_.toList.flatten)
       gone  = ivy.flatten ++ tools.flatten
       lines =
         if gone.isEmpty then List("nothing local to withdraw")
@@ -37,24 +43,14 @@ object LocalWithdraw:
     yield PublishRun.Report(lines)
 
   /** The installed launcher for one snapshot id. A missing directory is nothing to remove. */
-  private def toolchain(home: Path, id: String): IO[LocalPublishError, Option[Path]] =
-    if id.contains('/') || id.contains('\\') || id == "." || id == ".." then
+  private def toolchain(directory: Path, roots: ManagedRoots, id: String): IO[LocalPublishError, Option[Path]] =
+    if id.isEmpty || id.contains('/') || id.contains('\\') || id == "." || id == ".." then
       ZIO.fail(LocalPublishError.Stock(s"'$id' is not a toolchain id"))
     else
-      val dir = home.resolve(".histos").resolve("toolchains").resolve(id)
-      ZIO
-        .attemptBlocking {
-          if Files.isDirectory(dir) then
-            deleteTree(dir)
-            Some(dir)
-          else None
-        }
-        .mapError(_ => LocalPublishError.Io(dir.toString))
-
-  private def deleteTree(path: Path): Unit =
-    if Files.isDirectory(path) then
-      val stream = Files.list(path)
-      try stream.iterator.asScala.foreach(deleteTree)
-      finally stream.close()
-    Files.deleteIfExists(path)
+      val dir = directory.resolve(id)
+      (for
+        path    <- ZIO.fromEither(roots.at(dir))
+        entry   <- path.stat
+        removed <- ZIO.when(entry.exists(_.attributes.isDirectory))(path.deleteTree.as(dir))
+      yield removed).mapError(error => LocalPublishError.Io(error.message))
 end LocalWithdraw

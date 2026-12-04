@@ -2,7 +2,8 @@ package histos.jdk
 
 import histos.native.{NativeOrigin, NativeToolchain}
 import histos.toolchain.{Architecture, HostPlatform, LocalOverride, LocalOverrideError, RuntimeFiles, RuntimeIdentity}
-import histos.workspace.IoFailure
+import histos.server.SocketPath
+import histos.workspace.{IoFailure, ManagedRoots}
 
 import java.nio.file.Path
 
@@ -30,6 +31,11 @@ final case class Machine(
     native: NativeOrigin,
 ):
   def host: HostPlatform = HostPlatform.of(os, architecture)
+
+  def histosHome: Path                          = SocketPath.homeOf(env.get("HISTOS_HOME"), userHome)
+  def toolchains: Path                          = histosHome.resolve("toolchains")
+  def managedRoots: IO[IoFailure, ManagedRoots] = ManagedRoots.ownedDirectories(Set(histosHome, cache))
+end Machine
 
 object Machine:
   val native: Config[NativeOrigin] =

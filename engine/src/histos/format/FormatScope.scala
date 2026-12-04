@@ -1,12 +1,10 @@
 package histos.format
 
 import histos.select.Selection
-import histos.workspace.{IoFailure, IoFault}
+import histos.workspace.ManagedRoots
 import histos.{Module, ProjectGraph}
 
 import java.nio.file.{Files, Path}
-
-import scala.jdk.CollectionConverters.*
 
 import zio.{IO, ZIO}
 
@@ -39,28 +37,17 @@ object FormatScope:
       shared).distinct
 
   private def sources(repo: Path, roots: List[Path]): IO[FormatError, List[Path]] =
-    ZIO
-      .foreach(roots)(root => scala(repo, root))
-      .map(_.flatten.distinct.sortBy(_.toString))
-
-  private def scala(repo: Path, root: Path): IO[FormatError, List[Path]] =
-    val directory = repo.resolve(root)
-    ZIO
-      .attemptBlocking(Files.isDirectory(directory))
-      .mapError(_ => FormatError.Io(IoFailure(directory, IoFault.Stat)))
-      .flatMap: present =>
-        if !present then ZIO.succeed(Nil)
-        else
-          ZIO
-            .acquireReleaseWith(ZIO.attemptBlocking(Files.walk(directory)))(stream => ZIO.succeed(stream.close())):
-              stream =>
-                ZIO.attemptBlocking(
-                  stream.iterator.asScala
-                    .filter(path =>
-                      Option(path.getFileName).exists(_.toString.endsWith(".scala")) && Files.isRegularFile(path)
-                    )
-                    .map(repo.relativize)
-                    .toList
-                )
-            .mapError(_ => FormatError.Io(IoFailure(directory, IoFault.Walk)))
+    (for
+      managed <- ManagedRoots.project(repo, Set.empty, roots.map(repo.resolve(_)).toSet)
+      files   <- ZIO.foreach(roots): root =>
+        for
+          directory <- ZIO.fromEither(managed.at(repo.resolve(root)))
+          entries   <- directory.walk()
+        yield entries.collect {
+          case entry
+              if entry.path != directory.path && entry.attributes.isRegularFile &&
+                entry.path.getFileName.toString.endsWith(".scala") =>
+            root.resolve(directory.path.relativize(entry.path))
+        }
+    yield files.flatten.distinct.sortBy(_.toString)).mapError(FormatError.Io(_))
 end FormatScope

@@ -34,11 +34,11 @@ object DistStock:
   ): ZIO[histos.resolve.Resolve & histos.cache.ContentStore & Scope, ToolchainPublishError, List[Placed]] =
     ZIO.foreach(ships)(ship => one(repo, graph, ship, jdk, note))
 
-  /** `~/.histos/toolchains/<id>`. `home` is the user home, not a hardcoded path. `jar` is the distribution this machine
-    * just packed. The pin stays in `build.properties`. `HISTOS_PIN` is how a process selects this id.
+  /** Install under the machine's configured toolchains directory. The pin stays in `build.properties`. `HISTOS_PIN` is
+    * how a process selects this id.
     */
   def install(
-      home: Path,
+      machine: Machine,
       id: String,
       jar: Path,
       kit: Path,
@@ -47,7 +47,7 @@ object DistStock:
     ZIO
       .fromEither(segment(id))
       .flatMap: checked =>
-        val dir = home.resolve(".histos").resolve("toolchains").resolve(checked)
+        val dir = machine.toolchains.resolve(checked)
         write(dir, jar, kit, manifest)
 
   /** Resolve the launcher from ivy, then Central, and write the distribution jar. */

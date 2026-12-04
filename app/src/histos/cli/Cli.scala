@@ -57,7 +57,7 @@ import histos.testrun.{
   TestStatus,
   TestTermError,
 }
-import histos.workspace.{IoFailure, IoFault}
+import histos.workspace.{IoFailure, IoFault, ProjectRoot}
 import histos.zinc.{GraphCompile, GraphCompileError}
 import histos.{Platform, PlatformError, ProjectName, ProjectNameError}
 
@@ -741,34 +741,53 @@ object Cli:
     */
   private[histos] def launch(args: List[String], repo: Path): URIO[Scope & ReleaseFeed & Resolve & Stdio, Completed] =
     val peeled = ColorFlag.peel(args)
-    appearance(peeled.color, peeled.truecolor, peeled.log).flatMap { view =>
+    appearance(peeled.color, peeled.truecolor, peeled.log).flatMap: view =>
       given Appearance = view
-      System.property("os.name").orElseSucceed(None).flatMap {
-        case Some(name) if Os.from(name) == Os.Windows =>
-          ZIO.succeed(Completed(CliExit.Usage, "", HostSupport.refused, Playback.Held))
-        case _ =>
-          UpgradeNotice
-            .advice(repo)
-            .flatMap(lag => ZIO.foreachDiscard(lag)(found => sayError(found.text))) *>
-            Connection.ensure(repo).ignore *>
-            parseLine(peeled.args).foldZIO(
-              {
-                case CliParseError.UnknownRoot(_) =>
-                  Grammar
-                    .pluginLine(peeled.args)
-                    .foldZIO(
-                      detail =>
-                        ZIO.succeed(Completed(CliExit.Usage, "", FaultText.show(detail.diagnose), Playback.Held)),
-                      (tokens, lock) =>
-                        given LockChoice = LockChoice(lock)
-                        inProcess(repo)((api, machine) => withLocal(machine)(contributed(tokens, repo, api))),
-                    )
-                case detail =>
-                  ZIO.succeed(Completed(CliExit.Usage, "", FaultText.show(detail.diagnose), Playback.Held))
-              },
-              line => route(peeled.args, repo, noted(peeled.log, line)),
-            )
-      }
+      if bootstrapCommand(peeled.args) then launchAt(peeled, repo, project = false)
+      else
+        ProjectRoot
+          .require(repo)
+          .foldZIO(
+            error => ZIO.succeed(Completed(CliExit.Failed, "", error.message, Playback.Held)),
+            root => launchAt(peeled, root, project = true),
+          )
+
+  /** These commands operate before a project exists, without starting a project session. */
+  private def bootstrapCommand(args: List[String]): Boolean =
+    args.isEmpty || args.headOption.exists {
+      case "new" | "init" | "help" | "--help" | "-h" | "completion" | "toolchain" => true
+      case _                                                                      => false
+    }
+
+  private def launchAt(
+      peeled: Peeled,
+      repo: Path,
+      project: Boolean,
+  )(using Appearance): URIO[Scope & ReleaseFeed & Resolve & Stdio, Completed] =
+    System.property("os.name").orElseSucceed(None).flatMap {
+      case Some(name) if Os.from(name) == Os.Windows =>
+        ZIO.succeed(Completed(CliExit.Usage, "", HostSupport.refused, Playback.Held))
+      case _ =>
+        val prepare = UpgradeNotice
+          .advice(repo)
+          .flatMap(lag => ZIO.foreachDiscard(lag)(found => sayError(found.text))) *> Connection.ensure(repo).ignore
+        ZIO.whenDiscard(project)(prepare) *>
+          parseLine(peeled.args).foldZIO(
+            {
+              case CliParseError.UnknownRoot(_) =>
+                Grammar
+                  .pluginLine(peeled.args)
+                  .foldZIO(
+                    detail => ZIO.succeed(Completed(CliExit.Usage, "", FaultText.show(detail.diagnose), Playback.Held)),
+                    (tokens, lock) =>
+                      given LockChoice = LockChoice(lock)
+                      inProcess(repo)((api, machine) => withLocal(machine)(contributed(tokens, repo, api))),
+                  )
+              case detail =>
+                ZIO.succeed(Completed(CliExit.Usage, "", FaultText.show(detail.diagnose), Playback.Held))
+            },
+            line => route(peeled.args, repo, noted(peeled.log, line)),
+          )
     }
 
   /** Ink from the flag, then `NO_COLOR`, then whether stdout is a terminal. Depth from the flag, else `COLORTERM`. */
@@ -1083,7 +1102,7 @@ object Cli:
               case _ => ZIO.unit
             })
             val roots = ZIO.serviceWithZIO[Loader](_.load(repo, apiJar)).either.map {
-              case Left(_)       => Watching.Watched(List(repo.resolve("histos.scala")), Set.empty)
+              case Left(_)       => Watching.definitions(repo)
               case Right(loaded) => Watching.watched(repo, inner, loaded.graph)
             }
             val loop = policy match

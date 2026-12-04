@@ -47,25 +47,11 @@ private[histos] object BuildCache:
   def durable: ZLayer[Any, Nothing, Env] =
     ZLayer.scopedEnvironment[Any](
       for
-        base <- home
+        base <- histos.server.SocketPath.home
         root <- ZIO.attemptBlocking(Files.createDirectories(base.resolve("build-cache"))).orDie
         env  <- at(root).build
       yield env
     )
-
-  /** `HISTOS_HOME`, or `.histos` under the user home. */
-  private def home: zio.UIO[Path] =
-    zio.System
-      .env("HISTOS_HOME")
-      .orElseSucceed(None)
-      .flatMap:
-        case Some(dir) if dir.trim.nonEmpty => ZIO.succeed(Path.of(dir.trim))
-        case _                              =>
-          zio.System
-            .property("user.home")
-            .orElseSucceed(None)
-            .map: user =>
-              Path.of(user.getOrElse("."), ".histos")
 
   def compile(
       sources: List[Path],

@@ -26,30 +26,30 @@ object Resources:
     )
 
   /** Conventional resources use the same scope, platform, and Scala-prefix rules as sources. */
-  def selected(
+  private[histos] def selected(
       root: Path,
+      files: List[Path],
       version: histos.ScalaVersion,
       platform: histos.Platform,
       scope: histos.plugin.SourceSet,
   ): IO[AssetError, List[(ResourceName, Path)]] =
-    paths(root).flatMap: files =>
-      val selected = files.flatMap { path =>
-        histos.zinc.Sources.resourceEntry(root, path, version, platform, scope).map(_ -> path)
-      }
-      ZIO.foreach(selected) { (entry, path) =>
-        ZIO.fromEither(named(entry, path)).map(_ -> path)
-      }
+    val entries = files.flatMap { path =>
+      histos.zinc.Sources.resourceEntry(root, path, version, platform, scope).map(_ -> path)
+    }
+    ZIO.foreach(entries)((entry, path) => ZIO.fromEither(named(entry, path)).map(_ -> path))
 
   /** Regular files under `root`. A missing directory is empty. A name that leaves the directory is refused. */
   def filesAt(root: Path): IO[AssetError, List[(ResourceName, Path)]] =
+    paths(root).flatMap(filesAt(root, _))
+
+  private[histos] def filesAt(root: Path, files: List[Path]): IO[AssetError, List[(ResourceName, Path)]] =
     val base = root.toAbsolutePath.normalize
-    paths(root).flatMap: files =>
-      ZIO.foreach(files): file =>
-        val absolute = file.toAbsolutePath.normalize
-        if !absolute.startsWith(base) then ZIO.fail(AssetError.Escaped(file.toString))
-        else
-          val name = base.relativize(absolute).iterator.asScala.map(_.toString).mkString("/")
-          ZIO.fromEither(named(name, file)).map(_ -> file)
+    ZIO.foreach(files): file =>
+      val absolute = file.toAbsolutePath.normalize
+      if !absolute.startsWith(base) then ZIO.fail(AssetError.Escaped(file.toString))
+      else
+        val name = base.relativize(absolute).iterator.asScala.mkString("/")
+        ZIO.fromEither(named(name, file)).map(_ -> file)
 
   private def named(raw: String, path: Path): Either[AssetError, ResourceName] =
     ResourceName

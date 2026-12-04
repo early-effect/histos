@@ -230,7 +230,7 @@ object PublishRun:
                 .attemptBlocking(localManifest(item.id, module, item.kit))
                 .mapError(_ => LocalPublishError.Io(item.kit.toString))
               _ <- DistStock
-                .install(Path.of(machine.userHome), item.id, jar, item.kit, text)
+                .install(machine, item.id, jar, item.kit, text)
                 .mapError(error => LocalPublishError.Stock(error.message))
               _ <- note(s"HISTOS_PIN=${item.id}")
             yield ()

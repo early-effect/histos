@@ -1,7 +1,7 @@
 package histos.toolchain
 
 import histos.jdk.{Sha256, Sha256Digest}
-import histos.workspace.{IoFailure, IoFault, Workspace}
+import histos.workspace.{IoFailure, IoFault, ManagedRoots, Workspace}
 
 import java.nio.charset.StandardCharsets
 import java.nio.file.{Files, LinkOption, NoSuchFileException, Path}
@@ -106,45 +106,24 @@ object RuntimeFiles:
 
   /** Regular files under a class directory, streamed into one digest. A JDK or Node home is [[identity]].
     */
-  private[toolchain] def fingerprint(root: Path): IO[IoFailure, Sha256] =
-    ZIO.scoped:
-      for
-        canonical <- ZIO
-          .attemptBlocking(root.toRealPath().normalize)
-          .mapError(_ => IoFailure(root, IoFault.Stat))
-        stream <- ZIO.acquireRelease(
-          ZIO
-            .attemptBlocking(Files.walk(canonical))
-            .mapError(_ => IoFailure(root, IoFault.Walk))
-        )(open => ZIO.attemptBlocking(open.close()).ignore)
-        files <- ZIO
-          .attemptBlocking(
-            stream.iterator.asScala
-              .filter(path => Files.isRegularFile(path))
-              .map: path =>
-                val name = canonical
-                  .relativize(path)
-                  .iterator
-                  .asScala
-                  .map(_.toString)
-                  .mkString("/")
-                name -> path
-              .toList
-              .sortBy(_._1)
-          )
-          .mapError(_ => IoFailure(root, IoFault.Walk))
-        digest <- newDigest(root)
-        _      <- mark(digest, root, canonical.toString)
-        _      <- ZIO.foreachDiscard(files): (name, file) =>
-          mark(digest, file, name) *> bytes(file).chunks.foreach(chunk =>
-            ZIO
-              .attemptBlocking(digest.update(chunk.toArray))
-              .mapError(_ => IoFailure(file, IoFault.Read))
-          )
-        hash <- ZIO
-          .attemptBlocking(Sha256.fromDigest(digest.digest()))
-          .mapError(_ => IoFailure(root, IoFault.Read))
-      yield hash
+  private[toolchain] def fingerprint(directory: ManagedRoots.ManagedPath): IO[IoFailure, Sha256] =
+    val root = directory.path
+    for
+      entries <- directory.walk()
+      files = entries
+        .collect {
+          case entry if entry.attributes.isRegularFile =>
+            root.relativize(entry.path).iterator.asScala.mkString("/") -> entry.path
+        }
+        .sortBy(_._1)
+      digest <- newDigest(root)
+      _      <- mark(digest, root, root.toString)
+      _      <- ZIO.foreachDiscard(files): (name, file) =>
+        mark(digest, file, name) *> bytes(file).chunks.foreach(chunk =>
+          ZIO.attemptBlocking(digest.update(chunk.toArray)).mapError(_ => IoFailure(file, IoFault.Read))
+        )
+      hash <- ZIO.attemptBlocking(Sha256.fromDigest(digest.digest())).mapError(_ => IoFailure(root, IoFault.Read))
+    yield hash
 
   private def mark(
       digest: MessageDigest,

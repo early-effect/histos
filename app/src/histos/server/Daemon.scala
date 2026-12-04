@@ -73,25 +73,6 @@ object Fingerprint:
 
   private[server] def trusted(raw: String): Fingerprint = raw
 
-  /** The files [[read]] hashes. An unnamed directory is not a root. */
-  def roots(repo: Path, resolution: Resolution): UIO[List[Path]] =
-    val build      = repo.resolve("histos.scala")
-    val plugins    = repo.resolve("histos.plugins.scala")
-    val strategies = repo.resolve("histos.strategies.scala")
-    val lock       = repo.resolve("dependencies.lock")
-    ZIO
-      .attemptBlocking {
-        val catalog = List(plugins, strategies).filter(Files.isRegularFile(_))
-        val pinned  = resolution match
-          case Resolution.Lock  => List(lock)
-          case Resolution.Solve => Nil
-        (build :: catalog ++ pinned).distinct
-      }
-      .orElseSucceed:
-        resolution match
-          case Resolution.Lock  => List(build, lock)
-          case Resolution.Solve => List(build)
-
   extension (fingerprint: Fingerprint) def value: String = fingerprint
 
   private def tagged(path: Path): IO[ServerError, Chunk[Byte]] =
@@ -851,7 +832,7 @@ object Daemon:
                           ] =
                             adopt(repo, apiJar, version, bound, warm).flatMap:
                               case Left(_) =>
-                                ZIO.succeed(Watching.Watched(List(repo.resolve("histos.scala")), Set.empty))
+                                ZIO.succeed(Watching.definitions(repo))
                               case Right(held) =>
                                 ZIO
                                   .succeed(Watching.watched(repo, call, held.graph))

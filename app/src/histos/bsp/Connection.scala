@@ -50,20 +50,19 @@ object Connection:
 
   /** The connection file's fingerprint does not hash the lock, so the lock is not a root. */
   private def watch(repo: Path): UIO[Unit] =
-    Fingerprint.roots(repo, Resolution.Solve).flatMap { paths =>
-      SourceWatch
-        .take(paths)
-        .foldZIO(
-          _ => ZIO.sleep(SourceWatch.Poll) *> watch(repo),
-          start =>
-            SourceWatch
-              .since(paths, start)
-              .foldZIO(
-                _ => ZIO.sleep(SourceWatch.Poll) *> watch(repo),
-                _ => ensure(repo).ignore *> watch(repo),
-              ),
-        )
-    }
+    val projection = SourceWatch.definitions(repo)
+    SourceWatch
+      .take(projection)
+      .foldZIO(
+        _ => ZIO.sleep(SourceWatch.Poll) *> watch(repo),
+        start =>
+          SourceWatch
+            .since(projection, start)
+            .foldZIO(
+              _ => ZIO.sleep(SourceWatch.Poll) *> watch(repo),
+              _ => ensure(repo).ignore *> watch(repo),
+            ),
+      )
 
   private def write(repo: Path, version: String, graph: String): IO[IoFailure, Unit] =
     val path = repo.resolve(".bsp").resolve("histos.json")

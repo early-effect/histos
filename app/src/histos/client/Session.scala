@@ -436,7 +436,7 @@ object Session:
       case Right(call) =>
         val watched = fresh(repo, apiJar, desk).foldZIO(
           {
-            case _: LoadError       => ZIO.succeed(Watching.Watched(List(repo.resolve("histos.scala")), Set.empty))
+            case _: LoadError       => ZIO.succeed(Watching.definitions(repo))
             case error: ServerError => ZIO.fail(error)
           },
           loaded => ZIO.succeed(Watching.watched(repo, call, loaded.graph)),

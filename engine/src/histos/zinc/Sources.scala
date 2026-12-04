@@ -85,22 +85,22 @@ object Sources:
       paths.map: path =>
         PackagedSource(entryName(root, path), path)
 
-  /** Exact roots are package trees, not conventional layouts. */
-  def exact(root: Path, platform: Platform): IO[CompileError, List[PackagedSource]] =
-    ZIO
-      .attemptBlocking {
-        if !Files.isDirectory(root) then Nil
-        else
-          val walk = Files.walk(root)
-          try
-            walk.iterator.asScala
-              .filter(path => Files.isRegularFile(path) && source(path, platform))
-              .toList
-              .sortBy(_.toString)
-              .map(path => PackagedSource(root.relativize(path).iterator.asScala.map(_.toString).mkString("/"), path))
-          finally walk.close()
-      }
-      .mapError(_ => CompileError.Io(IoFailure(root, IoFault.Walk)))
+  private[zinc] def declared(
+      root: Path,
+      files: List[Path],
+      layout: StageLayout,
+      version: ScalaVersion,
+      platform: Platform,
+  ): List[PackagedSource] =
+    files
+      .filter(source(_, platform))
+      .flatMap: path =>
+        layout match
+          case StageLayout.Exact => Some(PackagedSource(root.relativize(path).iterator.asScala.mkString("/"), path))
+          case StageLayout.Main | StageLayout.TestSibling =>
+            Option.when(allows(root, path, version, platform, Tree.Main))(PackagedSource(entryName(root, path), path))
+          case StageLayout.Test =>
+            Option.when(allows(root, path, version, platform, Tree.Test))(PackagedSource(testEntry(root, path), path))
 
   private[histos] def resourceEntry(
       root: Path,
