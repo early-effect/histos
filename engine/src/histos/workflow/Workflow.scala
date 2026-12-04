@@ -375,11 +375,6 @@ object Workflow:
     val test    = jobs match
       case Nil => Nil
       case _   => testJob(jobs, graph, lock)
-    val versions =
-      if graph.catalog.ships.nonEmpty then List(versionsJob(graph), compatibilityJob(graph)) else Nil
-    val doc = graph.docCheck match
-      case DocCheck.Off => Nil
-      case DocCheck.On  => List(docJob(graph))
     val coverage = graph.coverage match
       case CoverageJob.Off        => Nil
       case CoverageJob.Ask(asked) => List(coverageJob(graph, asked))
@@ -390,8 +385,8 @@ object Workflow:
     val seed    = if modules.nonEmpty then List(cacheSeed(jobs, graph)) else Nil
     val verify  = verification.map((task, cells) => verifyJob(graph, task, cells))
     val body    =
-      format ++ List(affectedJob(graph)) ++ compile ++ test ++ versions ++ doc ++ coverage ++ verify ++ planned.ci ++
-        seed ++ List(workflowJob(graph)) ++ List(SupplyYaml.supplyChain(graph)) ++ SupplyYaml.snapshot(graph).toList
+      format ++ List(affectedJob(graph)) ++ compile ++ List(stockVerifyJob(graph)) ++ test ++ coverage ++ verify ++
+        planned.ci ++ seed ++ SupplyYaml.snapshot(graph).toList
     (header(planned.header, graph, branch) ++ body).mkString("\n") + "\n"
 
   /** Dispatch only. No tag, no inputs, no `if`. The publish step sets `HISTOS_SESSION` to `release`, then lists
@@ -821,21 +816,20 @@ object Workflow:
             s"        type: $kind",
           ) ++ input.default.toList.map(value => s"        default: ${quote(value)}")
 
-  /** The test job, and the scaladoc check when a build asks for it. The scaladoc job restores the store because it
-    * compiles, and it does not save: the suite is the writer. It does not wait for the suite. Versions, plugin docs,
-    * deploy, workflow, and release do not restore these. This workflow does not fetch a JDK, so it emits no JDK key.
-    * Node is installed for a JavaScript module, or when Playwright is installed. `setup-node` does not set
-    * `cache: npm`: that key is a package lock, and Chekhov does not read it. The test job runs `npm ci` when it runs a
-    * JavaScript module and the repo root has `package-lock.json`. LLVM is installed for a native module. The runner is
-    * `ubuntu-26.04`, so a miss downloads `LLVM-<revision>-Linux-X64.tar.xz` from the llvm-project release and unpacks
-    * it. A hit does not. The step runs either way: it checks `clang` and puts `bin` on `PATH`. Chekhov reads Playwright
-    * from `~/.cache/chekhov`. An unset `PLAYWRIGHT_BROWSERS_PATH` is `~/.cache/ms-playwright` on this runner. A
-    * Playwright revision installs the browser even when no module is Firefox, because a JVM suite can launch it.
-    * `npm install` and `install firefox` run when that cache misses. The step still runs on a hit, checks the package,
-    * and runs `install-deps`: the runner does not cache system packages with the browsers. Coursier is the Linux
-    * default of `Resolve.coursier` when `COURSIER_CACHE` is unset. `hashFiles` names the build file while the build
-    * resolves, and the pin while it is locked. No step sets `restore-keys`. Every job that runs `./histos` installs
-    * Histos the way the build chose and does not install a JDK or the `cs` binary.
+  /** Job-scoped tools for the selected cells. Verify prepares scaladoc's tools only when requested and shares one
+    * restore of the compile store across all checks. Compile saves that store for its readers. Node is installed for a
+    * JavaScript module, or when Playwright is installed. `setup-node` does not set `cache: npm`: that key is a package
+    * lock, and Chekhov does not read it. The test job runs `npm ci` when it runs a JavaScript module and the repo root
+    * has `package-lock.json`. LLVM is installed for a native module. The runner is `ubuntu-26.04`, so a miss downloads
+    * `LLVM-<revision>-Linux-X64.tar.xz` from the llvm-project release and unpacks it. A hit does not. The step runs
+    * either way: it checks `clang` and puts `bin` on `PATH`. Chekhov reads Playwright from `~/.cache/chekhov`. An unset
+    * `PLAYWRIGHT_BROWSERS_PATH` is `~/.cache/ms-playwright` on this runner. A Playwright revision installs the browser
+    * even when no module is Firefox, because a JVM suite can launch it. `npm install` and `install firefox` run when
+    * that cache misses. The step still runs on a hit, checks the package, and runs `install-deps`: the runner does not
+    * cache system packages with the browsers. Coursier is the Linux default of `Resolve.coursier` when `COURSIER_CACHE`
+    * is unset. `hashFiles` names the build file while the build resolves, and the pin while it is locked. No step sets
+    * `restore-keys`. Every job that runs `./histos` installs Histos the way the build chose and does not install a JDK
+    * or the `cs` binary.
     */
   private def steps(
       tools: RunnerTools,
@@ -844,12 +838,14 @@ object Workflow:
       scope: MatrixScope,
       install: NpmInstall,
   ): List[String] =
+    toolSteps(tools, need, scope, install) ++ coursierStep(resolution)
+
+  private def toolSteps(tools: RunnerTools, need: ToolNeed, scope: MatrixScope, install: NpmInstall): List[String] =
     nodeStep(if need.node then tools.node else None, scope) ++
       npmCi(install) ++
       llvmStep(if need.llvm then tools.llvm else None, scope) ++
       opensslStep(need.openssl, scope) ++
-      playwrightStep(if need.playwright then tools.playwright else None, tools.browsers, scope) ++
-      coursierStep(resolution)
+      playwrightStep(if need.playwright then tools.playwright else None, tools.browsers, scope)
 
   private def npmCi(install: NpmInstall): List[String] =
     install match
@@ -1042,23 +1038,16 @@ object Workflow:
                |exit "$$status"""".stripMargin
         ) ++ cell.toList.map(text => s"        if: $text")
 
-  /** PR base, else the last successful push on this branch, else `all`. A failed ancestor check keeps `all`. */
-  private val diffBase: String =
-    """base=all
-      |if [ "$GITHUB_EVENT_NAME" = "pull_request" ]; then
-      |  base="$PR_BASE"
-      |elif [ "$GITHUB_EVENT_NAME" = "push" ]; then
-      |  last=$(gh api "/repos/${GITHUB_REPOSITORY}/actions/workflows/ci.yml/runs?event=push&status=success&branch=${GITHUB_REF_NAME}&per_page=1" --jq '.workflow_runs[0].head_sha // empty' || true)
-      |  if [ -n "$last" ] && git merge-base --is-ancestor "$last" HEAD; then
-      |    base="$last"
-      |  fi
-      |fi""".stripMargin
+  private val diffBaseEnv: List[String] = List(
+    "        env:",
+    "          GH_TOKEN: ${{ github.token }}",
+    "          PR_BASE: ${{ github.event.pull_request.base.sha }}",
+  )
 
   private def affectedJob(graph: ProjectGraph)(using RenderingShip): String =
     val script = runScript(
-      diffBase + "\n" +
-        """modules=$(./histos affected --base "$base" || echo '["all"]')
-          |echo "modules=$modules" >> "$GITHUB_OUTPUT"""".stripMargin
+      """modules=$(./histos affected || echo '["all"]')
+        |echo "modules=$modules" >> "$GITHUB_OUTPUT"""".stripMargin
     )
     (List(
       "  affected:"
@@ -1072,13 +1061,8 @@ object Workflow:
       "      modules: ${{ steps.affected.outputs.modules }}",
       "    steps:",
     ) ++ fullGitCheckout() ++ CiInstall.prepare(graph) ++ SupplyYaml.preflight(graph, "affected") ++ List(
-      "      - id: affected",
-      "        env:",
-      "          GH_TOKEN: ${{ github.token }}",
-      "          PR_BASE: ${{ github.event.pull_request.base.sha }}",
-      "        run: |",
-      script,
-    )).mkString("\n")
+      "      - id: affected"
+    ) ++ diffBaseEnv ++ List("        run: |", script)).mkString("\n")
 
   /** A push to the default branch fills `main` and saves the store. Rebuild compiles. CopyIndex copies the pull-request
     * index alongside required main verification.
@@ -1246,8 +1230,8 @@ object Workflow:
   /** Restore, then the work, then save. The work writes new products into the restored store. A taken key is deleted
     * and saved again, because GitHub will not replace one. The delete step always runs. It calls the API only when the
     * restore hit, because a miss has no key to replace. A matrix is more than one writer, so it does not open this
-    * scope. The compile job restores and saves. Test, scaladoc, coverage, compatibility, and a site job restore and do
-    * not save. Format, versions, deploy, workflow, and release do not either.
+    * scope. Compile restores and saves the store. Test, verify, coverage, and site builds restore it without saving
+    * under its key. Format, deploy, and release skip the store.
     */
   private val StorePath = "~/.cache/histos"
 
@@ -1286,10 +1270,8 @@ object Workflow:
       s"          key: ${quote(storeKey)}",
     )
 
-  /** The test step only. A pull request is `pr/<n>`. Any other run of this file is a push to the default branch, and
-    * that event is the `main` cache namespace: `CacheNamespace.Main`, not the git branch name. Docs, deploy, versions,
-    * workflow, and release do not set it. None of them `needs` a cache job or restores a remote disk. This render does
-    * not emit that job: the remote URI is configuration.
+  /** Write scope for compile and test. A pull request uses `pr/<n>`; other runs use `CacheNamespace.Main`. Verify
+    * restores the compile store but does not set a write scope. A remote cache URI remains build configuration.
     */
   private val cacheNamespace: String =
     "${{ case(github.event_name == 'pull_request', format('pr/{0}', github.event.pull_request.number), 'main') }}"
@@ -1301,17 +1283,7 @@ object Workflow:
       case Promote.CopyIndex =>
         "./histos cache promote --from pr/${{ github.event.pull_request.number }} --to main"
 
-  /** A writing step. The namespace is the caller's. The mode is write, and a laptop that copies this file still opens
-    * as read.
-    */
-  /** The same base script as `affected`, then `publish check`. */
-  private def proofStep(command: String): List[String] =
-    script(diffBase + "\n" + command) ++ List(
-      "        env:",
-      "          GH_TOKEN: ${{ github.token }}",
-      "          PR_BASE: ${{ github.event.pull_request.base.sha }}",
-    )
-
+  /** A writing step. The namespace is the caller's and the mode is write. */
   private def cacheWrite(namespace: String, command: String): List[String] =
     List(
       s"      - run: ${quote(command)}",
@@ -1357,14 +1329,13 @@ object Workflow:
 
   private[workflow] def onDefaultPush: String = OnDefaultPush
 
-  /** Beside the suite. It does not wait for the suite, so a scaladoc warning does not hold the tests. */
-  private def docJob(graph: ProjectGraph)(using RenderingShip): String =
-    val modules   = graph.projects.collect { case module: Module => module }
-    val published = graph.catalog.ships.flatMap(_.members.toList)
-    val chosen    = modules.filter(module => published.contains(module.name))
-    val prepare   = steps(
+  private def verifyTools(graph: ProjectGraph): List[String] =
+    val published = graph.catalog.ships.flatMap(_.members.toList).toSet
+    val chosen    = graph.projects.collect {
+      case module: Module if graph.docCheck == DocCheck.On && published.contains(module.name) => module
+    }
+    toolSteps(
       graph.runnerTools,
-      graph.resolution,
       toolNeed(
         graph,
         chosen.flatMap(module =>
@@ -1379,19 +1350,6 @@ object Workflow:
       MatrixScope.Whole,
       NpmInstall.Off,
     )
-    val lines = List(
-      "  scaladoc:"
-    ) ++ afterCompile(graph) ++ verifyNeeds ++ List(
-      s"    runs-on: $Runner"
-    ) ++ jobLimit(graph) ++ List(
-      "    permissions:",
-      "      contents: read",
-      "    steps:",
-      s"      - uses: $Checkout",
-    ) ++ coursierCli(graph, "scaladoc") ++ prepare ++ storeRestore ++ List(
-      s"      - run: ${quote("./histos run doc")}"
-    )
-    lines.mkString("\n")
 
   /** Beside the suite. It does not wait for the suite. A floor on the ask is a flag. Excludes recorded on the build are
     * flags too. No floor does not fail on a rate.
@@ -1492,25 +1450,46 @@ object Workflow:
       "./histos compile --tests",
     ) ++ storeSave).mkString("\n")
 
-  /** The required check. It runs on a pull request and runs the full doctor. */
-  private def workflowJob(graph: ProjectGraph)(using RenderingShip): String =
-    (List(
-      "  workflow:"
-    ) ++ verifyIf ++ afterAffected(Nil) ++ List(
-      s"    runs-on: $Runner"
-    ) ++ jobLimit(graph) ++ List(
-      "    permissions:"
-    ) ++ List(
+  private def stockVerifyJob(graph: ProjectGraph)(using RenderingShip): String =
+    val catalog  = graph.catalog.ships.nonEmpty
+    val versions = if catalog then namedCheck("Versions", "./histos run versions") else Nil
+    val proof    = if catalog then namedCheck("Compatibility", "./histos publish check") ++ diffBaseEnv else Nil
+    val doc      = graph.docCheck match
+      case DocCheck.On  => namedCheck("Scaladoc", "./histos run doc")
+      case DocCheck.Off => Nil
+    val actions = if catalog then List("      actions: read") else Nil
+    val store   = if compiles(graph) then storeRestore else Nil
+    val server  = if catalog || doc.nonEmpty then verificationServer else Nil
+    (List("  verify:") ++ afterCompile(graph) ++ verifyIf ++ List(s"    runs-on: $Runner") ++ jobLimit(graph) ++ List(
+      "    permissions:",
       "      contents: read",
-      "    steps:",
-    ) ++ fullGitCheckout() ++ CiInstall.originHead ++ CiInstall.steps(graph) ++ SupplyYaml.preflight(
-      graph,
-      "workflow",
-    ) ++ SupplyYaml.fullDoctor(
-      graph.supply.updates.author
-    ) ++ List(
-      "      - run: \"./histos workflow --check\""
-    )).mkString("\n")
+    ) ++ actions ++ SupplyYaml.verifyPermissions(graph) ++ List(
+      "    steps:"
+    ) ++ fullGitCheckout() ++ CiInstall.originHead ++ coursierCli(graph, "verify") ++ verifyTools(graph) ++ store ++
+      SupplyYaml.advisoryCache ++ SupplyYaml.fullDoctor(graph.supply.updates.author) ++
+      server ++ namedCheck("Generated workflows", "./histos workflow --check") ++
+      SupplyYaml.verifyAudit(graph) ++ versions ++ proof ++ doc).mkString("\n")
+
+  /** Keep the loaded graph and compiler warm across the build-facing checks on this runner. */
+  private val verificationServer: List[String] = List(
+    "      - name: Start verification server",
+    "        run: |",
+    runScript(
+      """log="$RUNNER_TEMP/histos-verify-server.log"
+        |nohup ./histos server </dev/null >"$log" 2>&1 &
+        |server=$!
+        |for ((attempt = 0; attempt < 120; attempt++)); do
+        |  if ! kill -0 "$server" 2>/dev/null; then break; fi
+        |  if test -s .histos/server.json; then exit 0; fi
+        |  sleep 1
+        |done
+        |cat "$log" >&2
+        |exit 1""".stripMargin
+    ),
+  )
+
+  private[workflow] def namedCheck(name: String, command: String): List[String] =
+    List(s"      - name: ${quote(name)}", s"        run: ${quote(command)}")
 
   def requiredJobs(graph: ProjectGraph): List[String] =
     val suite = if graph.projects.exists:
@@ -1518,10 +1497,6 @@ object Workflow:
         case _: Aggregate   => false
     then List("test")
     else Nil
-    val catalog =
-      if graph.catalog.ships.isEmpty then Nil
-      else List("versions", "compatibility")
-    val doc    = if graph.docCheck == DocCheck.On then List("scaladoc") else Nil
     val format = graph.formatting match
       case Formatting.Off         => Nil
       case Formatting.Scalafmt(_) => List("format")
@@ -1531,37 +1506,7 @@ object Workflow:
     val compiled = if compiles(graph) then List(compileJobName) else Nil
     List(
       "affected"
-    ) ++ compiled ++ List(
-      "workflow",
-      graph.supply.checkName.value,
-    ) ++ suite ++ catalog ++ doc ++ format ++ coverage ++ graph.verify.map(_.name.value)
-
-  private def compatibilityJob(graph: ProjectGraph)(using RenderingShip): String =
-    (List("  compatibility:") ++ afterCompile(graph) ++ verifyNeeds ++ List(
-      s"    runs-on: $Runner"
-    ) ++ jobLimit(graph) ++ List(
-      "    permissions:",
-      "      contents: read",
-      "    steps:",
-      s"      - uses: $Checkout",
-    ) ++ CiInstall.steps(graph) ++ coursierStep(graph.resolution) ++ storeRestore ++ proofStep(
-      """./histos publish check --base "$base""""
-    )).mkString("\n")
-
-  private def versionsJob(graph: ProjectGraph)(using RenderingShip): String =
-    (List(
-      "  versions:"
-    ) ++ verifyIf ++ afterAffected(Nil) ++ List(
-      s"    runs-on: $Runner"
-    ) ++ jobLimit(graph) ++ List(
-      "    permissions:"
-    ) ++ List(
-      "      contents: read",
-      "    steps:",
-      s"      - uses: $Checkout",
-    ) ++ CiInstall.steps(graph) ++ SupplyYaml.preflight(graph, "versions") ++ List(
-      "      - run: \"./histos run versions\""
-    )).mkString("\n")
+    ) ++ compiled ++ List("verify") ++ suite ++ format ++ coverage ++ graph.verify.map(_.name.value)
 
   /** `affected` installs the toolchain. Every later job in this workflow waits for that install. */
   private def afterAffected(extra: List[String]): List[String] =
@@ -1575,9 +1520,8 @@ object Workflow:
     afterAffected(compileGate(graph))
 
   private def testPrerequisites(graph: ProjectGraph): List[String] =
-    val versions = if graph.catalog.ships.nonEmpty then List("versions") else Nil
-    val plugin   = graph.verify.collect { case VerifyTask(name, VerifyRun.PluginBeforeTests(_), _) => name.value }
-    afterAffected(compileGate(graph) ++ versions ++ List("workflow", graph.supply.checkName.value) ++ plugin)
+    val plugin = graph.verify.collect { case VerifyTask(name, VerifyRun.PluginBeforeTests(_), _) => name.value }
+    afterAffected(compileGate(graph) ++ List("verify") ++ plugin)
 
   /** Format, then compile. Empty when this graph has neither. */
   private[workflow] def compileGate(graph: ProjectGraph): List[String] =

@@ -46,7 +46,7 @@ import histos.toolchain.Runtimes
 import histos.mcp.HistosMcp
 import histos.resolve.{Resolve, ResolveError}
 import histos.task.{RunId, TaskError, TaskId}
-import histos.workflow.{Affected, WorkflowAction}
+import histos.workflow.{Affected, DiffBase, WorkflowAction}
 import histos.testrun.{
   ModuleTestError,
   SuitePattern,
@@ -93,7 +93,7 @@ enum Command:
       excludes: histos.coverage.Excludes,
       scala: histos.ScalaSelection = histos.ScalaSelection.All,
   )
-  case Affected(base: String)
+  case Affected(base: Option[String])
   case Watch(command: Command, args: List[String])
   case Compile(
       projects: List[ProjectName],
@@ -328,7 +328,7 @@ object Cli:
         case LauncherError.Absent(_) => ZIO.succeed(None)
 
   val usageText: String =
-    "usage: histos (version | graph | run <name> [--platform <jvm|js|native>] [--scala <2.13|3|version>] [--main <class>] | test [project ...] [--platform <jvm,js,native>] [--scala <2.13|3|version>] [--suite <json>] [--affected <json>] [--quick] [--only <patterns>] [--test <terms>] [--tag <names>] [--ignore-tag <names>] | coverage [--scala <2.13|3|version>] [--platform jvm] [--min-stmt <n>] [--min-branch <n>] [--min-stmt-file <n>] [--min-branch-file <n>] [--min-stmt-package <n>] [--min-branch-package <n>] [--exclude-class <regex>] [--exclude-file <regex>] [project ...] | affected --base <sha> | ~ <command> | compile [project ...] [--platform <jvm,js,native>] [--scala <2.13|3|version>] [--tests] | clean [project ...] [--full] | assembly <module> ... | publish check [--base <sha|all>] [token ...] | publish local [--base <sha|all>] [token ...] | publish snapshots [token ...] | publish release [token ...] [--automatic] | publish assets [token ...] | publish promote <deployment> | publish drop <deployment> | observe | mcp | bsp | server | portal | reload | reboot | cancel <id> | new [--bare] [--yes] [--branch <name>] <name> | init [--bare] [--yes] [--from sbt|zipx] [--branch <name>] | cache path | cache list | cache clean [--dry-run] | cache promote --from <namespace> --to <namespace> | cache forget <namespace|module> | cache verify [module ...] | resolve [--update | --check | --refresh [module ...]] [--lock=offer|update|local|frozen] | workflow [--check | --update] | --explain <check-id> | doctor [project ...] [--area <area>] [--json] [--preflight <job>] [--verbose] [--fix] [--yes] | deps (check | update [--yes] [--security] | audit [--report] | pr [--security] [--open] | alert | snapshot [--submit]) | setup supply-chain [--from zipx] [--fix] [--yes] | preview compile [project ...] [--platform <jvm,js,native>] [--scala <2.13|3|version>] | preview test [project ...] [--platform <jvm,js,native>] [--scala <2.13|3|version>] [--suite <json>] [--affected <json>] [--quick] [--only <patterns>] [--test <terms>] [--tag <names>] [--ignore-tag <names>] | preview publish local [token ...] | preview publish snapshots [token ...] | preview clean [project ...] [--full] | preview run <name> [--platform <jvm|js|native>] [--scala <2.13|3|version>] [--main <class>] | completion [install] [zsh|bash])"
+    "usage: histos (version | graph | run <name> [--platform <jvm|js|native>] [--scala <2.13|3|version>] [--main <class>] | test [project ...] [--platform <jvm,js,native>] [--scala <2.13|3|version>] [--suite <json>] [--affected <json>] [--quick] [--only <patterns>] [--test <terms>] [--tag <names>] [--ignore-tag <names>] | coverage [--scala <2.13|3|version>] [--platform jvm] [--min-stmt <n>] [--min-branch <n>] [--min-stmt-file <n>] [--min-branch-file <n>] [--min-stmt-package <n>] [--min-branch-package <n>] [--exclude-class <regex>] [--exclude-file <regex>] [project ...] | affected [--base <sha|all>] | ~ <command> | compile [project ...] [--platform <jvm,js,native>] [--scala <2.13|3|version>] [--tests] | clean [project ...] [--full] | assembly <module> ... | publish check [--base <sha|all>] [token ...] | publish local [--base <sha|all>] [token ...] | publish snapshots [token ...] | publish release [token ...] [--automatic] | publish assets [token ...] | publish promote <deployment> | publish drop <deployment> | observe | mcp | bsp | server | portal | reload | reboot | cancel <id> | new [--bare] [--yes] [--branch <name>] <name> | init [--bare] [--yes] [--from sbt|zipx] [--branch <name>] | cache path | cache list | cache clean [--dry-run] | cache promote --from <namespace> --to <namespace> | cache forget <namespace|module> | cache verify [module ...] | resolve [--update | --check | --refresh [module ...]] [--lock=offer|update|local|frozen] | workflow [--check | --update] | --explain <check-id> | doctor [project ...] [--area <area>] [--json] [--preflight <job>] [--verbose] [--fix] [--yes] | deps (check | update [--yes] [--security] | audit [--report] | pr [--security] [--open] | alert | snapshot [--submit]) | setup supply-chain [--from zipx] [--fix] [--yes] | preview compile [project ...] [--platform <jvm,js,native>] [--scala <2.13|3|version>] | preview test [project ...] [--platform <jvm,js,native>] [--scala <2.13|3|version>] [--suite <json>] [--affected <json>] [--quick] [--only <patterns>] [--test <terms>] [--tag <names>] [--ignore-tag <names>] | preview publish local [token ...] | preview publish snapshots [token ...] | preview clean [project ...] [--full] | preview run <name> [--platform <jvm|js|native>] [--scala <2.13|3|version>] [--main <class>] | completion [install] [zsh|bash])"
 
   def parse(args: List[String]): IO[CliParseError, Command] =
     Grammar.parse(args)
@@ -344,7 +344,7 @@ object Cli:
     val peeled = ColorFlag.peel(args)
     appearance(peeled.color, peeled.truecolor, peeled.log).flatMap { view =>
       given Appearance = view
-      Connection.ensure(repo).ignore *>
+      ZIO.whenDiscard(!peeled.args.headOption.contains("affected"))(Connection.ensure(repo).ignore) *>
         parseLine(peeled.args).foldZIO(
           {
             case CliParseError.UnknownRoot(_) =>
@@ -771,7 +771,7 @@ object Cli:
         val prepare = UpgradeNotice
           .advice(repo)
           .flatMap(lag => ZIO.foreachDiscard(lag)(found => sayError(found.text))) *> Connection.ensure(repo).ignore
-        ZIO.whenDiscard(project)(prepare) *>
+        ZIO.whenDiscard(project && !peeled.args.headOption.contains("affected"))(prepare) *>
           parseLine(peeled.args).foldZIO(
             {
               case CliParseError.UnknownRoot(_) =>
@@ -1750,9 +1750,12 @@ object Cli:
       tokens: List[histos.publish.PublishToken],
       base: Option[String],
   )(using Appearance, LockChoice): URIO[Local, Completed] =
-    proofScope(repo, apiJar, base).flatMap: scope =>
-      val call = Call.PublishCheck(tokens, scope)
-      attach(repo, call, locally(repo, apiJar, call))
+    DiffBase
+      .resolve(repo, base)
+      .flatMap(resolved => proofScope(repo, apiJar, resolved.refName))
+      .flatMap: scope =>
+        val call = Call.PublishCheck(tokens, scope)
+        attach(repo, call, locally(repo, apiJar, call))
 
   private def publishLocal(
       repo: Path,
@@ -2043,18 +2046,25 @@ object Cli:
   private[histos] def affected(
       repo: Path,
       apiJar: Path,
-      base: String,
+      base: Option[String],
   ): URIO[Loader & Scope & ContentStore & Resolve, Completed] =
-    ZIO
-      .serviceWithZIO[Loader](_.load(repo, apiJar))
-      .either
-      .flatMap:
-        case Left(error) =>
-          ZIO.succeed(Completed(CliExit.Failed, "", error.message, Playback.Held))
-        case Right(loaded) =>
-          val diff = if base == "all" then ZIO.none else changed(repo, base).option
-          diff.map: found =>
-            Completed(CliExit.Success, s"${Affected.report(loaded.graph, base, found)}\n", "", Playback.Held)
+    def report(text: String): Completed = Completed(CliExit.Success, s"$text\n", "", Playback.Held)
+    DiffBase
+      .resolve(repo, base)
+      .flatMap: resolved =>
+        ZIO
+          .foreach(resolved.refName)(ref => changed(repo, ref).option)
+          .map(_.flatten)
+          .flatMap:
+            case None        => ZIO.succeed(report("""["all"]"""))
+            case Some(Nil)   => ZIO.succeed(report("[]"))
+            case Some(paths) =>
+              ZIO
+                .serviceWithZIO[Loader](_.load(repo, apiJar))
+                .fold(
+                  error => Completed(CliExit.Failed, "", error.message, Playback.Held),
+                  loaded => report(Affected.encode(Affected.decide(loaded.graph, paths))),
+                )
 
   /** Why `git diff` named no files. `affected` then selects the whole suite. */
   private[histos] enum DiffFault:
@@ -2073,7 +2083,7 @@ object Cli:
     for
       running <- ZIO
         .attemptBlocking(
-          ProcessBuilder("git", "diff", "--name-only", s"$base...HEAD")
+          ProcessBuilder("git", "diff", "--name-only", "--no-ext-diff", "--end-of-options", s"$base...HEAD", "--")
             .directory(repo.toFile)
             .redirectError(ProcessBuilder.Redirect.DISCARD)
             .start()
@@ -2841,7 +2851,7 @@ object Cli:
         stamped.flatMap: at =>
           inProcessReady(repo)((api, machine) => withLoader(machine)(cover(repo, api, machine, asked, at)))
       case Command.Affected(base) =>
-        inProcessReady(repo)((api, machine) => withLoader(machine)(affected(repo, api, base)))
+        inProcess(repo)((api, machine) => withLoader(machine)(affected(repo, api, base)))
       case Command.Watch(inner, args) =>
         Operation.operation(inner) match
           case Left(error)    => ZIO.succeed(Completed(CliExit.Usage, "", error.message, Playback.Held))
@@ -2900,7 +2910,10 @@ object Cli:
       case Command.Assembly(modules) =>
         served(repo, Call.Assembly(modules))
       case Command.PublishCheck(tokens, base) =>
-        dispatchScope(repo, base)(scope => served(repo, Call.PublishCheck(tokens, scope)))
+        DiffBase
+          .resolve(repo, base)
+          .flatMap: resolved =>
+            dispatchScope(repo, resolved.refName)(scope => served(repo, Call.PublishCheck(tokens, scope)))
       case Command.PublishLocal(tokens, base) =>
         dispatchScope(repo, base)(scope => served(repo, Call.PublishLocal(tokens, scope)))
       case Command.PublishWithdraw =>

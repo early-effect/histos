@@ -84,10 +84,12 @@ the handoff without relying on a temporary source-launcher script.
 them. It writes no Ivy files and moves no snapshot pointer. `histos publish local` writes
 the snapshot coordinate of your current commit into the local Ivy repository and does not
 upload it, so another project on this machine can depend on it before you publish anywhere
-else. Both follow
-the same selection as `histos affected`: a build file, a failed diff, `--base all`, or no
-base compares every published JVM member. A member the diff did not select is named and
-is not reported as compatible.
+else. Both use the affected-module selection. A build file, a failed diff, or `--base all`
+compares every published JVM member. With no explicit base, `publish check` uses the same
+GitHub Actions base as `histos affected`: the pull request base, or the latest successful
+push run on that branch whose commit is an ancestor of `HEAD`. Without a usable CI base,
+`publish check` compares all JVM members. `publish local` also compares all of them by
+default. A member the diff did not select is reported as skipped.
 
 `histos publish snapshots` publishes that same coordinate to the snapshot repository.
 `histos publish release` publishes the ship number. It runs only when
@@ -127,8 +129,8 @@ binary problems require a minor bump. A catalog number that already covers the r
 component passes.
 
 Job preflight is product-independent: it checks prerequisites before compilation,
-not compatibility of classes that do not exist yet. A catalog's `compatibility` job runs
-`histos publish check`. Generated workflows do not run `histos publish local`. Preflight
+not compatibility of classes that do not exist yet. The `verify` job's Compatibility step
+runs `histos publish check` when the catalog contains a ship. Generated workflows do not run `histos publish local`. Preflight
 does not compile the world and then ask doctor to read classfiles. Missing or incomplete
 evidence fails the check.
 

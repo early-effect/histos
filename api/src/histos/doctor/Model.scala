@@ -127,11 +127,11 @@ object FixMode:
 
 /** Where doctor runs in generated workflows. Neither value adds a job. */
 enum DoctorPlacement:
-  /** Every generated job starts with `./histos doctor --preflight`, and the `workflow` job also runs the full doctor.
+  /** Every generated job starts with `./histos doctor --preflight`, and the `verify` job also runs the full doctor.
     */
   case PreflightPlusWorkflowJob
 
-  /** The `workflow` job runs the full doctor. No per-job preflight step is rendered. */
+  /** The `verify` job runs the full doctor. No per-job preflight step is rendered. */
   case WorkflowJobOnly
 end DoctorPlacement
 

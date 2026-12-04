@@ -2,17 +2,7 @@ package histos.plugin
 
 import histos.supply.Snapshot
 import histos.version.Catalog
-import histos.{
-  BuildError,
-  CiFault,
-  CoverageJob,
-  DocCheck,
-  Formatting,
-  Module,
-  PluginGraphFault,
-  ProjectGraph,
-  ProjectName,
-}
+import histos.{BuildError, CiFault, CoverageJob, Formatting, Module, PluginGraphFault, ProjectGraph, ProjectName}
 
 /** One rendered job, the plugin that contributed it, and the workflow file it belongs in. */
 final case class Placed(file: WorkflowFile, plugin: PluginId, render: JobRender)
@@ -62,21 +52,19 @@ object JobCheck:
 
   private def stock(graph: ProjectGraph): List[JobName] =
     val modules  = graph.projects.collect { case module: Module => module }
-    val base     = List(JobName("workflow"), JobName("affected"))
+    val base     = List(JobName("verify"), JobName("affected"))
     val compiled = if modules.nonEmpty then List(JobName("cache-seed"), JobName("compile")) else Nil
     val suite    = if modules.exists(_.lane == histos.TestLane.Suite) then List(JobName("test")) else Nil
-    val doc      = if graph.docCheck == DocCheck.On then List(JobName("scaladoc")) else Nil
     val coverage = graph.coverage match
       case CoverageJob.Off    => Nil
       case CoverageJob.Ask(_) => List(JobName("coverage"))
     val format = graph.formatting match
       case Formatting.Off         => Nil
       case Formatting.Scalafmt(_) => List(JobName("format"))
-    val versions = if graph.catalog.ships.nonEmpty then List(JobName("versions"), JobName("compatibility")) else Nil
     val snapshot = graph.supply.snapshot match
       case Snapshot.Off                  => Nil
       case Snapshot.OnPushToDefault(job) => List(job)
-    base ++ compiled ++ suite ++ doc ++ coverage ++ format ++ versions ++ snapshot :+ graph.supply.checkName
+    base ++ compiled ++ suite ++ coverage ++ format ++ snapshot
 
   private def verifyIds(names: List[JobName], occupied: Set[JobName]): Either[BuildError, Unit] =
     duplicateBy(names)(_.key) match

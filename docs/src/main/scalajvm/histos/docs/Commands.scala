@@ -227,8 +227,12 @@ file or each package. The run fails when a floor is missed. `--exclude-class` an
     ),
     section("affected")(
       md"""
-`histos affected --base <sha>` prints the modules whose sources differ from that commit.
-You use the list to decide what to test, or you pass it to `histos test --affected`.
+`histos affected [--base <sha|all>]` prints the affected modules as JSON without running
+any build tasks. Use the list to decide what to test or pass it to `histos test --affected`.
+Without `--base`, GitHub Actions uses the pull request base SHA or the latest successful
+push run on the same branch if its commit is an ancestor of `HEAD`. Other events and
+unusable bases select `["all"]`. Use `--base all` to force that selection.
+`histos publish check` uses the same default.
 """
     ),
     section("One native test binary")(

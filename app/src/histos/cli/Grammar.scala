@@ -46,7 +46,7 @@ object Grammar:
     case Run(name: String, platform: Option[String])
     case Test(tokens: List[String])
     case Coverage(projects: List[String], floors: histos.FloorInput)
-    case Affected(base: String)
+    case Affected(base: Option[String])
     case Compile(projects: List[String])
     case Clean(tokens: List[String])
     case Assembly(modules: List[String])
@@ -122,7 +122,7 @@ object Grammar:
           ),
         )
     }
-  private val affected   = CliCommand("affected", Options.text("base")).map(Wire.Affected(_))
+  private val affected   = CliCommand("affected", Options.text("base").optional).map(Wire.Affected(_))
   private val compile    = CliCommand("compile", Args.text("project").*).map(names => Wire.Compile(names.toList))
   private val cleanBuild = CliCommand("clean", Args.text("token").*).map(tokens => Wire.Clean(tokens.toList))
   private val assembly   =

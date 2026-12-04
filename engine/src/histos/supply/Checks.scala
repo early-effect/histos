@@ -37,6 +37,8 @@ final case class GitHubView(
 object SupplyChecks:
   val owned: Set[Ecosystem] = Set(Ecosystem.GithubActions, Ecosystem.Maven)
 
+  private val verification = JobName("verify")
+
   /** Every id `run` can emit, apart from a refusal. A probe passes the ids it actually read. */
   val all: Set[String] = Set(
     "supply.app-installed",
@@ -77,7 +79,7 @@ object SupplyChecks:
       secret(view, policy),
       permission(view),
       token(view),
-      required(view, policy),
+      required(view),
       signing(view, policy),
       overlap(view),
       security(view),
@@ -172,7 +174,7 @@ object SupplyChecks:
         policy.updates.author.secretNames.find(name => !view.secrets.contains(name.value)) match
           case None       => ok("supply.secret-missing", "secrets are set")
           case Some(name) =>
-            found(SupplyDiagnostic.SecretMissing(name, policy.checkName, view.repo, view.owner))
+            found(SupplyDiagnostic.SecretMissing(name, verification, view.repo, view.owner))
 
   private def blindSecret(view: GitHubView, policy: SupplyChain, why: Blind): Outcome =
     policy.updates.author.secretNames match
@@ -203,20 +205,19 @@ object SupplyChecks:
       case Some(other)               => found(SupplyDiagnostic.AppTokenFailed(other))
       case None                      => sightless(view.venue, Probe.JobEnv, SupplyDiagnostic.AppTokenUnreported)
 
-  private def required(view: GitHubView, policy: SupplyChain): Outcome =
+  private def required(view: GitHubView): Outcome =
     view.rulesSight match
       case Sight.Unseen =>
         sightless(view.venue, Probe.GitHubRead, SupplyDiagnostic.RuleBlind(Some(view.repo), Blind.Refused))
       case Sight.Unreadable =>
         sightless(view.venue, Probe.GitHubRead, SupplyDiagnostic.RuleBlind(Some(view.repo), Blind.Unreadable))
       case Sight.Known =>
-        if view.required.exists(_.value == policy.checkName.value) then
-          ok("supply.required-check", policy.checkName.value)
+        if view.required.contains(verification) then ok("supply.required-check", verification.value)
         else
           found(
             SupplyDiagnostic.RequiredCheckMissing(
               view.defaultBranch,
-              policy.checkName,
+              verification,
               view.required,
               view.rule,
               view.repo,

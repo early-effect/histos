@@ -55,9 +55,19 @@ so the job stays on `java -jar`. CI does not pack this checkout and hand that ja
 the next job. There is no generated `publish` job, and Histos does not generate a
 `client` job.
 
-A catalog with a ship also gets a `compatibility` job. It runs `histos publish check`.
-`histos publish local` stays a command you run on a machine. It writes the local Ivy
-repository and does not upload, so a generated workflow cannot install its result.
+The `verify` job runs doctor, the generated workflow check, and the supply-chain audit
+as named steps. Catalogs with ships also run versions and `histos publish check`.
+Builds that enable `docCheck` run scaladoc. The job restores the compile store once,
+uses the setup's Coursier cache, and prepares the required scaladoc tools, including
+cached LLVM for Native. The build-facing checks share a warm Histos server on that
+runner. Compile is the only one of those jobs that saves the compile store key.
+
+When upgrading from separate checks, use `verify` in required status checks and in
+plugin job dependencies that previously named one of the merged jobs.
+`SupplyChain.checkName` labels the dependency audit step.
+
+`histos publish local` writes to the local Ivy repository on your machine; it does
+not upload artifacts that a runner could install.
 """,
       cite[histos.workflow.CiInstall.type](_.ActionPath),
       cite[histos.workflow.Workflow.type](_.requiredJobs),

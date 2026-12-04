@@ -9,12 +9,6 @@ object SupplyYaml:
   val depsName: String  = "histos-deps.yml"
   val auditName: String = "histos-audit.yml"
 
-  /** A hermetic build checks the lock. A solved build has no lock to check. */
-  def resolveCheck(graph: ProjectGraph): List[String] =
-    graph.resolution match
-      case Resolution.Lock  => List("      - run: ./histos resolve --check")
-      case Resolution.Solve => Nil
-
   def preflight(graph: ProjectGraph, job: String): List[String] =
     graph.supply.placement match
       case DoctorPlacement.WorkflowJobOnly          => Nil
@@ -24,41 +18,31 @@ object SupplyYaml:
   def files(graph: ProjectGraph)(using RenderingShip): List[RenderedWorkflow] =
     RenderedWorkflow(depsName, deps(graph)) :: audit(graph).toList
 
-  def supplyChain(graph: ProjectGraph)(using RenderingShip): String =
-    val policy = graph.supply
-    val name   = policy.checkName.value
-    val issues =
-      policy.advisories.onMain match
-        case MainAlert.Issue(_)  => List("      issues: write")
-        case MainAlert.CheckOnly => Nil
-    (List(
-      s"  $name:"
-    ) ++ List(
-      "    needs: [affected]",
-      s"    runs-on: ${Workflow.runner}",
-    ) ++ Workflow.jobLimit(graph) ++ List(
-      "    permissions:"
-    ) ++ List(
-      "      contents: read"
-    ) ++ issues ++ List(
-      "    steps:"
-    ) ++ Workflow.fullGitCheckout() ++ CiInstall.originHead ++ CiInstall.steps(graph) ++ List(
-      s"      - uses: ${ActionPins.cache.line}",
-      "        with:",
-      "          path: ~/.cache/histos/advisories",
-      "          key: histos-osv-${{ hashFiles('dependencies.lock') }}-${{ github.run_id }}",
-      "          restore-keys: histos-osv-",
-    ) ++ preflight(graph, name) ++ fullDoctor(
-      policy.updates.author
-    ) ++ List(
-      "      - run: ./histos workflow --check"
-    ) ++ resolveCheck(graph) ++ List(
-      "      - run: ./histos deps audit",
-      "      - if: failure() && github.event_name != 'pull_request'",
+  def verifyPermissions(graph: ProjectGraph): List[String] =
+    graph.supply.advisories.onMain match
+      case MainAlert.Issue(_)  => List("      issues: write")
+      case MainAlert.CheckOnly => Nil
+
+  val advisoryCache: List[String] = List(
+    s"      - uses: ${ActionPins.cache.line}",
+    "        with:",
+    "          path: ~/.cache/histos/advisories",
+    "          key: histos-osv-${{ hashFiles('dependencies.lock') }}-${{ github.run_id }}",
+    "          restore-keys: histos-osv-",
+  )
+
+  def verifyAudit(graph: ProjectGraph): List[String] =
+    val lock = graph.resolution match
+      case Resolution.Lock  => Workflow.namedCheck("Dependency lock", "./histos resolve --check")
+      case Resolution.Solve => Nil
+    lock ++ Workflow.namedCheck(graph.supply.checkName.value, "./histos deps audit") ++ List(
+      "        id: audit",
+      "      - name: Dependency alert",
+      "        if: failure() && steps.audit.outcome == 'failure' && github.event_name != 'pull_request'",
       "        run: ./histos deps alert",
       "        env:",
       "          GH_TOKEN: ${{ github.token }}",
-    )).mkString("\n")
+    )
 
   def snapshot(graph: ProjectGraph)(using RenderingShip): Option[String] =
     graph.supply.snapshot match
@@ -219,7 +203,8 @@ object SupplyYaml:
     author match
       case PrAuthor.Actions =>
         List(
-          "      - run: ./histos doctor",
+          "      - name: Doctor",
+          "        run: ./histos doctor",
           "        env:",
           "          GH_TOKEN: ${{ github.token }}",
         )
@@ -234,7 +219,8 @@ object SupplyYaml:
     val present = List(id, key).distinct.map: name =>
       s"          HISTOS_SECRET_PRESENT_$name: $${{ secrets.$name != '' }}"
     mintStep(id, key) ++ List(
-      "      - run: ./histos doctor",
+      "      - name: Doctor",
+      "        run: ./histos doctor",
       "        env:",
     ) ++ present ++ List(
       "          HISTOS_STEP_APP: ${{ steps.app.outcome }}",

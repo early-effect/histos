@@ -6,7 +6,7 @@ import histos.Developer
 
 import zio.IO
 
-/** Every policy has a named default. Pins are strict: a generated `uses` is a full sha. */
+/** `checkName` labels the dependency audit step in `verify`. Action pins are full commit SHAs. */
 final case class SupplyChain(
     checkName: JobName = JobName("supply-chain"),
     extraActions: Map[ActionName, ActionPin] = Map.empty,

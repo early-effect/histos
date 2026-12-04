@@ -98,7 +98,7 @@ private[mcp] object RepoTools:
         .map(Outcome.from)
     for
       affected <- base.tool[BaseArgs](Names.affected, "List affected modules relative to base, or use all.")(args =>
-        Cli.affected(repo, apiJar, args.base).map(Outcome.from)
+        Cli.affected(repo, apiJar, Some(args.base)).map(Outcome.from)
       )
       explained <- affected.tool[ExplainArgs](Names.explain, "Explain a doctor check by id.")(args =>
         ZIO.succeed(Outcome.from(Cli.explain(args.id)))

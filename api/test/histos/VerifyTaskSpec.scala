@@ -68,7 +68,7 @@ object VerifyTaskSpec extends HistosSpec:
       val built = Projects.verify(VerifyTask(JobName("test"), host))(api)
       assertTrue(built == Left(BuildError.Ci(CiFault.VerifyJobTaken(JobName("test")))))
     },
-    test("neither a verify nor a contributed job can reuse the configured supply ID") {
+    test("the audit step label does not occupy a job ID") {
       val name   = JobName("security-check")
       val supply = SupplyChain(checkName = name)
       val verify = Projects.testLog.supplyChain(supply).verify(VerifyTask(name, host))(api)
@@ -76,62 +76,22 @@ object VerifyTaskSpec extends HistosSpec:
         .supplyChain(supply)(api)
         .flatMap: graph =>
           JobCheck.arrange(graph.withPlugins(List(registered(TaskJob(name, TaskName("pack"))))))
-      assertTrue(
-        verify == Left(BuildError.Ci(CiFault.VerifyJobTaken(name))),
-        plugin == Left(BuildError.Ci(CiFault.RenderedJob(name))),
-      )
+      assertTrue(verify.isRight, plugin.isRight)
     },
-    test("the supply ID cannot take the ID of a stock job that is emitted") {
-      val library       = ships(Ship("libs").next(0, 1, 0)(api))
-      val workflow      = JobName("workflow")
-      val versions      = JobName("versions")
-      val compatibility = JobName("compatibility")
-      val snapshot      = JobName("record-deps")
-      val cases         = List(
-        workflow      -> Projects.testLog.supplyChain(SupplyChain(checkName = workflow))(api),
-        versions      -> Projects.testLog.supplyChain(SupplyChain(checkName = versions))(library, api),
-        compatibility -> Projects.testLog.supplyChain(SupplyChain(checkName = compatibility))(library, api),
-        snapshot      -> Projects.testLog.supplyChain(
-          SupplyChain(checkName = snapshot, snapshot = Snapshot.OnPushToDefault(snapshot))
-        )(api),
-      )
-      assertTrue(cases.forall((name, built) => built == Left(BuildError.Ci(CiFault.RenderedJob(name)))))
-    },
-    test("the supply ID can use names of stock jobs that are not emitted") {
-      val absent = List(
-        JobName("versions"),
-        JobName("compatibility"),
-        JobName("compile"),
-        JobName("format"),
-        JobName("dependency-snapshot"),
-      )
-      val suite = Projects.testLog.supplyChain(SupplyChain(checkName = JobName("test")))(api.lane(TestLane.Verify))
-      assertTrue(
-        absent.forall(name =>
-          Projects.testLog.supplyChain(SupplyChain(checkName = name, snapshot = Snapshot.Off))().isRight
-        ),
-        suite.isRight,
-      )
-    },
-    test("only an automatic Pages deploy collides with a supply job named pages in CI") {
-      val pages                         = JobName("pages")
-      val built                         = Projects.testLog.supplyChain(SupplyChain(checkName = pages))(api)
-      def arrange(publish: SitePublish) = built.flatMap: graph =>
-        val site = SiteJob(JobName("docs"), TaskName("pack"), Site(RepoPath("target/site"), publish))
-        JobCheck.arrange(graph.withPlugins(List(registered(site))))
-      assertTrue(
-        arrange(SitePublish.Automatic) == Left(BuildError.Ci(CiFault.RenderedJob(pages))),
-        arrange(SitePublish.Manual).isRight,
-      )
+    test("the old catalog and workflow step names are available as job IDs") {
+      val catalog = ships(Ship("libs").next(0, 1, 0)(api))
+      val built = List("workflow", "versions", "compatibility", "scaladoc", "supply-chain").foldLeft(Projects.docCheck):
+        (configured, raw) => configured.verify(VerifyTask(JobName.trusted(raw), host))
+      assertTrue(built(catalog, api).isRight)
     },
     test("stock job collisions are checked before collapsing IDs and ignore case") {
       val snapshot  = JobName("compile")
-      val supply    = JobName("Workflow")
+      val verify    = JobName("Verify")
       val collision = Projects.testLog.supplyChain(SupplyChain(snapshot = Snapshot.OnPushToDefault(snapshot)))(api)
-      val alias     = Projects.testLog.supplyChain(SupplyChain(checkName = supply))(api)
+      val alias     = Projects.testLog.supplyChain(SupplyChain(snapshot = Snapshot.OnPushToDefault(verify)))(api)
       assertTrue(
         collision.left.toOption.contains(BuildError.Ci(CiFault.RenderedJob(snapshot))),
-        alias.left.toOption.contains(BuildError.Ci(CiFault.RenderedJob(supply))),
+        alias.left.toOption.contains(BuildError.Ci(CiFault.RenderedJob(verify))),
       )
     },
     test("a plugin gate named pages conflicts with automatic deploy but not with the manual file") {
@@ -158,7 +118,8 @@ object VerifyTaskSpec extends HistosSpec:
     },
     test("only jobs in the same rendered file can satisfy needs") {
       val supply     = JobName("security-check")
-      val first      = TaskJob(JobName("prepare"), TaskName("pack"), trigger = Trigger.Dispatch, needs = List(supply))
+      val verify     = JobName("verify")
+      val first      = TaskJob(JobName("prepare"), TaskName("pack"), trigger = Trigger.Dispatch, needs = List(verify))
       val alias      = JobName("Prepare")
       val serial     = TaskJob(JobName("serial"), first.task, needs = List(alias))
       val cron       = TaskJob.nightly(JobName("nightly"), first.task, Cron("0 6 * * 1"))
@@ -167,13 +128,13 @@ object VerifyTaskSpec extends HistosSpec:
       def arrange(jobs: TaskJob*) = configured(Uses(List(registered(jobs*).plugin)), api)
       val allowed                 = arrange(first, serial, cron.copy(name = first.name))
       val duplicate               = arrange(first, serial.copy(needs = List(first.name, alias)))
-      val cronNeed                = arrange(cron.copy(needs = List(supply)))
+      val cronNeed                = arrange(cron.copy(needs = List(verify)))
       val splitNeed               = arrange(split.copy(needs = List(first.name)), first)
       val ciNeed                  = arrange(serial.copy(needs = List(cron.name)), cron)
       assertTrue(
         allowed.exists(_.supply.checkName == supply),
         duplicate.left.toOption.contains(BuildError.Ci(CiFault.DuplicateNeed(serial.name, alias))),
-        cronNeed.left.toOption.contains(BuildError.Ci(CiFault.UnknownNeed(cron.name, supply))),
+        cronNeed.left.toOption.contains(BuildError.Ci(CiFault.UnknownNeed(cron.name, verify))),
         splitNeed.left.toOption.contains(BuildError.Ci(CiFault.UnknownNeed(split.name, first.name))),
         ciNeed.left.toOption.contains(BuildError.Ci(CiFault.UnknownNeed(serial.name, cron.name))),
       )
