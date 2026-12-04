@@ -49,8 +49,13 @@ object DaemonScratchSpec extends HistosSpec:
           compiled <- ZIO.attemptBlocking(
             Files.isRegularFile(repo.resolve(".histos/classes/app/3.10.1/jvm/Main.class"))
           )
-          live <- ZIO.succeed(server.isAlive)
-        yield assertTrue(removed, compiled, live)
+          checked <- ZIO.acquireRelease(
+            start(repo, repo, repo.resolve("workflow.log"), List("workflow", "--check"), "histos other-toolchain")
+          )(process => ProcessTree.of(process).flatMap(_.destroy))
+          code   <- ZIO.attemptBlocking(checked.waitFor())
+          record <- Record.read(repo)
+          live   <- ZIO.succeed(server.isAlive)
+        yield assertTrue(removed, compiled, code == 1, record.exists(_.version == version), live)
     },
     test("the daemon re-creates its missing private root and releases it with the server scope") {
       ZIO.scoped:
@@ -76,19 +81,26 @@ object DaemonScratchSpec extends HistosSpec:
   private def write(path: Path, contents: String): IO[IOException, Unit] =
     Workspace.writeString(path, contents).mapError(error => new IOException(error.message))
 
-  private def start(repo: Path, temporary: Path, log: Path): ZIO[Any, Throwable, Process] =
+  private def start(
+      repo: Path,
+      temporary: Path,
+      log: Path,
+      command: List[String] = List("server"),
+      toolchain: String = version,
+  ): ZIO[Any, Throwable, Process] =
     ZIO.attemptBlocking:
-      val java    = Path.of(System.getProperty("java.home"), "bin", "java")
-      val builder = new ProcessBuilder(
+      val java = Path.of(System.getProperty("java.home"), "bin", "java")
+      val args = List(
         java.toString,
         Toolchain.NativeAccess,
         s"-Djava.io.tmpdir=$temporary",
         "-cp",
         System.getProperty("java.class.path"),
         "histos.cli.Main",
-        "server",
-      ).directory(repo.toFile).redirectErrorStream(true).redirectOutput(log.toFile)
-      val _ = builder.environment().put("HISTOS_VERSION", version)
+      ) ++ command
+      val builder =
+        new ProcessBuilder(args*).directory(repo.toFile).redirectErrorStream(true).redirectOutput(log.toFile)
+      val _ = builder.environment().put("HISTOS_VERSION", toolchain)
       builder.start()
 
   private def compile(socket: Path, call: Call): IO[IOException, Unit] =

@@ -918,7 +918,7 @@ object Cli:
         val call = Call.CacheVerify(projects)
         attach(repo, call, locally(repo, apiJar, call))
       case Command.Resolve(action)    => resolve(repo, apiJar, action)
-      case Command.Workflow(action)   => workflow(repo, apiJar, action)
+      case Command.Workflow(action)   => workflowLocal(repo, apiJar, action)
       case Command.Verify(job)        => Verify.run(repo, apiJar, job)
       case Command.Fmt(targets, mode) =>
         val call = Call.Format(targets, mode)
@@ -2035,17 +2035,6 @@ object Cli:
               text => held(text, CallResult.reported()),
             )
 
-  private def workflow(
-      repo: Path,
-      apiJar: Path,
-      action: WorkflowAction,
-  )(using Appearance, LockChoice): URIO[Loader & Scope & ContentStore & Resolve & Stdio, Completed] =
-    attach(
-      repo,
-      Call.Workflow(action),
-      workflowLocal(repo, apiJar, action),
-    )
-
   private[histos] def affected(
       repo: Path,
       apiJar: Path,
@@ -2971,11 +2960,7 @@ object Cli:
       case Command.Verify(job) =>
         inProcessReady(repo)((api, machine) => withLocal(machine)(Verify.run(repo, api, job)))
       case Command.Workflow(action) =>
-        attach(
-          repo,
-          Call.Workflow(action),
-          inProcessReady(repo)((api, machine) => withLoader(machine)(workflowLocal(repo, api, action))),
-        )
+        inProcessReady(repo)((api, machine) => withLoader(machine)(workflowLocal(repo, api, action)))
       case Command.Reload =>
         reload(repo)
       case Command.Reboot =>

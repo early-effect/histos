@@ -411,7 +411,8 @@ manifest digests supplied by the workflow. Omit `--job` for a full local run.
 `histos workflow --check` fails when the generated workflows in the tree are stale.
 `histos workflow --update` writes them. Run it after `histos update`, then commit the
 files. The order is update, then generate, for a release pin and for a snapshot pin.
-Neither form publishes, and neither changes the Histos pin. The CI page says what a
+Both forms run in the selected launcher JVM and leave existing daemons running.
+Neither form publishes or changes the Histos pin. The CI page says what a
 generated workflow contains and why the check fails if you skip the regenerate.
 """
     ),
