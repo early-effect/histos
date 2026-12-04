@@ -292,12 +292,14 @@ object JobYaml:
   private def pages(graph: ProjectGraph, name: JobName, gate: List[String], onCi: Boolean): List[String] =
     val needs = (List(name.value) ++ gate ++ Option.when(onCi)(Workflow.mergeTree)).distinct
     val okay  = if onCi then
-      s"${Workflow.succeeded(List(name.value))} && ${Workflow.verified} && ${noneFailed(needs.filterNot(isVerifyNeed))}"
-    else s"!cancelled() && ${noneFailed(needs)}"
+      List(Workflow.succeeded(List(name.value)), Workflow.verified) ++
+        noFailures(needs.filterNot(need => need == name.value || isVerifyNeed(need)))
+    else "!cancelled()" :: noFailures(needs)
+    val condition = (s"($OnDefaultPush)" :: okay).mkString(" && ")
     List(
       "  pages:",
       s"    needs: [${needs.mkString(", ")}]",
-      s"    if: ${quote(s"($OnDefaultPush) && $okay")}",
+      s"    if: ${quote(condition)}",
       "    runs-on: ubuntu-26.04",
     ) ++ Workflow.jobLimit(graph) ++ List(
       "    environment:",
@@ -377,17 +379,17 @@ object JobYaml:
   private def isVerifyNeed(name: String): Boolean =
     name.equalsIgnoreCase("verify") || name.equalsIgnoreCase(Workflow.mergeTree)
 
-  private def noneFailed(names: List[String]): String =
-    ("true" :: names.flatMap(name => List(s"needs.$name.result != 'failure'", s"needs.$name.result != 'cancelled'")))
-      .mkString(" && ")
+  private def noFailures(names: List[String]): List[String] =
+    names.flatMap(name => List(s"needs.$name.result != 'failure'", s"needs.$name.result != 'cancelled'"))
 
   private def whenVerified(cond: Cond, needs: List[JobName], policy: NeedsPolicy): List[String] =
     val other = needs.map(_.value).filterNot(isVerifyNeed)
     val ready = policy match
-      case NeedsPolicy.AllSucceeded => s"${Workflow.succeeded(other)} && ${Workflow.verified}"
+      case NeedsPolicy.AllSucceeded => List(Workflow.succeeded(other), Workflow.verified)
       case NeedsPolicy.NoneFailed   =>
-        s"!cancelled() && ${noneFailed(other)} && (($OnDefaultPush && ${Workflow.verified}) || (!($OnDefaultPush) && needs.verify.result != 'failure'))"
-    Expr.combine(Expr.render(cond), Some(ready)).toList.map(text => s"    if: ${quote(text)}")
+        List("!cancelled()", s"(${Workflow.verified} || (!($OnDefaultPush) && needs.verify.result != 'failure'))") ++
+          noFailures(other)
+    Expr.combine(Expr.render(cond), Some(ready.mkString(" && "))).toList.map(text => s"    if: ${quote(text)}")
 
   private def when(cond: Cond, needs: List[JobName], policy: NeedsPolicy): List[String] =
     val upstream =

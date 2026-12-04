@@ -101,9 +101,9 @@ base-branch changes runs `verify`. Pull requests, manual dispatch, and tag pushe
 verification as before. Keep `verify` as the required PR check.
 
 Main-branch Pages, dependency snapshots, cache seeding when emitted, and default-push
-plugin jobs accept either successful verification or an explicit tree match backed by
-successful PR verification. Snapshot publication still waits for successful CI in its
-separate `workflow_run` workflow.
+plugin jobs in `ci.yml` accept either successful verification or an explicit tree match
+backed by successful PR verification. Snapshot publication still waits for successful
+CI in its separate `workflow_run` workflow.
 """
     ),
     section("Project task dependencies and job projection")(

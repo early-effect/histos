@@ -858,7 +858,7 @@ object Workflow:
     "        env:",
     "          PR_NUMBER: ${{ github.event.pull_request.number }}",
     "        run: |",
-    "          tree=$(git rev-parse --verify HEAD^{tree})",
+    "          tree=$(git rev-parse --verify 'HEAD^{tree}')",
     s"          printf '::notice file=.github/workflows/$fileName,line=1,title=$TreeNotice::PR %s: %s\\n' \"$$PR_NUMBER\" \"$$tree\"",
   )
 
