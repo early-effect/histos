@@ -55,16 +55,27 @@ so the job stays on `java -jar`. CI does not pack this checkout and hand that ja
 the next job. There is no generated `publish` job, and Histos does not generate a
 `client` job.
 
-The `verify` job runs doctor, the generated workflow check, and the supply-chain audit
-as named steps. Catalogs with ships also run versions and `histos publish check`.
-Builds that enable `docCheck` run scaladoc. The job restores the compile store once,
-uses the setup's Coursier cache, and prepares the required scaladoc tools, including
-cached LLVM for Native. The build-facing checks share a warm Histos server on that
-runner. Compile is the only one of those jobs that saves the compile store key.
+The `verify` job runs a single `./histos verify` step. It restores the compile store
+once and prepares tools selected by the checks. The command loads the build once
+and reports each check by name as it finishes. Compile saves the compile store key.
 
-When upgrading from separate checks, use `verify` in required status checks and in
-plugin job dependencies that previously named one of the merged jobs.
-`SupplyChain.checkName` labels the dependency audit step.
+The default checks are `supply-chain` and `workflow`; a catalog with ships adds
+`versions` and `semver-check`, and `docCheck` adds `scaladoc`. `SupplyChain.checkName`
+sets the name reported for the supply-chain check. Use `verify` in required status
+checks and plugin job dependencies that previously named one of the merged jobs.
+
+Configure the same checks for local runs and CI in `histos.scala`:
+
+```scala
+Projects
+  .withoutVerify(VerifyCheck.Scaladoc)
+  .verify(VerifyTask.InProcess(JobName("host-check"), VerifyRun.BuiltIn(TaskName("host"))))
+```
+
+The retained defaults run first, followed by `InProcess` declarations in order.
+`VerifyRun.Plugin` and `VerifyRun.Tests` also work in-process. Existing
+`verify(VerifyTask(...))` declarations still run as separate CI lanes, for example
+when a plugin task must run before the test jobs.
 
 `histos publish local` writes to the local Ivy repository on your machine; it does
 not upload artifacts that a runner could install.

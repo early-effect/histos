@@ -128,9 +128,9 @@ requires a minor bump. On stable lines a missing class requires a major bump and
 binary problems require a minor bump. A catalog number that already covers the required
 component passes.
 
-Job preflight is product-independent: it checks prerequisites before compilation,
-not compatibility of classes that do not exist yet. The `verify` job's Compatibility step
-runs `histos publish check` when the catalog contains a ship. Generated workflows do not run `histos publish local`. Preflight
+Job preflight is product-independent: it checks prerequisites before compilation.
+The `semver-check` in `histos verify` runs the same proof as `histos publish check`
+when the catalog contains a ship and the build retains that check. Preflight
 does not compile the world and then ask doctor to read classfiles. Missing or incomplete
 evidence fails the check.
 

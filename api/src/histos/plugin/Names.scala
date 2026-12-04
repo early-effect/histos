@@ -67,6 +67,7 @@ object CommandName:
     trusted("cache"),
     trusted("resolve"),
     trusted("workflow"),
+    trusted("verify"),
     trusted("fmt"),
     trusted("launcher"),
     trusted("reload"),

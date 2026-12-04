@@ -169,9 +169,16 @@ final case class ProjectGraph private (
     ciSetup: CiSetup = CiSetup.Remote,
     theme: Theme = Theme.standard,
     intent: ResolutionIntent = ResolutionIntent.Inherit,
-    verify: List[VerifyTask] = Nil,
+    verify: List[Verification] = Nil,
+    excludedVerify: Set[VerifyCheck] = Set.empty,
     parallelism: Option[ParallelismMax] = None,
 ):
+  private[histos] def verifyJobs: List[VerifyTask] = verify.collect { case job: VerifyTask => job }
+
+  private[histos] def verifyChecks: List[VerifyCheck | VerifyTask.InProcess] =
+    VerifyCheck.values.toList.filter(check => !excludedVerify.contains(check) && check.enabled(this)) ++
+      verify.collect { case check: VerifyTask.InProcess => check }
+
   /** Width of the longest project name. Compile and test lines pad the name to it. */
   val moduleColumn: Int =
     projects.iterator.map(_.name.value.length).maxOption.getOrElse(0)
@@ -244,7 +251,8 @@ object ProjectGraph:
       ciSetup: CiSetup = CiSetup.Remote,
       theme: Theme = Theme.standard,
       intent: ResolutionIntent = ResolutionIntent.Inherit,
-      verify: List[VerifyTask] = Nil,
+      verify: List[Verification] = Nil,
+      excludedVerify: Set[VerifyCheck] = Set.empty,
       parallelism: Option[ParallelismMax] = None,
   ): ProjectGraph =
     new ProjectGraph(
@@ -271,6 +279,7 @@ object ProjectGraph:
       theme,
       intent,
       verify,
+      excludedVerify,
       parallelism,
     )
 end ProjectGraph
@@ -309,7 +318,9 @@ object Projects:
   def docCheck: Organized = Organized.empty.docCheck
 
   /** Appends one task the verify section runs. A second call appends. */
-  def verify(task: VerifyTask): Organized = Organized.empty.verify(task)
+  def verify(task: Verification): Organized = Organized.empty.verify(task)
+
+  def withoutVerify(checks: VerifyCheck*): Organized = Organized.empty.withoutVerify(checks*)
 
   /** Pin jars to `dependencies.lock`. Omission resolves from the build.
     */
@@ -465,6 +476,7 @@ object Projects:
             settings.theme,
             settings.intent,
             settings.verify,
+            settings.excludedVerify,
             ceiling,
           )
         )
@@ -1097,8 +1109,12 @@ final class Organized private (settings: Organized.Settings):
   def docCheck: Organized = Organized(settings.copy(docCheck = DocCheck.On))
 
   /** Appends one task the verify section runs. A second call appends. It does not replace the list. */
-  def verify(task: VerifyTask): Organized =
+  def verify(task: Verification): Organized =
     Organized(settings.copy(verify = settings.verify :+ task))
+
+  /** Omits selected built-in checks from `verify`. Other enabled defaults stay in order. */
+  def withoutVerify(checks: VerifyCheck*): Organized =
+    Organized(settings.copy(excludedVerify = settings.excludedVerify ++ checks))
 
   /** Pin jars to `dependencies.lock`. Omission resolves from the build.
     */
@@ -1246,7 +1262,8 @@ object Organized:
       ciSetup: CiSetup = CiSetup.Remote,
       theme: Theme = Theme.standard,
       intent: ResolutionIntent = ResolutionIntent.Inherit,
-      verify: List[VerifyTask] = Nil,
+      verify: List[Verification] = Nil,
+      excludedVerify: Set[VerifyCheck] = Set.empty,
       parallelism: Option[Int] = None,
   )
 

@@ -37,7 +37,16 @@ private[histos] object GraphContracts:
                       case Left(error) => List(ContractFault.TestSelection(error))
                       case Right(_)    => Nil
                     platforms ++ versions
-    problem.headOption.toLeft(()).left.map(BuildError.Contract(_))
+    val names = graph.verifyChecks.map:
+      case stock: VerifyCheck         => stock.name(graph)
+      case task: VerifyTask.InProcess => task.name
+    val duplicate = names.zipWithIndex.collectFirst {
+      case (name, index) if names.take(index).exists(_.key == name.key) => name
+    }
+    for
+      _ <- problem.headOption.toLeft(()).left.map(BuildError.Contract(_))
+      _ <- duplicate.toLeft(()).left.map(name => BuildError.Ci(CiFault.DuplicateVerify(name)))
+    yield ()
 
   private def moduleShapes(modules: List[Module]): Either[BuildError, Unit] =
     val defaults = modules.flatMap: module =>

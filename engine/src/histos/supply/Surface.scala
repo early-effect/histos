@@ -71,9 +71,11 @@ object DoctorSurface:
       request: Request,
       machine: histos.jdk.Machine,
       appearance: Appearance = Appearance.plain,
+      githubToken: Option[String] = None,
   ): URIO[Needs, (Int, String)] =
     for
-      env   <- zio.System.envs.orElseSucceed(Map.empty)
+      processEnv <- zio.System.envs.orElseSucceed(Map.empty)
+      env = githubToken.fold(processEnv)(token => processEnv.updated("GH_TOKEN", token))
       token <- ZIO.serviceWithZIO[GhAuth](gh => GitHubCredential.resolve(env, gh.token))
       net   <- ZIO.service[Net]
       feed  <- ZIO.service[ReleaseFeed]

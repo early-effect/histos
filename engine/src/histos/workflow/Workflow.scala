@@ -16,7 +16,6 @@ import histos.{
   CoverageFloors,
   CoverageJob,
   Formatting,
-  DocCheck,
   FollowUp,
   JobTimeout,
   Module,
@@ -238,7 +237,9 @@ object Workflow:
       _       <- linkedVerifyTasks(graph)
       jobs    <- plan(graph, CiEvent.Other)
       verify  <- graph.verify
-        .foldLeft[Either[histos.testrun.TestSelectionError, List[(VerifyTask, Option[histos.testrun.TestCellPlan])]]](
+        .foldLeft[Either[histos.testrun.TestSelectionError, List[
+          (histos.Verification, Option[histos.testrun.TestCellPlan])
+        ]]](
           Right(Nil)
         ): (acc, task) =>
           for
@@ -257,6 +258,8 @@ object Workflow:
     graph.verify
       .collectFirst {
         case VerifyTask(_, VerifyRun.PluginBeforeTests(id), _) if !declared.contains(id) =>
+          BuildError.PluginGraph(PluginGraphFault.UnknownPluginTask(id.plugin, id.name))
+        case VerifyTask.InProcess(_, VerifyRun.Plugin(id)) if !declared.contains(id) =>
           BuildError.PluginGraph(PluginGraphFault.UnknownPluginTask(id.plugin, id.name))
       }
       .toLeft(())
@@ -369,7 +372,7 @@ object Workflow:
       planned: JobYaml.Rendered,
       branch: String,
       lock: NpmLock,
-      verification: List[(VerifyTask, Option[histos.testrun.TestCellPlan])],
+      verification: List[(histos.Verification, Option[histos.testrun.TestCellPlan])],
   )(using RenderingShip): String =
     val modules = graph.projects.collect { case module: Module => module }
     val test    = jobs match
@@ -381,11 +384,14 @@ object Workflow:
     val format = graph.formatting match
       case Formatting.Off         => Nil
       case Formatting.Scalafmt(_) => List(formatJob(graph))
-    val compile = if compiles(graph) then List(compileJob(graph)) else Nil
-    val seed    = if modules.nonEmpty then List(cacheSeed(jobs, graph)) else Nil
-    val verify  = verification.map((task, cells) => verifyJob(graph, task, cells))
-    val body    =
-      format ++ List(affectedJob(graph)) ++ compile ++ List(stockVerifyJob(graph)) ++ test ++ coverage ++ verify ++
+    val compile     = if compiles(graph) then List(compileJob(graph)) else Nil
+    val seed        = if modules.nonEmpty then List(cacheSeed(jobs, graph)) else Nil
+    val verify      = verification.collect { case (task: VerifyTask, cells) => verifyJob(graph, task, cells) }
+    val inlineCells = verification.collect { case (_: VerifyTask.InProcess, Some(cells)) => cells }
+    val body        =
+      format ++ List(affectedJob(graph)) ++ compile ++ List(
+        verifyJob(graph, inlineCells, lock)
+      ) ++ test ++ coverage ++ verify ++
         planned.ci ++ seed ++ SupplyYaml.snapshot(graph).toList
     (header(planned.header, graph, branch) ++ body).mkString("\n") + "\n"
 
@@ -1038,11 +1044,9 @@ object Workflow:
                |exit "$$status"""".stripMargin
         ) ++ cell.toList.map(text => s"        if: $text")
 
-  private val diffBaseEnv: List[String] = List(
-    "        env:",
-    "          GH_TOKEN: ${{ github.token }}",
-    "          PR_BASE: ${{ github.event.pull_request.base.sha }}",
-  )
+  private val prBaseEnv = "          PR_BASE: ${{ github.event.pull_request.base.sha }}"
+
+  private val diffBaseEnv = List("        env:", SupplyYaml.jobTokenEnv, prBaseEnv)
 
   private def affectedJob(graph: ProjectGraph)(using RenderingShip): String =
     val script = runScript(
@@ -1166,7 +1170,15 @@ object Workflow:
       lock: NpmLock,
       scope: MatrixScope,
   ): NpmInstall =
-    val runsJs = jobs.exists(job => stagesOf(job).exists(_.cell.platform == Platform.Js))
+    npmForStages(jobs.flatMap(stagesOf), graph, lock, scope)
+
+  private def npmForStages(
+      stages: List[histos.CompilationStage],
+      graph: ProjectGraph,
+      lock: NpmLock,
+      scope: MatrixScope,
+  ): NpmInstall =
+    val runsJs = stages.exists(_.cell.platform == Platform.Js)
     if lock == NpmLock.Present && graph.runnerTools.node.isDefined && runsJs then NpmInstall.On(scope)
     else NpmInstall.Off
 
@@ -1329,26 +1341,24 @@ object Workflow:
 
   private[workflow] def onDefaultPush: String = OnDefaultPush
 
-  private def verifyTools(graph: ProjectGraph): List[String] =
-    val published = graph.catalog.ships.flatMap(_.members.toList).toSet
-    val chosen    = graph.projects.collect {
-      case module: Module if graph.docCheck == DocCheck.On && published.contains(module.name) => module
+  private def verifyTools(graph: ProjectGraph, cells: List[histos.testrun.TestCellPlan], lock: NpmLock): List[String] =
+    val doc = graph.verifyChecks.exists {
+      case histos.VerifyCheck.Scaladoc                      => true
+      case VerifyTask.InProcess(_, VerifyRun.BuiltIn(name)) => name.value == histos.task.TaskId.Doc.value
+      case _                                                => false
     }
+    val published = graph.catalog.ships.flatMap(_.members.toList).toSet
+    val docStages = for
+      case module: Module <- graph.projects if doc && published.contains(module.name)
+      version  <- module.versions.all
+      platform <- module.platforms.all
+    yield histos.CompilationStage(histos.Cell(module.name, version, platform), histos.plugin.SourceSet.Main)
+    val testStages = cells.flatMap(_.compileStageRoots)
     toolSteps(
       graph.runnerTools,
-      toolNeed(
-        graph,
-        chosen.flatMap(module =>
-          module.versions.all.flatMap(version =>
-            module.platforms.all.map(platform =>
-              histos.CompilationStage(histos.Cell(module.name, version, platform), histos.plugin.SourceSet.Main)
-            )
-          )
-        ),
-        graph.runnerTools,
-      ),
+      toolNeed(graph, docStages ++ testStages, graph.runnerTools),
       MatrixScope.Whole,
-      NpmInstall.Off,
+      npmForStages(testStages, graph, lock, MatrixScope.Whole),
     )
 
   /** Beside the suite. It does not wait for the suite. A floor on the ask is a flag. Excludes recorded on the build are
@@ -1421,7 +1431,7 @@ object Workflow:
        |chmod +x "$$dir/scala-cli"
        |"$$dir/scala-cli" fmt --check$conf .""".stripMargin
 
-  /** Every module, main and test. The saved store is what test, docs, scaladoc, coverage, and compatibility restore. */
+  /** Every module, main and test. The saved store is what test, docs, coverage, and verify restore. */
   private def compileJob(graph: ProjectGraph)(using RenderingShip): String =
     val modules = graph.projects.collect { case module: Module => module }
     val stages  = modules.flatMap: module =>
@@ -1450,46 +1460,30 @@ object Workflow:
       "./histos compile --tests",
     ) ++ storeSave).mkString("\n")
 
-  private def stockVerifyJob(graph: ProjectGraph)(using RenderingShip): String =
-    val catalog  = graph.catalog.ships.nonEmpty
-    val versions = if catalog then namedCheck("Versions", "./histos run versions") else Nil
-    val proof    = if catalog then namedCheck("Compatibility", "./histos publish check") ++ diffBaseEnv else Nil
-    val doc      = graph.docCheck match
-      case DocCheck.On  => namedCheck("Scaladoc", "./histos run doc")
-      case DocCheck.Off => Nil
-    val actions = if catalog then List("      actions: read") else Nil
+  private def verifyJob(graph: ProjectGraph, cells: List[histos.testrun.TestCellPlan], lock: NpmLock)(using
+      RenderingShip
+  ): String =
+    val checks  = graph.verifyChecks
+    val supply  = checks.contains(histos.VerifyCheck.SupplyChain)
+    val semver  = checks.contains(histos.VerifyCheck.SemverCheck)
+    val actions = if semver then List("      actions: read") else Nil
+    val issues  = if supply then SupplyYaml.verifyPermissions(graph) else Nil
     val store   = if compiles(graph) then storeRestore else Nil
-    val server  = if catalog || doc.nonEmpty then verificationServer else Nil
+    val prepare =
+      if supply then SupplyYaml.advisoryCache ++ SupplyYaml.verifyCredentials(graph.supply.updates.author) else Nil
+    val env = (if supply then SupplyYaml.verifyEnv(graph.supply.updates.author)
+               else if semver then List(SupplyYaml.jobTokenEnv)
+               else Nil) ++
+      (if semver then List(prBaseEnv) else Nil)
     (List("  verify:") ++ afterCompile(graph) ++ verifyIf ++ List(s"    runs-on: $Runner") ++ jobLimit(graph) ++ List(
       "    permissions:",
       "      contents: read",
-    ) ++ actions ++ SupplyYaml.verifyPermissions(graph) ++ List(
+    ) ++ actions ++ issues ++ List(
       "    steps:"
-    ) ++ fullGitCheckout() ++ CiInstall.originHead ++ coursierCli(graph, "verify") ++ verifyTools(graph) ++ store ++
-      SupplyYaml.advisoryCache ++ SupplyYaml.fullDoctor(graph.supply.updates.author) ++
-      server ++ namedCheck("Generated workflows", "./histos workflow --check") ++
-      SupplyYaml.verifyAudit(graph) ++ versions ++ proof ++ doc).mkString("\n")
-
-  /** Keep the loaded graph and compiler warm across the build-facing checks on this runner. */
-  private val verificationServer: List[String] = List(
-    "      - name: Start verification server",
-    "        run: |",
-    runScript(
-      """log="$RUNNER_TEMP/histos-verify-server.log"
-        |nohup ./histos server </dev/null >"$log" 2>&1 &
-        |server=$!
-        |for ((attempt = 0; attempt < 120; attempt++)); do
-        |  if ! kill -0 "$server" 2>/dev/null; then break; fi
-        |  if test -s .histos/server.json; then exit 0; fi
-        |  sleep 1
-        |done
-        |cat "$log" >&2
-        |exit 1""".stripMargin
-    ),
-  )
-
-  private[workflow] def namedCheck(name: String, command: String): List[String] =
-    List(s"      - name: ${quote(name)}", s"        run: ${quote(command)}")
+    ) ++ fullGitCheckout() ++ CiInstall.originHead ++ CiInstall
+      .steps(graph) ++ verifyTools(graph, cells, lock) ++ store ++
+      prepare ++ List("      - run: ./histos verify") ++
+      (if env.nonEmpty then "        env:" :: env else Nil)).mkString("\n")
 
   def requiredJobs(graph: ProjectGraph): List[String] =
     val suite = if graph.projects.exists:
@@ -1506,7 +1500,7 @@ object Workflow:
     val compiled = if compiles(graph) then List(compileJobName) else Nil
     List(
       "affected"
-    ) ++ compiled ++ List("verify") ++ suite ++ format ++ coverage ++ graph.verify.map(_.name.value)
+    ) ++ compiled ++ List("verify") ++ suite ++ format ++ coverage ++ graph.verifyJobs.map(_.name.value)
 
   /** `affected` installs the toolchain. Every later job in this workflow waits for that install. */
   private def afterAffected(extra: List[String]): List[String] =
@@ -1520,7 +1514,7 @@ object Workflow:
     afterAffected(compileGate(graph))
 
   private def testPrerequisites(graph: ProjectGraph): List[String] =
-    val plugin = graph.verify.collect { case VerifyTask(name, VerifyRun.PluginBeforeTests(_), _) => name.value }
+    val plugin = graph.verifyJobs.collect { case VerifyTask(name, VerifyRun.PluginBeforeTests(_), _) => name.value }
     afterAffected(compileGate(graph) ++ List("verify") ++ plugin)
 
   /** Format, then compile. Empty when this graph has neither. */

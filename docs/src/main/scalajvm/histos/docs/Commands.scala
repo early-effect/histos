@@ -388,6 +388,19 @@ These commands prepare the repository for GitHub Actions and check that the tree
 what the build would generate.
 """,
     cite[histos.cli.DoctorScope.type](_.token),
+    section("verify")(
+      md"""
+`histos verify` runs the build's checks sequentially in one JVM and prints a `PASS`
+or `FAIL` line for each. It continues through the full list and exits unsuccessfully
+if any check fails. CI runs the same command.
+
+The defaults are `supply-chain` (doctor, the lock check for locked builds, and the
+dependency audit) and `workflow` (`histos workflow --check`). A catalog with ships
+also enables `versions` and `semver-check` (`histos publish check`). `docCheck`
+enables `scaladoc`. In `histos.scala`, use `withoutVerify(VerifyCheck...)` to omit
+defaults and `verify(VerifyTask.InProcess(...))` to append named tasks or test selections.
+"""
+    ),
     section("workflow")(
       md"""
 `histos workflow --check` fails when the generated workflows in the tree are stale.

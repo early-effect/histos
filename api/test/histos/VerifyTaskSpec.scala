@@ -30,16 +30,36 @@ import zio.ZIO
 import zio.test.*
 
 object VerifyTaskSpec extends HistosSpec:
-  private val host = VerifyRun.BuiltIn(TaskName("host"))
+  private val host: VerifyRun.BuiltIn = VerifyRun.BuiltIn(TaskName("host"))
 
   private val api = module("api", Jvm)(scala"3.10.1")
 
   def spec = suite("verify tasks")(
-    test("a build that does not ask has no verify task") {
-      val built = Projects(api)
+    test("the defaults follow the catalog and doc check independently") {
+      import VerifyCheck.*
+      val catalog = ships(Ship("libs").next(0, 1, 0)(api))
+      val base    = List(VerifyCheck.SupplyChain, Workflow)
       assertTrue(
-        built.map(_.verify) == Right(Nil),
-        built.map(graph => JobCheck.generated(graph).contains(JobName("publish"))) == Right(false),
+        Projects(api).map(_.verifyChecks) == Right(base),
+        Projects.docCheck(api).map(_.verifyChecks) == Right(base :+ Scaladoc),
+        Projects(catalog, api).map(_.verifyChecks) == Right(
+          List(VerifyCheck.SupplyChain, Versions, Workflow, SemverCheck)
+        ),
+        Projects
+          .docCheck(catalog, api)
+          .map(g => g.verifyChecks.collect { case check: VerifyCheck => check.name(g).value }) ==
+          Right(List("supply-chain", "versions", "workflow", "semver-check", "scaladoc")),
+      )
+    },
+    test("inline tasks append in order, omit selected defaults, and do not add jobs") {
+      val first  = VerifyTask.InProcess(JobName("workflow"), host)
+      val second = VerifyTask.InProcess(JobName("test"), VerifyRun.Tests(TestSelection()))
+      val built  = Projects.withoutVerify(VerifyCheck.Workflow).verify(first).verify(second)(api)
+      assertTrue(
+        built.map(_.verifyChecks) == Right(List(VerifyCheck.SupplyChain, first, second)),
+        built.map(g => JobCheck.generated(g).contains(first.name)) == Right(false),
+        Projects.verify(first)(api).left.toOption.contains(BuildError.Ci(CiFault.DuplicateVerify(first.name))),
+        Projects.withoutVerify(VerifyCheck.values*)(api).map(_.verifyChecks) == Right(Nil),
       )
     },
     test("verify appends a task and does not add a publish job") {
@@ -78,9 +98,9 @@ object VerifyTaskSpec extends HistosSpec:
           JobCheck.arrange(graph.withPlugins(List(registered(TaskJob(name, TaskName("pack"))))))
       assertTrue(verify.isRight, plugin.isRight)
     },
-    test("the old catalog and workflow step names are available as job IDs") {
+    test("stock check names are available as separate job IDs") {
       val catalog = ships(Ship("libs").next(0, 1, 0)(api))
-      val built = List("workflow", "versions", "compatibility", "scaladoc", "supply-chain").foldLeft(Projects.docCheck):
+      val built = List("workflow", "versions", "semver-check", "scaladoc", "supply-chain").foldLeft(Projects.docCheck):
         (configured, raw) => configured.verify(VerifyTask(JobName.trusted(raw), host))
       assertTrue(built(catalog, api).isRight)
     },

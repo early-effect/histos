@@ -44,7 +44,7 @@ jobs:
         with:
           fetch-depth: "0"
           fetch-tags: "true"
-      - uses: early-effect/histos/.github/actions/setup@79b0b010fe1ced33a54039317087d9b9843014e8 # 79b0b010fe1ced33a54039317087d9b9843014e8
+      - uses: early-effect/histos/.github/actions/setup@51d35e076d812785f5a57e62e0590aac06877796 # 51d35e076d812785f5a57e62e0590aac06877796
       - id: affected
         env:
           GH_TOKEN: ${{ github.token }}
@@ -61,7 +61,7 @@ jobs:
       contents: read
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-      - uses: early-effect/histos/.github/actions/setup@79b0b010fe1ced33a54039317087d9b9843014e8 # 79b0b010fe1ced33a54039317087d9b9843014e8
+      - uses: early-effect/histos/.github/actions/setup@51d35e076d812785f5a57e62e0590aac06877796 # 51d35e076d812785f5a57e62e0590aac06877796
       - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
         with:
           node-version: "25"
@@ -128,7 +128,7 @@ jobs:
           fetch-depth: "0"
           fetch-tags: "true"
       - run: git remote set-head origin --auto
-      - uses: early-effect/histos/.github/actions/setup@79b0b010fe1ced33a54039317087d9b9843014e8 # 79b0b010fe1ced33a54039317087d9b9843014e8
+      - uses: early-effect/histos/.github/actions/setup@51d35e076d812785f5a57e62e0590aac06877796 # 51d35e076d812785f5a57e62e0590aac06877796
       - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         id: llvm
         with:
@@ -171,44 +171,14 @@ jobs:
           permission-contents: write
           permission-pull-requests: write
           permission-workflows: write
-      - name: Doctor
-        run: ./histos doctor
+      - run: ./histos verify
         env:
+          GH_TOKEN: ${{ github.token }}
           HISTOS_SECRET_PRESENT_HISTOS_APP_ID: ${{ secrets.HISTOS_APP_ID != '' }}
           HISTOS_SECRET_PRESENT_HISTOS_APP_PRIVATE_KEY: ${{ secrets.HISTOS_APP_PRIVATE_KEY != '' }}
           HISTOS_STEP_APP: ${{ steps.app.outcome }}
-          GH_TOKEN: ${{ steps.app.outputs.token || github.token }}
-      - name: Start verification server
-        run: |
-          log="$RUNNER_TEMP/histos-verify-server.log"
-          nohup ./histos server </dev/null >"$log" 2>&1 &
-          server=$!
-          for ((attempt = 0; attempt < 120; attempt++)); do
-            if ! kill -0 "$server" 2>/dev/null; then break; fi
-            if test -s .histos/server.json; then exit 0; fi
-            sleep 1
-          done
-          cat "$log" >&2
-          exit 1
-      - name: "Generated workflows"
-        run: "./histos workflow --check"
-      - name: "supply-chain"
-        run: "./histos deps audit"
-        id: audit
-      - name: Dependency alert
-        if: failure() && steps.audit.outcome == 'failure' && github.event_name != 'pull_request'
-        run: ./histos deps alert
-        env:
-          GH_TOKEN: ${{ github.token }}
-      - name: "Versions"
-        run: "./histos run versions"
-      - name: "Compatibility"
-        run: "./histos publish check"
-        env:
-          GH_TOKEN: ${{ github.token }}
+          HISTOS_VERIFY_DOCTOR_TOKEN: ${{ steps.app.outputs.token }}
           PR_BASE: ${{ github.event.pull_request.base.sha }}
-      - name: "Scaladoc"
-        run: "./histos run doc"
   test:
     needs: [affected, format, compile, verify]
     if: "github.event_name == 'pull_request' || github.event_name == 'workflow_dispatch' || github.event_name == 'push'"
@@ -217,7 +187,7 @@ jobs:
       contents: read
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-      - uses: early-effect/histos/.github/actions/setup@79b0b010fe1ced33a54039317087d9b9843014e8 # 79b0b010fe1ced33a54039317087d9b9843014e8
+      - uses: early-effect/histos/.github/actions/setup@51d35e076d812785f5a57e62e0590aac06877796 # 51d35e076d812785f5a57e62e0590aac06877796
       - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
         with:
           node-version: "25"
@@ -335,7 +305,7 @@ jobs:
       actions: write
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-      - uses: early-effect/histos/.github/actions/setup@79b0b010fe1ced33a54039317087d9b9843014e8 # 79b0b010fe1ced33a54039317087d9b9843014e8
+      - uses: early-effect/histos/.github/actions/setup@51d35e076d812785f5a57e62e0590aac06877796 # 51d35e076d812785f5a57e62e0590aac06877796
       - uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         id: store
         with:
@@ -373,7 +343,7 @@ jobs:
       contents: read
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-      - uses: early-effect/histos/.github/actions/setup@79b0b010fe1ced33a54039317087d9b9843014e8 # 79b0b010fe1ced33a54039317087d9b9843014e8
+      - uses: early-effect/histos/.github/actions/setup@51d35e076d812785f5a57e62e0590aac06877796 # 51d35e076d812785f5a57e62e0590aac06877796
       - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
         with:
           node-version: "25"
@@ -503,7 +473,7 @@ jobs:
       contents: write
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-      - uses: early-effect/histos/.github/actions/setup@79b0b010fe1ced33a54039317087d9b9843014e8 # 79b0b010fe1ced33a54039317087d9b9843014e8
+      - uses: early-effect/histos/.github/actions/setup@51d35e076d812785f5a57e62e0590aac06877796 # 51d35e076d812785f5a57e62e0590aac06877796
       - run: ./histos deps snapshot --submit
         env:
           GH_TOKEN: ${{ github.token }}

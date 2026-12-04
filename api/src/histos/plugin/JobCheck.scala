@@ -48,7 +48,7 @@ object JobCheck:
     CiHeader(tags, extras, mergeInputs(events))
 
   def generated(graph: ProjectGraph): Set[JobName] =
-    (stock(graph) ++ graph.verify.map(_.name)).toSet
+    (stock(graph) ++ graph.verifyJobs.map(_.name)).toSet
 
   private def stock(graph: ProjectGraph): List[JobName] =
     val modules  = graph.projects.collect { case module: Module => module }
@@ -203,7 +203,7 @@ object JobCheck:
   ): Either[BuildError, Unit] =
     val picture     = eventsFor(file, jobs)
     val base        = if file == WorkflowFile.Ci then stock(graph) else Nil
-    val verify      = if file == WorkflowFile.Ci then graph.verify.map(_.name) else Nil
+    val verify      = if file == WorkflowFile.Ci then graph.verifyJobs.map(_.name) else Nil
     val contributed = jobs.map(emittedId)
     val deploy      = jobs.collect { case Placed(_, _, JobRender.Site(_, SiteShape.DeployOnPush)) => pages }
     for

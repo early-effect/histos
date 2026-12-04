@@ -280,6 +280,7 @@ object CompletionSurface:
         Node("snapshot", "Snapshot dependencies", flags = List(Flag("--submit", "Submit the snapshot"))),
       ),
     ),
+    Node("verify", sentence("verify")),
     Node(
       "workflow",
       sentence("workflow"),

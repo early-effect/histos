@@ -730,17 +730,7 @@ object Calls:
             )
           yield updated
         case ResolveAction.Check =>
-          for
-            built <- generation(_.load(repo, apiJar))
-            requests = pluginRequests(built.graph)
-            text <- Resolve.check(
-              repo,
-              built.graph,
-              BuildResolvers(built.graph.resolvers),
-              native,
-            )
-            _ <- Resolve.checkPlugins(repo, requests, BuildResolvers(built.graph.resolvers))
-          yield text
+          generation(_.load(repo, apiJar)).flatMap(built => checkLock(repo, built.graph, native))
         case ResolveAction.Verify =>
           for
             built <- generation(_.load(repo, apiJar))
@@ -760,6 +750,14 @@ object Calls:
           Resolve
             .readLock(repo)
             .map(lock => DependencyLock.withEvictions(text, lock))
+
+  private[histos] def checkLock(
+      repo: Path,
+      graph: ProjectGraph,
+      native: histos.native.NativeOrigin,
+  ): ZIO[Resolve, ResolveError, String] =
+    val resolvers = BuildResolvers(graph.resolvers)
+    Resolve.check(repo, graph, resolvers, native).tap(_ => Resolve.checkPlugins(repo, pluginRequests(graph), resolvers))
 
   private def refreshContext(caller: Option[InvocationContext], selectors: List[ProjectName]): InvocationContext =
     val command = CommandIdentity.Refresh(selectors)

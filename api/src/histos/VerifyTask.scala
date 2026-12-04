@@ -2,12 +2,37 @@ package histos
 
 import histos.plugin.{JobName, PluginTaskId, TaskName}
 
-/** One task or typed test selection the verify section runs. */
+/** One task or test selection declared in the graph's verify section. */
+sealed trait Verification:
+  def name: JobName
+  def run: VerifyRun
+
+/** A separate CI lane, with its own runner and required check. */
 final case class VerifyTask(
     name: JobName,
     run: VerifyRun,
     link: ClientLink = ClientLink.Skip,
-)
+) extends Verification
+
+object VerifyTask:
+  /** A check that shares the `histos verify` process and the `verify` CI job. */
+  final case class InProcess(name: JobName, run: VerifyRun.Local) extends Verification
+
+enum VerifyCheck:
+  case SupplyChain, Versions, Workflow, SemverCheck, Scaladoc
+
+  def name(graph: ProjectGraph): JobName = this match
+    case SupplyChain => graph.supply.checkName
+    case Workflow    => JobName("workflow")
+    case Versions    => JobName("versions")
+    case SemverCheck => JobName("semver-check")
+    case Scaladoc    => JobName("scaladoc")
+
+  private[histos] def enabled(graph: ProjectGraph): Boolean = this match
+    case SupplyChain | Workflow => true
+    case Versions | SemverCheck => graph.catalog.ships.nonEmpty
+    case Scaladoc               => graph.docCheck == DocCheck.On
+end VerifyCheck
 
 enum VerifyRun:
   /** `./histos run <name>` for a built-in task. `doc` stays [[DocCheck]]. */
@@ -45,6 +70,9 @@ enum VerifyRun:
   private def jsonModules(modules: List[ProjectName]): String =
     "'[" + modules.distinct.map(name => "\"" + name.value + "\"").mkString(",") + "]'"
 end VerifyRun
+
+object VerifyRun:
+  type Local = BuiltIn | Tests | Plugin
 
 /** Whether that verify job links the native client before the task. */
 enum ClientLink:

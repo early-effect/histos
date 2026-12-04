@@ -123,6 +123,7 @@ enum Command:
   case CacheVerify(projects: List[ProjectName])
   case Resolve(action: ResolveAction)
   case Workflow(action: WorkflowAction)
+  case Verify
   case Fmt(targets: histos.format.FormatTargets, mode: histos.format.FormatMode)
   case Reload
   case Reboot
@@ -328,7 +329,7 @@ object Cli:
         case LauncherError.Absent(_) => ZIO.succeed(None)
 
   val usageText: String =
-    "usage: histos (version | graph | run <name> [--platform <jvm|js|native>] [--scala <2.13|3|version>] [--main <class>] | test [project ...] [--platform <jvm,js,native>] [--scala <2.13|3|version>] [--suite <json>] [--affected <json>] [--quick] [--only <patterns>] [--test <terms>] [--tag <names>] [--ignore-tag <names>] | coverage [--scala <2.13|3|version>] [--platform jvm] [--min-stmt <n>] [--min-branch <n>] [--min-stmt-file <n>] [--min-branch-file <n>] [--min-stmt-package <n>] [--min-branch-package <n>] [--exclude-class <regex>] [--exclude-file <regex>] [project ...] | affected [--base <sha|all>] | ~ <command> | compile [project ...] [--platform <jvm,js,native>] [--scala <2.13|3|version>] [--tests] | clean [project ...] [--full] | assembly <module> ... | publish check [--base <sha|all>] [token ...] | publish local [--base <sha|all>] [token ...] | publish snapshots [token ...] | publish release [token ...] [--automatic] | publish assets [token ...] | publish promote <deployment> | publish drop <deployment> | observe | mcp | bsp | server | portal | reload | reboot | cancel <id> | new [--bare] [--yes] [--branch <name>] <name> | init [--bare] [--yes] [--from sbt|zipx] [--branch <name>] | cache path | cache list | cache clean [--dry-run] | cache promote --from <namespace> --to <namespace> | cache forget <namespace|module> | cache verify [module ...] | resolve [--update | --check | --refresh [module ...]] [--lock=offer|update|local|frozen] | workflow [--check | --update] | --explain <check-id> | doctor [project ...] [--area <area>] [--json] [--preflight <job>] [--verbose] [--fix] [--yes] | deps (check | update [--yes] [--security] | audit [--report] | pr [--security] [--open] | alert | snapshot [--submit]) | setup supply-chain [--from zipx] [--fix] [--yes] | preview compile [project ...] [--platform <jvm,js,native>] [--scala <2.13|3|version>] | preview test [project ...] [--platform <jvm,js,native>] [--scala <2.13|3|version>] [--suite <json>] [--affected <json>] [--quick] [--only <patterns>] [--test <terms>] [--tag <names>] [--ignore-tag <names>] | preview publish local [token ...] | preview publish snapshots [token ...] | preview clean [project ...] [--full] | preview run <name> [--platform <jvm|js|native>] [--scala <2.13|3|version>] [--main <class>] | completion [install] [zsh|bash])"
+    "usage: histos (version | graph | verify | run <name> [--platform <jvm|js|native>] [--scala <2.13|3|version>] [--main <class>] | test [project ...] [--platform <jvm,js,native>] [--scala <2.13|3|version>] [--suite <json>] [--affected <json>] [--quick] [--only <patterns>] [--test <terms>] [--tag <names>] [--ignore-tag <names>] | coverage [--scala <2.13|3|version>] [--platform jvm] [--min-stmt <n>] [--min-branch <n>] [--min-stmt-file <n>] [--min-branch-file <n>] [--min-stmt-package <n>] [--min-branch-package <n>] [--exclude-class <regex>] [--exclude-file <regex>] [project ...] | affected [--base <sha|all>] | ~ <command> | compile [project ...] [--platform <jvm,js,native>] [--scala <2.13|3|version>] [--tests] | clean [project ...] [--full] | assembly <module> ... | publish check [--base <sha|all>] [token ...] | publish local [--base <sha|all>] [token ...] | publish snapshots [token ...] | publish release [token ...] [--automatic] | publish assets [token ...] | publish promote <deployment> | publish drop <deployment> | observe | mcp | bsp | server | portal | reload | reboot | cancel <id> | new [--bare] [--yes] [--branch <name>] <name> | init [--bare] [--yes] [--from sbt|zipx] [--branch <name>] | cache path | cache list | cache clean [--dry-run] | cache promote --from <namespace> --to <namespace> | cache forget <namespace|module> | cache verify [module ...] | resolve [--update | --check | --refresh [module ...]] [--lock=offer|update|local|frozen] | workflow [--check | --update] | --explain <check-id> | doctor [project ...] [--area <area>] [--json] [--preflight <job>] [--verbose] [--fix] [--yes] | deps (check | update [--yes] [--security] | audit [--report] | pr [--security] [--open] | alert | snapshot [--submit]) | setup supply-chain [--from zipx] [--fix] [--yes] | preview compile [project ...] [--platform <jvm,js,native>] [--scala <2.13|3|version>] | preview test [project ...] [--platform <jvm,js,native>] [--scala <2.13|3|version>] [--suite <json>] [--affected <json>] [--quick] [--only <patterns>] [--test <terms>] [--tag <names>] [--ignore-tag <names>] | preview publish local [token ...] | preview publish snapshots [token ...] | preview clean [project ...] [--full] | preview run <name> [--platform <jvm|js|native>] [--scala <2.13|3|version>] [--main <class>] | completion [install] [zsh|bash])"
 
   def parse(args: List[String]): IO[CliParseError, Command] =
     Grammar.parse(args)
@@ -669,49 +670,50 @@ object Cli:
       .flatMap:
         case Left(error) =>
           ZIO.succeed(Completed(CliExit.Failed, "", error.message, Playback.Held))
-        case Right(loaded) =>
-          val policy     = loaded.graph.supply
-          val resolution = loaded.graph.resolution
-          val net        = histos.supply.Net.live
-          val remembered =
-            resolution match
-              case histos.Resolution.Lock  => ZIO.unit
-              case histos.Resolution.Solve =>
-                val path = histos.resolve.ResolutionService.reportPath(repo)
-                ZIO.attemptBlocking(java.nio.file.Files.isRegularFile(path)).orDie.flatMap { present =>
-                  if present then ZIO.unit
-                  else
-                    histos.resolve.Resolve.remember(
-                      repo,
-                      loaded.graph,
-                      histos.resolve.BuildResolvers(loaded.graph.resolvers),
-                    )
-                }
-          val effect = action match
-            case DepsAction.Check =>
-              histos.supply.DepsSurface.check(repo, resolution, policy, net)
-            case DepsAction.Update(yes, security) =>
-              histos.supply.DepsSurface.update(repo, resolution, policy, net, yes, security)
-            case DepsAction.Audit(report) =>
-              histos.supply.DepsSurface.audit(repo, resolution, report, net)
-            case DepsAction.Pr(security, open) =>
-              histos.supply.DepsSurface.pullRequest(repo, policy, net, security, open)
-            case DepsAction.Alert =>
-              histos.supply.DepsSurface.alert(repo, resolution, policy, net)
-            case DepsAction.Snapshot(submit) =>
-              histos.supply.DepsSurface.snapshot(repo, resolution, net, submit)
-          remembered.either.flatMap {
-            case Left(error) =>
-              ZIO.succeed(Completed(CliExit.Failed, "", error.message, Playback.Held))
-            case Right(_) =>
-              effect.provide(histos.supply.GitRead.live).map { result =>
-                val exit =
-                  if result.code == 0 then CliExit.Success
-                  else if result.code == 2 then CliExit.Usage
-                  else CliExit.Failed
-                Completed(exit, result.text, "", Playback.Held)
-              }
+        case Right(loaded) => depsLoaded(repo, loaded.graph, action)
+
+  private[cli] def depsLoaded(
+      repo: Path,
+      graph: histos.ProjectGraph,
+      action: DepsAction,
+  ): URIO[Scope & Resolve, Completed] =
+    val policy     = graph.supply
+    val resolution = graph.resolution
+    val net        = histos.supply.Net.live
+    val remembered =
+      resolution match
+        case histos.Resolution.Lock  => ZIO.unit
+        case histos.Resolution.Solve =>
+          val path = histos.resolve.ResolutionService.reportPath(repo)
+          ZIO.attemptBlocking(java.nio.file.Files.isRegularFile(path)).orDie.flatMap { present =>
+            if present then ZIO.unit
+            else Resolve.remember(repo, graph, histos.resolve.BuildResolvers(graph.resolvers))
           }
+    val effect = action match
+      case DepsAction.Check =>
+        histos.supply.DepsSurface.check(repo, resolution, policy, net)
+      case DepsAction.Update(yes, security) =>
+        histos.supply.DepsSurface.update(repo, resolution, policy, net, yes, security)
+      case DepsAction.Audit(report) =>
+        histos.supply.DepsSurface.audit(repo, resolution, report, net)
+      case DepsAction.Pr(security, open) =>
+        histos.supply.DepsSurface.pullRequest(repo, policy, net, security, open)
+      case DepsAction.Alert =>
+        histos.supply.DepsSurface.alert(repo, resolution, policy, net)
+      case DepsAction.Snapshot(submit) =>
+        histos.supply.DepsSurface.snapshot(repo, resolution, net, submit)
+    remembered.either.flatMap {
+      case Left(error) =>
+        ZIO.succeed(Completed(CliExit.Failed, "", error.message, Playback.Held))
+      case Right(_) =>
+        effect.provide(histos.supply.GitRead.live).map { result =>
+          val exit =
+            if result.code == 0 then CliExit.Success
+            else if result.code == 2 then CliExit.Usage
+            else CliExit.Failed
+          Completed(exit, result.text, "", Playback.Held)
+        }
+    }
 
   /** The surface reads the build and the zipx files and writes the build on the calling thread. */
   private[histos] def setup(
@@ -917,6 +919,7 @@ object Cli:
         attach(repo, call, locally(repo, apiJar, call))
       case Command.Resolve(action)    => resolve(repo, apiJar, action)
       case Command.Workflow(action)   => workflow(repo, apiJar, action)
+      case Command.Verify             => Verify.run(repo, apiJar)
       case Command.Fmt(targets, mode) =>
         val call = Call.Format(targets, mode)
         attach(repo, call, locally(repo, apiJar, call))
@@ -2123,12 +2126,17 @@ object Cli:
     else
       ZIO
         .serviceWithZIO[Loader](_.load(repo, apiJar))
-        .flatMap: loaded =>
-          changed(repo, base).map: paths =>
-            Affected.decide(loaded.graph, paths) match
-              case Affected.Selection.Everything     => histos.publish.ProofScope.All
-              case Affected.Selection.Modules(names) =>
-                histos.publish.ProofScope.Selected(names.toSet)
+        .flatMap(loaded => proofScopeFor(repo, loaded.graph, base))
+
+  private[cli] def proofScopeFor(
+      repo: Path,
+      graph: histos.ProjectGraph,
+      base: String,
+  ): IO[DiffFault, histos.publish.ProofScope] =
+    changed(repo, base).map: paths =>
+      Affected.decide(graph, paths) match
+        case Affected.Selection.Everything     => histos.publish.ProofScope.All
+        case Affected.Selection.Modules(names) => histos.publish.ProofScope.Selected(names.toSet)
 
   /** A sealed publish call carries `All`. Replace it when this command named a base. */
   private def retarget(
@@ -2954,6 +2962,8 @@ object Cli:
           Call.Resolve(action),
           inProcessReady(repo)((api, machine) => withLocal(machine)(resolveLocal(repo, api, action))),
         )
+      case Command.Verify =>
+        inProcessReady(repo)((api, machine) => withLocal(machine)(Verify.run(repo, api)))
       case Command.Workflow(action) =>
         attach(
           repo,

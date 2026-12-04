@@ -582,6 +582,7 @@ private[histos] object BootstrapLoad:
       graph.theme,
       graph.intent,
       graph.verify,
+      graph.excludedVerify,
       graph.parallelism,
     )
 

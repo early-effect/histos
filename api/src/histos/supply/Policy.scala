@@ -6,7 +6,7 @@ import histos.Developer
 
 import zio.IO
 
-/** `checkName` labels the dependency audit step in `verify`. Action pins are full commit SHAs. */
+/** `checkName` labels the supply-chain check in `histos verify`. Action pins are full commit SHAs. */
 final case class SupplyChain(
     checkName: JobName = JobName("supply-chain"),
     extraActions: Map[ActionName, ActionPin] = Map.empty,

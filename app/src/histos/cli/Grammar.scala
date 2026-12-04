@@ -39,7 +39,7 @@ import zio.cli.{
   */
 object Grammar:
   private enum Wire:
-    case Version, Graph, Mcp, Bsp, Server, Portal, CachePath, CacheList, Reload, Reboot, Stop, ToolchainClient
+    case Version, Graph, Mcp, Bsp, Server, Portal, CachePath, CacheList, Reload, Reboot, Stop, ToolchainClient, Verify
     case Cancel(id: String)
     case New(name: String, bare: Boolean, yes: Boolean, branch: Option[String])
     case Init(bare: Boolean, yes: Boolean, from: Option[String], branch: Option[String])
@@ -197,7 +197,8 @@ object Grammar:
       case _            => Right(WorkflowAction.Check)
   private val workflow =
     CliCommand("workflow", workflowAction).map(Wire.Workflow(_))
-  private val fmt =
+  private val projectVerify = CliCommand("verify").map(_ => Wire.Verify)
+  private val fmt           =
     CliCommand("fmt", Options.boolean("check") ++ Options.boolean("file"), Args.text("target").*).map {
       case ((check, files), args) => Wire.Fmt(check, files, args.toList)
     }
@@ -275,7 +276,7 @@ object Grammar:
     previewCompile | previewTest | previewPublish | previewClean | previewRun
   )
   private val commands =
-    version | graph | run | test | coverage | affected | compile | fresh | init | cleanBuild | assembly | publish | mcp | bsp | server | portal | cache | resolve | workflow | fmt | reload | reboot | stop | cancel | observe | doctor | deps | setup | bump | preview | toolchainClient | helpCmd
+    version | graph | run | test | coverage | affected | compile | fresh | init | cleanBuild | assembly | publish | mcp | bsp | server | portal | cache | resolve | workflow | projectVerify | fmt | reload | reboot | stop | cancel | observe | doctor | deps | setup | bump | preview | toolchainClient | helpCmd
   private val root = CliCommand("histos").subcommands(commands)
 
   /** The root commands. Each one's word is in `CommandName.reserved`, so no plugin command can take it. */
@@ -491,6 +492,7 @@ object Grammar:
         projectList("cache verify", projects).map(Command.CacheVerify(_))
       case Wire.Resolve(action)         => ZIO.succeed(Command.Resolve(action))
       case Wire.Workflow(action)        => ZIO.succeed(Command.Workflow(action))
+      case Wire.Verify                  => ZIO.succeed(Command.Verify)
       case Wire.Fmt(check, files, args) => ZIO.fromEither(fmtOf(check, files, args))
       case Wire.Test(tokens)            =>
         tested(
