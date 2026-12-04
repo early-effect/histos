@@ -72,11 +72,11 @@ object CompileReplay:
   /** A store that dies with this process. A layer that took `Scope` would change every resolver input. */
   def processStore: ZLayer[Any, Nothing, ContentStore] =
     ZLayer.fromZIO(
-      ZIO.attemptBlocking {
-        val dir = Files.createTempDirectory("histos-compile-cas")
-        Runtime.getRuntime.addShutdownHook(new Thread(() => discard(dir)))
-        ContentStore.in(dir)
-      }.orDie
+      ManagedRoots.temporaryDirectory("histos-compile-cas").orDieWith(error => new IOException(error.message)).map {
+        lease =>
+          Runtime.getRuntime.addShutdownHook(new Thread(() => discard(lease.path)))
+          ContentStore.in(lease.path)
+      }
     )
 
   /** One call, one store. A later call of the same key misses, so Zinc still sees the analysis on disk. */
@@ -85,9 +85,7 @@ object CompileReplay:
   ): ZIO[R, E, A] =
     ZIO.scoped:
       for
-        dir <- ZIO.acquireRelease(
-          ZIO.attemptBlocking(Files.createTempDirectory("histos-compile-cas")).orDie
-        )(path => Workspace.delete(path).orDieWith(error => new java.io.IOException(error.message)))
+        dir    <- Workspace.work("histos-compile-cas").orDieWith(error => new IOException(error.message))
         starts <- Ref.make(0)
         out    <- effect.provideSomeLayer(
           ZLayer.succeed(ContentStore.in(dir)) ++ ZLayer.succeed(CompilerStarts(starts))

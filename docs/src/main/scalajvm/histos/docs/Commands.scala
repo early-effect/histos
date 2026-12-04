@@ -524,7 +524,12 @@ the build again.
 """,
     cite[histos.bsp.Bsp.type](_.ServerName),
     section("server")(
-      md"`histos server` runs the warm process in the foreground. You use it when you want to watch that process. Ordinary commands start it for you."
+      md"""
+`histos server` runs the warm process in the foreground. Ordinary commands start it for you.
+Each server opens a private scratch directory under the Histos home and passes owned temporary
+paths to its compiler and test children. It can keep serving after the launching session's
+original temporary directory is removed.
+"""
     ),
     section("bsp")(
       md"""

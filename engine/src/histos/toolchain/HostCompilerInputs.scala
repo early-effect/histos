@@ -204,7 +204,7 @@ object HostCompilerInputs:
         Files.write(dest, bytes)
         dest
       }
-      .mapError(_ => HostCompilerError.Io(IoFailure(dest, IoFault.Write)))
+      .mapError(error => HostCompilerError.Io(IoFailure.causedBy(dest, IoFault.Write)(error)))
 
   private def loaders(tools: List[MaterializedTool]): ZIO[Scope, HostCompilerError, Unit] =
     val compiler = tools.collect {
@@ -223,8 +223,7 @@ object HostCompilerInputs:
       .unit
 
   private def failedLoader(thrown: Throwable): HostCompilerError =
-    val _ = thrown
-    HostCompilerError.Io(IoFailure(Path.of("compiler-loader"), IoFault.Read))
+    HostCompilerError.Io(IoFailure.causedBy(Path.of("compiler-loader"), IoFault.Read)(thrown))
 
   private def decode(bytes: Array[Byte]): ZIO[Any, HostCompilerError, HostCompilerManifest] =
     val text = new String(bytes, StandardCharsets.UTF_8)
@@ -238,7 +237,7 @@ object HostCompilerInputs:
   private def open(payload: Path): ZIO[Scope, HostCompilerError, Opened] =
     ZIO
       .attemptBlocking(Files.isDirectory(payload))
-      .mapError(_ => HostCompilerError.Io(IoFailure(payload, IoFault.Stat)))
+      .mapError(error => HostCompilerError.Io(IoFailure.causedBy(payload, IoFault.Stat)(error)))
       .flatMap: directory =>
         if directory then ZIO.succeed(Opened.Directory(payload))
         else
@@ -246,7 +245,7 @@ object HostCompilerInputs:
             .acquireRelease(
               ZIO
                 .attemptBlocking(new JarFile(payload.toFile))
-                .mapError(_ => HostCompilerError.Io(IoFailure(payload, IoFault.Read)))
+                .mapError(error => HostCompilerError.Io(IoFailure.causedBy(payload, IoFault.Read)(error)))
             )(jar => ZIO.attemptBlocking(jar.close()).ignore)
             .map(Opened.Archive(_))
 

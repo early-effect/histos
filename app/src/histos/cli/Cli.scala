@@ -2498,13 +2498,19 @@ object Cli:
       repo: Path,
       apiJar: Path,
   ): URIO[Local, Completed] =
-    boot(repo, apiJar).map:
-      case Boot.Up               => Completed(CliExit.Success, "", "", Playback.Held)
-      case Boot.Load(error)      => held("", CallResult.Fault(BuildFault.Load(error)))
-      case Boot.Jdk(error)       => held("", Perform.notCompiled(error))
-      case Boot.Pin(error)       => launcherFailed(error)
-      case Boot.Transport(error) =>
-        Completed(CliExit.Failed, "", error.message, Playback.Held)
+    ZIO.serviceWithZIO[Machine]: machine =>
+      histos.workspace.ManagedRoots
+        .withDaemonScratch(machine.histosHome)(ZIO.scoped(boot(repo, apiJar)))
+        .fold(
+          error => loadFailed(LoadError.Io(error)),
+          {
+            case Boot.Up               => Completed(CliExit.Success, "", "", Playback.Held)
+            case Boot.Load(error)      => held("", CallResult.Fault(BuildFault.Load(error)))
+            case Boot.Jdk(error)       => held("", Perform.notCompiled(error))
+            case Boot.Pin(error)       => launcherFailed(error)
+            case Boot.Transport(error) => Completed(CliExit.Failed, "", error.message, Playback.Held)
+          },
+        )
 
   /** The socket the server `spawn` started recorded. A missing `./histos` is [[ServerError.NoServer]], and nothing is
     * spawned.

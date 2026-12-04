@@ -405,9 +405,8 @@ private[publish] object ReleaseRun:
     Workspace.work(prefix).mapError(_ => ReleaseError.Io(prefix))
 
   private def file(prefix: String): ZIO[Scope, ReleaseError, Path] =
-    ZIO.acquireRelease(
-      ZIO.attemptBlocking(Files.createTempFile(prefix, ".zip")).mapError(_ => ReleaseError.Io(prefix))
-    )(path => ZIO.attemptBlocking(Files.deleteIfExists(path)).ignore)
+    directory(prefix).flatMap: dir =>
+      ZIO.attemptBlocking(Files.createTempFile(dir, prefix, ".zip")).mapError(_ => ReleaseError.Io(prefix))
 
   private enum Decision:
     case Upload(ship: ShipBundle)

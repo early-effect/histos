@@ -95,7 +95,8 @@ object ChildProcess:
           _        <- require(request)
           compiler <- ZIO.fromEither(javac(request.java))
           entry    <- bootstrap(request.work, compiler)
-          child    <- spawn(start(request, entry), Group.Own, stdout)
+          scratch  <- childScratch
+          child    <- spawn(start(request, entry, request.temporary.orElse(scratch)), Group.Own, stdout)
           _        <- pump(child.process, relay).forkScoped
         yield attend(child, finish(request, child.process), Group.Own)
       }
@@ -120,7 +121,8 @@ object ChildProcess:
             _       <- directory(work, ChildError.Work(work))
             java    <- runningJava
             classes <- launcher(java)
-            child   <- spawn(startCommand(java, classes, argv, work, environment), Group.Own, stdout)
+            scratch <- childScratch
+            child   <- spawn(startCommand(java, classes, argv, work, environment, scratch), Group.Own, stdout)
             _       <- pump(child.process, relay).forkScoped
           yield attend(child, wait(child.process, Group.Own), Group.Own)
 
@@ -380,19 +382,18 @@ object ChildProcess:
       classes: Path,
       directory: Path,
   ): IO[ChildError, Process] =
-    ZIO
-      .attemptBlocking {
-        new ProcessBuilder(
-          javac.toString,
-          "-d",
-          classes.toString,
-          source.toString,
-        )
-          .directory(directory.toFile)
-          .redirectErrorStream(true)
-          .start()
-      }
-      .mapError(_ => ChildError.Start(javac.toString))
+    ManagedRoots.daemonScratch
+      .mapError(ChildError.Io(_))
+      .flatMap: temporary =>
+        ZIO
+          .attemptBlocking {
+            val args = List(javac.toString) ++ temporary.map(path => "-J" + tmpProperty(path)) ++
+              List("-d", classes.toString, source.toString)
+            val builder = new ProcessBuilder(args.asJava).directory(directory.toFile).redirectErrorStream(true)
+            temporary.foreach(path => setTmp(builder.environment(), path))
+            builder.start()
+          }
+          .mapError(_ => ChildError.Start(javac.toString))
 
   /** `setpgid` then `execvp`. The JVM image is replaced, so the pid Java recorded is the program's pid and the group
     * id.
@@ -460,13 +461,15 @@ object ChildProcess:
   /** Compiled once per machine. A later command reuses the class file. */
   private def launcher(java: Path): IO[ChildError, Path] =
     for
-      tmp <- System
-        .property("java.io.tmpdir")
-        .mapError(_ => ChildError.Property("java.io.tmpdir"))
-      root = Path.of(
-        tmp.filter(_.nonEmpty).getOrElse("/tmp"),
-        s"histos-exec-$launcherId",
-      )
+      daemon <- ManagedRoots.daemonScratch.mapError(ChildError.Io(_))
+      parent <- daemon match
+        case Some(path) => ZIO.succeed(path)
+        case None       =>
+          System
+            .property("java.io.tmpdir")
+            .mapError(_ => ChildError.Property("java.io.tmpdir"))
+            .map(tmp => Path.of(tmp.filter(_.nonEmpty).getOrElse("/tmp")))
+      root = parent.resolve(s"histos-exec-$launcherId")
       compiler <- ZIO.fromEither(javac(java))
       classes  <- ensureLauncher(compiler, root)
     yield classes
@@ -571,28 +574,40 @@ object ChildProcess:
         if pid > 0 && pid <= Int.MaxValue then ZIO.succeed(Posix.signalGroup(pid.toInt, Posix.SigInt)).unit
         else ZIO.unit
 
+  private def childScratch: ZIO[Scope, ChildError, Option[Path]] =
+    ManagedRoots.daemonScratch
+      .flatMap(owned => ZIO.foreach(owned)(_ => histos.workspace.Workspace.work("child-")))
+      .mapError(ChildError.Io(_))
+
+  private def tmpProperty(path: Path): String = s"-Djava.io.tmpdir=${path.toAbsolutePath.normalize}"
+
+  private def setTmp(environment: java.util.Map[String, String], path: Path): Unit =
+    List("TMPDIR", "TMP", "TEMP").foreach(key => environment.put(key, path.toAbsolutePath.normalize.toString))
+
   private def startCommand(
       java: Path,
       classes: Path,
       argv: List[String],
       work: Path,
       environment: Map[String, String],
+      temporary: Option[Path],
   ): IO[ChildError, Process] =
     ZIO
       .attemptBlocking {
-        val command =
-          java.toString :: Toolchain.NativeAccess :: Toolchain.LazyVals :: "-cp" :: classes.toString :: "subprocess.Exec" :: argv
+        val command = List(java.toString, Toolchain.NativeAccess, Toolchain.LazyVals) ++ temporary.map(tmpProperty) ++
+          List("-cp", classes.toString, "subprocess.Exec") ++ argv
         val builder = new ProcessBuilder(command.asJava)
         builder.directory(work.toFile)
         val env = builder.environment()
         env.clear()
         environment.foreach((key, value) => env.put(key, value))
+        temporary.foreach(path => setTmp(env, path))
         builder.redirectInput(ProcessBuilder.Redirect.PIPE)
         builder.start()
       }
       .mapError(_ => ChildError.Start(java.toString))
 
-  private def start(request: ChildRequest, entry: Path): IO[ChildError, Process] =
+  private def start(request: ChildRequest, entry: Path, temporary: Option[Path]): IO[ChildError, Process] =
     ZIO
       .attemptBlocking {
         val entries = entry :: request.classpath.entries
@@ -601,7 +616,7 @@ object ChildProcess:
           request.java.toString,
           Toolchain.NativeAccess,
           Toolchain.LazyVals,
-        ) ++ request.jvmOptions.arguments ++ List(
+        ) ++ request.jvmOptions.arguments ++ temporary.map(tmpProperty) ++ List(
           "-cp",
           entries.map(_.toString).mkString(java.io.File.pathSeparator),
           EntryClass.binary,
@@ -613,6 +628,7 @@ object ChildProcess:
         val env = builder.environment()
         env.clear()
         request.environment.foreach((key, value) => env.put(key, value))
+        temporary.foreach(path => setTmp(env, path))
         builder.redirectInput(ProcessBuilder.Redirect.PIPE)
         builder.start()
       }

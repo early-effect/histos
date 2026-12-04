@@ -18,6 +18,7 @@ final case class ChildRequest(
     directory: Option[Path] = None,
     arguments: List[String] = Nil,
     jvmOptions: histos.JvmOptions = histos.JvmOptions.empty,
+    temporary: Option[Path] = None,
 ):
   def cwd: Path = directory.getOrElse(work)
 

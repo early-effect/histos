@@ -48,8 +48,14 @@ object LinkMain extends ZIOAppDefault:
             if request.observed then
               histos.splice.Splice.fullObserved(linked, output): started =>
                 JsBridge
-                  .ready(JsPhase.MinifierStarted, request.result, request.output, Some(linked))
-                  .map(_.copy(temporary = started.temporary.toString, descendant = Some(started.pid)))
+                  .ready(
+                    JsPhase.MinifierStarted,
+                    request.result,
+                    request.output,
+                    started.temporary.toString,
+                    Some(linked),
+                  )
+                  .map(_.copy(descendant = Some(started.pid)))
                   .flatMap(JsBridge.checkpoint)
             else histos.splice.Splice.full(linked, output)
           full.mapError:
@@ -69,7 +75,12 @@ object LinkMain extends ZIOAppDefault:
   )
 
   private def checkpoint(request: Request, phase: JsPhase, script: Option[Path] = None): IO[JsLinkError, Unit] =
-    if request.observed then JsBridge.ready(phase, request.result, request.output, script).flatMap(JsBridge.checkpoint)
+    if request.observed then
+      ZIO
+        .attempt(java.lang.System.getProperty("java.io.tmpdir"))
+        .mapError(_ => JsLinkError.Bridge)
+        .flatMap: temporary =>
+          JsBridge.ready(phase, request.result, request.output, temporary, script).flatMap(JsBridge.checkpoint)
     else ZIO.unit
 
   private def decode(args: List[String]): IO[JsLinkError, Request] = args match

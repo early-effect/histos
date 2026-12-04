@@ -11,7 +11,7 @@ import histos.resolve.LockedTools
 
 import java.io.{IOException, UncheckedIOException}
 import java.nio.charset.StandardCharsets
-import java.nio.file.{Files, Path}
+import java.nio.file.{Files, Path, StandardCopyOption}
 import java.util.Optional
 import java.util.zip.ZipFile
 
@@ -19,7 +19,9 @@ import scala.jdk.CollectionConverters.*
 import scala.jdk.OptionConverters.*
 
 import sbt.internal.inc.{Analysis, FileAnalysisStore, IncrementalCompilerImpl, Locate, MappedFileConverter, Stamps}
+import sbt.internal.inc.consistent.{ConsistentAnalysisFormat, ParallelGzipOutputStream, SerializerFactory}
 import sbt.util.Logger
+import xsbti.compile.analysis.ReadWriteMappers
 import xsbti.compile.{
   AnalysisContents,
   AuxiliaryClassFiles,
@@ -729,7 +731,7 @@ object JvmCompile:
     val zip    = request.analysis.resolve("inc.zip")
     try
       val result = zinc.compile(inputs, Logger.Null)
-      FileAnalysisStore.binary(zip.toFile).set(result)
+      writeAnalysis(zip, result)
       if reporter.hasErrors then Left(CompileError.Failed(reporter.diagnostics))
       else
         val recorded = result.analysis() match
@@ -810,6 +812,18 @@ object JvmCompile:
       case analysis: sbt.internal.inc.Analysis => Optional.of(analysis)
       case _                                   => Optional.empty
 
+  /** Keep Zinc's binary format and stage beside the analysis so its replacement is atomic on the same filesystem. */
+  private def writeAnalysis(zip: Path, contents: AnalysisContents): Unit =
+    val temporary = Files.createTempFile(zip.getParent, ".analysis-", ".tmp")
+    try
+      scala.util.Using.resource(Files.newOutputStream(temporary)): out =>
+        scala.util.Using.resource(new ParallelGzipOutputStream(out, Runtime.getRuntime.availableProcessors())): gzip =>
+          val format = new ConsistentAnalysisFormat(ReadWriteMappers.getEmptyMappers(), true)
+          format.write(SerializerFactory.binary.serializerFor(gzip), contents.getAnalysis, contents.getMiniSetup)
+      val _ = Files.move(temporary, zip, StandardCopyOption.ATOMIC_MOVE, StandardCopyOption.REPLACE_EXISTING)
+    finally
+      val _ = Files.deleteIfExists(temporary)
+
   private def storedAnalysis(zip: Path): Optional[CompileAnalysis] =
     FileAnalysisStore.binary(zip.toFile).get().toScala match
       case Some(contents) =>
@@ -847,7 +861,7 @@ object JvmCompile:
           .get()
           .toScala
           .foreach: contents =>
-            store.set(AnalysisContents.create(next, contents.getMiniSetup))
+            writeAnalysis(zip, AnalysisContents.create(next, contents.getMiniSetup))
       case Prior.Absent | Prior.Unreadable => ()
 
   /** Whether the previous analysis recorded a member-reference use of this binary name. An absent analysis used

@@ -1,8 +1,8 @@
 package histos.workspace
 
 import java.io.IOException
-import java.nio.file.{Files, LinkOption, NoSuchFileException, Path}
-import java.nio.file.attribute.BasicFileAttributes
+import java.nio.file.{FileAlreadyExistsException, Files, LinkOption, NoSuchFileException, Path}
+import java.nio.file.attribute.{BasicFileAttributes, PosixFileAttributes, PosixFilePermissions}
 import java.util.stream.Stream
 
 import scala.util.control.NonFatal
@@ -10,7 +10,7 @@ import scala.util.control.NonFatal
 import scala.annotation.tailrec
 import scala.jdk.CollectionConverters.*
 
-import zio.{IO, ZIO}
+import zio.{FiberRef, IO, Scope, Unsafe, ZIO}
 
 /** Exact file grants and subtree grants, with paths checked against a canonical anchor before opening a directory. */
 final class ManagedRoots private (private val grants: Set[ManagedRoots.Grant]):
@@ -84,16 +84,54 @@ object ManagedRoots:
           Grant(original, real, real, true)
       .map(new ManagedRoots(_))
 
+  private val scratch            = Unsafe.unsafe { implicit unsafe => FiberRef.unsafe.make(Option.empty[Path]) }
+  private val privatePermissions = PosixFilePermissions.fromString("rwx------")
+  private val privateAttributes  = PosixFilePermissions.asFileAttribute(privatePermissions)
+
+  /** The daemon and its fibers share one lease. A new allocation re-establishes its root if it disappeared. */
+  private[histos] def withDaemonScratch[R, E, A](home: Path)(run: ZIO[R, E, A]): ZIO[R, E | IoFailure, A] =
+    ZIO.scopedWith: scope =>
+      for
+        base <- scratchIo(home)(Files.createDirectories(home).toRealPath().resolve("scratch"))
+        root <- scope.extend(ZIO.acquireRelease(allocate(Some(base), "daemon-"))(_.deleteTree.ignore))
+        out  <- scratch.locally(Some(root.path))(run)
+      yield out
+
+  private[histos] def daemonScratch: IO[IoFailure, Option[Path]] =
+    scratch.get.flatMap(ZIO.foreach(_): path =>
+      scratchIo(path):
+        val base = path.getParent
+        if base.getParent.toRealPath() != base.getParent then
+          throw new IOException(s"the Histos home moved: ${base.getParent}")
+        val _ = ensurePrivate(base)
+        ensurePrivate(path))
+
   def temporaryDirectory(prefix: String): IO[IoFailure, ManagedPath] =
-    blocking(Path.of(prefix), IoFault.Temp):
-      val path = Files.createTempDirectory(prefix)
+    daemonScratch.flatMap(allocate(_, prefix))
+
+  private def allocate(parent: Option[Path], prefix: String): IO[IoFailure, ManagedPath] =
+    scratchIo(parent.fold(Path.of(prefix))(_.resolve(prefix))):
+      val path = parent match
+        case Some(dir) => Files.createTempDirectory(ensurePrivate(dir), prefix, privateAttributes)
+        case None      => Files.createTempDirectory(prefix)
       try
-        val real = path.toRealPath()
+        val real = path.toRealPath(LinkOption.NOFOLLOW_LINKS)
         new ManagedPath(real, real, true)
       catch
         case error: IOException =>
           Files.deleteIfExists(path)
           throw error
+
+  private def ensurePrivate(path: Path): Path =
+    try Files.createDirectory(path, privateAttributes)
+    catch case _: FileAlreadyExistsException => ()
+    val attrs = Files.readAttributes(path, classOf[PosixFileAttributes], LinkOption.NOFOLLOW_LINKS)
+    if !attrs.isDirectory || !attrs.permissions().equals(privatePermissions) then
+      throw new IOException(s"expected a private directory at $path")
+    path
+
+  private def scratchIo[A](path: Path)(run: => A): IO[IoFailure, A] =
+    ZIO.attemptBlocking(run).mapError(IoFailure.causedBy(path, IoFault.Temp))
 
   private def canonical(path: Path): Path =
     try path.toRealPath()

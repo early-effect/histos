@@ -314,8 +314,8 @@ object JsProductsSpec extends HistosSpec:
             store   <- ZIO.service[ContentStore]
             entries <- store.list.mapError(Failure.Cache(_))
             expected = failed match
-              case Left(JsLinkError.Io(IoFailure(_, IoFault.Write))) => true
-              case Left(_) | Right(_)                                => false
+              case Left(JsLinkError.Io(IoFailure(_, IoFault.Write, _))) => true
+              case Left(_) | Right(_)                                   => false
           yield assertTrue(expected, entries.isEmpty)
       },
       test("the child temporary root is configured at JVM startup even with spaces and both quote characters") {
@@ -338,7 +338,7 @@ object JsProductsSpec extends HistosSpec:
                   host,
                   MainClass.trusted("histos.js.child.LinkMain"),
                   process,
-                  environment = JsProducts.temporaryEnvironment(temporary),
+                  temporary = Some(temporary),
                   arguments =
                     List(result.toString, output.toString, "nomodule", "fast", "exports", main.binary, "observed", "0"),
                 ),

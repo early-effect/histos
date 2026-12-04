@@ -1,0 +1,109 @@
+package histos.server
+
+import histos.ProjectName
+import histos.jdk.Toolchain
+import histos.process.ProcessTree
+import histos.report.CallResult
+import histos.suite.HistosSpec
+import histos.workspace.{ManagedRoots, Workspace}
+
+import java.io.IOException
+import java.nio.file.{Files, Path}
+import java.nio.file.attribute.PosixFilePermissions
+
+import zio.{IO, ZIO, durationInt}
+import zio.test.*
+
+object DaemonScratchSpec extends HistosSpec:
+  private val version = "histos scratch-fixture"
+  private val build   = """import histos.*
+                        |object build extends HistosBuild:
+                        |  def graph = Projects(module("app", Jvm)(scala"3.10.1"))
+                        |""".stripMargin
+
+  def spec = suite("daemon scratch")(
+    test("a running server reloads and compiles after its JVM launch directory is removed") {
+      ZIO.scoped:
+        for
+          repo <- Workspace.work("histos-daemon-proof-").orDieWith(error => new IOException(error.message))
+          launchTemp = repo.resolve("launcher-tmp")
+          source     = repo.resolve("app/src/Main.scala")
+          log        = repo.resolve("server.log")
+          _      <- ZIO.attemptBlocking(Files.createDirectory(launchTemp))
+          _      <- write(repo.resolve("build.properties"), "histos.version=0.7.3\n")
+          _      <- write(repo.resolve("histos.scala"), build)
+          _      <- write(source, "object Main { def marker = 41 }\n")
+          server <- ZIO.acquireRelease(start(repo, launchTemp, log))(process =>
+            ProcessTree.of(process).flatMap(_.destroy)
+          )
+          socket <- Attach
+            .await(repo, version)
+            .mapError(error => new IOException(error.message))
+            .tapError(_ => show(log))
+          _         <- ZIO.addFinalizer(Attach.stop(repo, socket).ignore)
+          _         <- ZIO.attemptBlocking(Files.delete(launchTemp))
+          _         <- write(repo.resolve("histos.scala"), build + "\n// Reload with a new build fingerprint.\n")
+          _         <- compile(socket, Call.Reload)
+          _         <- compile(socket, Call.Compile(List(ProjectName("app"))))
+          leftovers <- ZIO.attemptBlocking:
+            if Files.notExists(launchTemp) then None
+            else Some(scala.util.Using.resource(Files.list(launchTemp))(_.toList.toString))
+          compiled <- ZIO.attemptBlocking(
+            Files.isRegularFile(repo.resolve(".histos/classes/app/3.10.1/jvm/Main.class"))
+          )
+          live <- ZIO.succeed(server.isAlive)
+        yield assertTrue(leftovers.isEmpty, compiled, live)
+    },
+    test("the daemon re-creates its missing private root and releases it with the server scope") {
+      ZIO.scoped:
+        for
+          home   <- Workspace.work("histos-daemon-home-").orDieWith(error => new IOException(error.message))
+          opened <- ManagedRoots.withDaemonScratch(home):
+            for
+              current <- ManagedRoots.daemonScratch.someOrFail(new IOException("daemon scratch is absent"))
+              _       <- Workspace.delete(current.getParent)
+              lease   <- ZIO.scoped(
+                Workspace
+                  .work("host-compiler-")
+                  .flatMap: path =>
+                    ZIO.attemptBlocking(Files.getPosixFilePermissions(current)).map(perms => (path, perms))
+              )
+            yield (current, lease._1, lease._2)
+          (root, lease, perms) = opened
+          gone <- ZIO.attemptBlocking(Files.notExists(root))
+        yield assertTrue(lease.startsWith(root), perms == PosixFilePermissions.fromString("rwx------"), gone)
+    },
+  ) @@ TestAspect.withLiveClock @@ TestAspect.withLiveSystem @@ TestAspect.timeout(2.minutes)
+
+  private def write(path: Path, contents: String): IO[IOException, Unit] =
+    Workspace.writeString(path, contents).mapError(error => new IOException(error.message))
+
+  private def start(repo: Path, temporary: Path, log: Path): ZIO[Any, Throwable, Process] =
+    ZIO.attemptBlocking:
+      val java    = Path.of(System.getProperty("java.home"), "bin", "java")
+      val builder = new ProcessBuilder(
+        java.toString,
+        Toolchain.NativeAccess,
+        s"-Djava.io.tmpdir=$temporary",
+        "-cp",
+        System.getProperty("java.class.path"),
+        "histos.cli.Main",
+        "server",
+      ).directory(repo.toFile).redirectErrorStream(true).redirectOutput(log.toFile)
+      val _ = builder.environment().put("HISTOS_VERSION", version)
+      builder.start()
+
+  private def compile(socket: Path, call: Call): IO[IOException, Unit] =
+    Client
+      .talk(socket, call)
+      .runCollect
+      .mapError(error => new IOException(error.message))
+      .flatMap: feeds =>
+        feeds.collect { case Feed.Done(result) => result }.lastOption match
+          case Some(CallResult.Reported(report)) if report.err.isEmpty => ZIO.unit
+          case Some(result) => ZIO.fail(new IOException(s"$call: ${result.message}"))
+          case None         => ZIO.fail(new IOException(s"$call: daemon sent no completion"))
+
+  private def show(log: Path): ZIO[Any, Nothing, Unit] =
+    ZIO.attemptBlocking(Files.readString(log)).flatMap(zio.Console.printLineError(_)).ignore
+end DaemonScratchSpec
