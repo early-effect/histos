@@ -1,5 +1,6 @@
 package histos.load
 
+import histos.jdk.Toolchain
 import histos.plugin.{PluginEvents, PluginRunError, PluginScopes, Program, ProgramEvent, ResourceLife}
 import histos.resolve.{Repository, Resolve}
 import histos.suite.HistosSpec
@@ -92,7 +93,7 @@ object PluginLifetimeSpec extends HistosSpec:
                   .serviceWithZIO[PluginScopes] { scopes =>
                     scopes(ResourceLife.Generation).extend(
                       Program.start(
-                        List(java, source.toString),
+                        List(java) ++ Toolchain.CapturedOutput :+ source.toString,
                         root,
                         PluginEvents.closedInvocation,
                         event =>

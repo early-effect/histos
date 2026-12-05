@@ -1,6 +1,6 @@
 package histos.cache
 
-import histos.jdk.Sha256Digest
+import histos.jdk.{Sha256Digest, Toolchain}
 import histos.schedule.CacheError
 import histos.suite.HistosSpec
 import histos.workspace.{ManagedRoots, Workspace}
@@ -113,13 +113,14 @@ object LinkReplaySpec extends HistosSpec:
             ZIO
               .attemptBlocking(
                 new ProcessBuilder(
-                  Path.of(java, "bin", "java").toString,
-                  "-cp",
-                  classpath,
-                  "histos.cache.LinkReplayPublisher",
-                  store.root.toString,
-                  root.toString,
-                  key.value,
+                  (List(Path.of(java, "bin", "java").toString) ++ Toolchain.CapturedOutput ++ List(
+                    "-cp",
+                    classpath,
+                    "histos.cache.LinkReplayPublisher",
+                    store.root.toString,
+                    root.toString,
+                    key.value,
+                  )).asJava
                 ).start()
               )
               .orDie

@@ -138,6 +138,8 @@ object Toolchain:
     */
   val LazyVals: String = "--sun-misc-unsafe-memory-access=allow"
 
+  val CapturedOutput: List[String] = List("-XX:-UsePerfData", "-Xlog:disable", "-Xlog:all=warning:stderr")
+
   def explain(machine: Machine): IO[ToolchainError, JdkSurvey] =
     resolve(machine).map(runtime => JdkSurvey(runtime.home, runtime.version, runtime.identity))
 

@@ -1,5 +1,6 @@
 package histos.process
 
+import histos.jdk.Toolchain
 import histos.suite.HistosSpec
 import histos.workspace.ManagedRoots
 
@@ -58,9 +59,8 @@ object ScopedIOSpec extends HistosSpec:
       pipe  <- relay(inputEnd)
       heard <- ChildProcess
         .command(
-          List(
-            java,
-            "--enable-native-access=ALL-UNNAMED",
+          List(java, Toolchain.NativeAccess) ++ Toolchain.CapturedOutput ++ List(
+            "-Xlog:gc+module+class=warning:stderr",
             "-cp",
             classpath,
             "histos.process.OwnedInputFixture",
@@ -77,7 +77,12 @@ object ScopedIOSpec extends HistosSpec:
       out  = stdout(heard)
       text = heard.collect { case ChildEvent.Err(line) => line }.mkString("\n")
       code = heard.collect { case ChildEvent.Exited(exit) => exit.value }.toList
-    yield assertTrue(code == List(0), out == payload, text.contains("owned input closed"))
+    yield assertTrue(
+      code == List(0),
+      out == payload,
+      text.contains("owned input closed"),
+      text.contains("No tag set matches selection: gc+module+class"),
+    )
 
   private def relay(inputEnd: InputEnd): ZIO[Scope, Nothing, RunRelay] =
     for
