@@ -1,5 +1,9 @@
 # Changelog
 
+## 0.9.1
+
+- Generated CI reuses successful pull request verification on a default-branch push when the merge has the same tree. Direct pushes, mismatched trees, and missing evidence run `verify`; deployment and dependency snapshots still proceed after successful or reused verification.
+
 ## 0.9.0
 
 - `histos verify` runs build-declared checks in one JVM, reports each by name, and fails if any fail. Generated CI runs the same command and restores the compile store once. Use `withoutVerify(VerifyCheck…)` to omit defaults and `verify(VerifyTask.InProcess(…))` to add tasks. `SupplyChain.checkName` labels the supply-chain check.

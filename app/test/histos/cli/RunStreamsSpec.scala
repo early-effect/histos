@@ -1,6 +1,7 @@
 package histos.cli
 
 import histos.build.{Beat, BuildEvent}
+import histos.jdk.Toolchain
 import histos.process.{ChildEvent, ChildProcess, RelayCommand, RunRelay}
 import histos.server.{Attendance, Call, RunLaunch, WatchPolicy}
 import histos.suite.HistosSpec
@@ -123,9 +124,7 @@ object RunStreamsSpec extends HistosSpec:
       pipe   <- relay(bytes, inputEnd)
       events <- ChildProcess
         .command(
-          List(
-            java,
-            "--enable-native-access=ALL-UNNAMED",
+          List(java, Toolchain.NativeAccess) ++ Toolchain.CapturedOutput ++ List(
             "-Djava.io.tmpdir=" + root,
             "-cp",
             classpath,

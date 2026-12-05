@@ -68,7 +68,7 @@ object VerifyTaskSpec extends HistosSpec:
       val together = Projects.scalafmt.verify(test).projectTasksIn(TaskProjection.Together)
       val stock    = together(api)
       val plugin   = together(Uses(List(registered(task).plugin)), api)
-      val kept     = Set(JobName("verify"), JobName("dependency-snapshot"))
+      val kept     = Set(JobName("verify"), JobName("merge-tree"), JobName("dependency-snapshot"))
       assertTrue(
         stock.flatMap(ProjectTaskPlan(_)).exists(_.tasks.map(_.id.value) == List("supply-chain", "workflow", "test")),
         stock.map(JobCheck.generated) == Right(kept),

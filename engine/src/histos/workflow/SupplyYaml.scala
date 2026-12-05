@@ -35,15 +35,13 @@ object SupplyYaml:
     graph.supply.snapshot match
       case Snapshot.Off                  => None
       case Snapshot.OnPushToDefault(job) =>
-        val name = job.value
-        val gate = if ProjectTaskPlan.foldsSuite(graph) then "verify" else "affected"
+        val name     = job.value
+        val upstream = if ProjectTaskPlan.foldsSuite(graph) then Nil else List("affected")
         Some(
           (List(
             s"  $name:"
-          ) ++ List(
-            s"    needs: [$gate]",
-            s"    if: ${quote(Workflow.onDefaultPush)}",
-            s"    runs-on: ${Workflow.runner}",
+          ) ++ Workflow.afterVerify(upstream, Workflow.onDefaultPush) ++ List(
+            s"    runs-on: ${Workflow.runner}"
           ) ++ Workflow.jobLimit(graph) ++ List(
             "    permissions:"
           ) ++ List(

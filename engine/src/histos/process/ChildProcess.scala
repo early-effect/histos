@@ -594,8 +594,8 @@ object ChildProcess:
   ): IO[ChildError, Process] =
     ZIO
       .attemptBlocking {
-        val command = List(java.toString, Toolchain.NativeAccess, Toolchain.LazyVals) ++ temporary.map(tmpProperty) ++
-          List("-cp", classes.toString, "subprocess.Exec") ++ argv
+        val command = List(java.toString, Toolchain.NativeAccess, Toolchain.LazyVals) ++ Toolchain.CapturedOutput ++
+          temporary.map(tmpProperty) ++ List("-cp", classes.toString, "subprocess.Exec") ++ argv
         val builder = new ProcessBuilder(command.asJava)
         builder.directory(work.toFile)
         val env = builder.environment()
@@ -616,7 +616,7 @@ object ChildProcess:
           request.java.toString,
           Toolchain.NativeAccess,
           Toolchain.LazyVals,
-        ) ++ request.jvmOptions.arguments ++ temporary.map(tmpProperty) ++ List(
+        ) ++ Toolchain.CapturedOutput ++ request.jvmOptions.arguments ++ temporary.map(tmpProperty) ++ List(
           "-cp",
           entries.map(_.toString).mkString(java.io.File.pathSeparator),
           EntryClass.binary,

@@ -35,6 +35,8 @@ enum CiExtra:
 
 /** Load and render checks for [[CiJob]]. The engine prints [[Placed]] and does not match a job class. */
 object JobCheck:
+  private[histos] val MergeTreeJob = JobName("merge-tree")
+
   def arrange(graph: ProjectGraph): Either[BuildError, List[Placed]] =
     val items          = renders(graph)
     val placed         = items.map(place)
@@ -71,7 +73,7 @@ object JobCheck:
   private def stock(graph: ProjectGraph, plan: ProjectTaskPlan, usesAffected: Boolean): List[JobName] =
     val modules  = graph.projects.collect { case module: Module => module }
     val folded   = plan.foldsSuite(graph)
-    val base     = JobName("verify") :: Option.when(!folded || usesAffected)(JobName("affected")).toList
+    val base     = List(JobName("verify"), MergeTreeJob) ++ Option.when(!folded || usesAffected)(JobName("affected"))
     val compiled = if modules.nonEmpty && !folded then List(JobName("cache-seed"), JobName("compile")) else Nil
     val suite    = if !folded && modules.exists(_.lane == histos.TestLane.Suite) then List(JobName("test")) else Nil
     val coverage = graph.coverage match
@@ -235,6 +237,16 @@ object JobCheck:
       _ <- concurrency(file, jobs)
       _ <- workflows(graph, placed, picture)
     yield ()
+
+  private[histos] def defaultPushOnly(cond: Cond): Boolean =
+    val picture = Picture(base, cron = false)
+    val default = Start(EventKind.Push, Set(Ref.Default))
+    val other   = picture.starts.filterNot(_.event == EventKind.Push) ++ List(
+      Start(EventKind.Push, Set(Ref.Other, Ref.Tag)),
+      Start(EventKind.MergeGroup, Set(Ref.Other)),
+      Start(EventKind.Release, Set(Ref.Tag)),
+    )
+    truth(cond, default, picture) != Truth.No && other.forall(truth(cond, _, picture) == Truth.No)
 
   /** A condition is reachable when GitHub can make it true on some start of this file. */
   private def reachable(name: JobName, cond: Cond, picture: Picture): Either[BuildError, Unit] =

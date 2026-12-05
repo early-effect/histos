@@ -2,6 +2,7 @@ package histos.load
 
 import histos.*
 import histos.cache.{ContentStore, CacheProject}
+import histos.jdk.Toolchain
 import histos.plugin.*
 import histos.resolve.{ResolutionService, Resolve}
 import histos.schedule.{ActionCache, RemoteCache, RemoteMode, RemoteError, Digest, PluginManifest}
@@ -623,8 +624,8 @@ object PluginRuntimeProductsSpec extends HistosSpec:
       for
         scopes <- ZIO.service[PluginScopes]
         ready  <- Promise.make[Nothing, String]
-        argv = List(
-          Path.of(sys.props.getOrElse("java.home", ".")).resolve("bin/java").toString,
+        java = Path.of(sys.props.getOrElse("java.home", ".")).resolve("bin/java").toString
+        argv = List(java) ++ Toolchain.CapturedOutput ++ List(
           "-cp",
           sys.props.getOrElse("java.class.path", ""),
           "histos.load.ProductPreviewProbe",

@@ -405,7 +405,7 @@ object Workflow:
     val compile  = if !folded && compiles(graph) then List(compileJob(graph)) else Nil
     val seed     = if !folded && compiles(graph) then List(cacheSeed(jobs, graph)) else Nil
     val body     =
-      format ++ affected ++ compile ++ verification ++ test ++ coverage ++
+      List(mergeTreeJob(graph)) ++ format ++ affected ++ compile ++ verification ++ test ++ coverage ++
         planned.ci ++ seed ++ SupplyYaml.snapshot(graph).toList
     (header(planned.header, graph, branch) ++ body).mkString("\n") + "\n"
 
@@ -763,6 +763,105 @@ object Workflow:
   private val NoneFailed: String =
     "!cancelled() && !contains(needs.*.result, 'failure')"
 
+  private[workflow] def mergeTree: String = JobCheck.MergeTreeJob.value
+
+  private val SkipVerify = s"needs.$mergeTree.result == 'success' && needs.$mergeTree.outputs.skip-verify == 'true'"
+
+  private[workflow] def verified: String =
+    s"(needs.verify.result == 'success' || ($OnDefaultPush && needs.verify.result == 'skipped' && $SkipVerify))"
+
+  private[workflow] def succeeded(names: List[String]): String =
+    ("!cancelled()" :: names.distinct.map(name => s"needs.$name.result == 'success'")).mkString(" && ")
+
+  private def needsLine(names: List[String]): List[String] =
+    List(s"    needs: [${names.distinct.mkString(", ")}]")
+
+  private def gatedVerify(upstream: List[String]): List[String] =
+    needsLine(upstream :+ mergeTree) ++ List(
+      s"    if: ${quote(s"($OnVerify) && ${succeeded(upstream)} && !($OnDefaultPush && $SkipVerify)")}"
+    )
+
+  private[workflow] def afterVerify(upstream: List[String], event: String): List[String] =
+    needsLine(upstream ++ List("verify", mergeTree)) ++ List(
+      s"    if: ${quote(s"($event) && ${succeeded(upstream)} && $verified")}"
+    )
+
+  private val TreeNotice = "Histos verified tree"
+
+  private def mergeTreeJob(graph: ProjectGraph): String =
+    val limit = graph.ci.timeout match
+      case JobTimeout.Unbounded      => 3
+      case JobTimeout.Minutes(count) => count.min(3)
+    (List(
+      s"  $mergeTree:",
+      s"    if: ${quote(OnDefaultPush)}",
+      s"    runs-on: $Runner",
+      s"    timeout-minutes: $limit",
+      "    permissions:",
+      "      contents: read",
+      "      pull-requests: read",
+      "      checks: read",
+      "    outputs:",
+      "      skip-verify: ${{ steps.tree.outputs.skip-verify }}",
+      "    steps:",
+      s"      - uses: $Checkout",
+      "        id: checkout",
+      "        continue-on-error: true",
+      "        with:",
+      "          persist-credentials: false",
+      "          sparse-checkout: .github/workflows",
+      "      - id: tree",
+      "        if: steps.checkout.outcome == 'success'",
+      "        shell: bash",
+      "        env:",
+      "          GH_TOKEN: ${{ github.token }}",
+      "          DEFAULT_BRANCH: ${{ github.event.repository.default_branch }}",
+      "          FORCED_PUSH: ${{ github.event.forced }}",
+      s"          TREE_NOTICE: ${quote(TreeNotice)}",
+      "        run: |",
+      runScript(mergeTreeScript),
+    )).mkString("\n")
+
+  private[workflow] val mergeTreeScript: String =
+    """export GH_PROMPT_DISABLED=1
+      |can_reuse_verify() {
+      |  [[ "$FORCED_PUSH" == false ]] || return 1
+      |  local pushes pr head tree head_tree check checks annotations
+      |  pushes=$(gh api --paginate --slurp "repos/$GITHUB_REPOSITORY/commits/$GITHUB_SHA/pulls") || return 1
+      |  pr=$(jq -ce --arg sha "$GITHUB_SHA" --arg base "$DEFAULT_BRANCH" --arg repo "$GITHUB_REPOSITORY" '
+      |    [ .[][] | select(.state == "closed" and (.merged_at | type == "string")
+      |      and .merge_commit_sha == $sha and .base.ref == $base and .base.repo.full_name == $repo) ]
+      |    | if length == 1 then .[0] else empty end' <<< "$pushes") || return 1
+      |  head=$(jq -er '.head.sha | select(test("^[0-9a-f]{40}$"))' <<< "$pr") || return 1
+      |  tree=$(git rev-parse --verify "$GITHUB_SHA^{tree}") || return 1
+      |  head_tree=$(gh api "repos/$GITHUB_REPOSITORY/git/commits/$head" --jq .tree.sha) || return 1
+      |  [[ -n "$tree" && "$tree" == "$head_tree" ]] || return 1
+      |  checks=$(gh api --paginate --slurp "repos/$GITHUB_REPOSITORY/commits/$head/check-runs?check_name=verify&filter=all") || return 1
+      |  check=$(jq -er --arg head "$head" --arg merged "$(jq -r .merged_at <<< "$pr")" '
+      |    [ .[].check_runs[] | select(.name == "verify" and .head_sha == $head and .app.slug == "github-actions"
+      |      and (.started_at | type == "string") and .started_at <= $merged) ]
+      |    | max_by(.id) | select(.status == "completed" and .conclusion == "success"
+      |      and (.completed_at | type == "string") and .completed_at <= $merged) | .id' <<< "$checks") || return 1
+      |  annotations=$(gh api --paginate --slurp "repos/$GITHUB_REPOSITORY/check-runs/$check/annotations") || return 1
+      |  jq -e --arg title "$TREE_NOTICE" --arg proof "PR $(jq -r .number <<< "$pr"): $tree" '
+      |    any(.[][]; .annotation_level == "notice" and .title == $title and .message == $proof)' <<< "$annotations" > /dev/null
+      |}
+      |skip=false
+      |if can_reuse_verify; then skip=true; fi
+      |printf 'skip-verify=%s\n' "$skip" >> "$GITHUB_OUTPUT"""".stripMargin
+
+  /** GitHub attaches the check to the head SHA, but checkout tests the pull request's synthetic merge commit. */
+  private def recordVerifyTree: List[String] = List(
+    "      - name: Record the verified pull request tree",
+    "        if: github.event_name == 'pull_request'",
+    "        shell: bash",
+    "        env:",
+    "          PR_NUMBER: ${{ github.event.pull_request.number }}",
+    "        run: |",
+    "          tree=$(git rev-parse --verify 'HEAD^{tree}')",
+    s"          printf '::notice file=.github/workflows/$fileName,line=1,title=$TreeNotice::PR %s: %s\\n' \"$$PR_NUMBER\" \"$$tree\"",
+  )
+
   /** With no explicit status check, GitHub also requires successful dependencies. */
   private def verifyIf: List[String] =
     List(s"    if: ${quote(OnVerify)}")
@@ -1094,9 +1193,8 @@ object Workflow:
     val prepare = steps(graph.runnerTools, graph.resolution, any, MatrixScope.Whole, NpmInstall.Off)
     (List(
       "  cache-seed:"
-    ) ++ afterCompile(graph) ++ List(
-      s"    if: ${quote(s"($OnDefaultPush) && ($NoneFailed)")}",
-      s"    runs-on: $Runner",
+    ) ++ afterVerify("affected" :: compileGate(graph), OnDefaultPush) ++ List(
+      s"    runs-on: $Runner"
     ) ++ jobLimit(graph) ++ List(
       "    permissions:",
       "      actions: write",
@@ -1121,7 +1219,7 @@ object Workflow:
       case aggregate :: Nil =>
         List(
           "  test:"
-        ) ++ testPrerequisites(graph) ++ verifyIf ++ List(
+        ) ++ afterVerify("affected" :: compileGate(graph), OnVerify) ++ List(
           s"    runs-on: $Runner"
         ) ++ jobLimit(graph) ++ List(
           "    permissions:",
@@ -1134,7 +1232,7 @@ object Workflow:
       case _ =>
         List(
           "  test:"
-        ) ++ testPrerequisites(graph) ++ verifyIf ++ List(
+        ) ++ afterVerify("affected" :: compileGate(graph), OnVerify) ++ List(
           s"    runs-on: $Runner"
         ) ++ jobLimit(graph) ++ List(
           "    permissions:",
@@ -1413,7 +1511,7 @@ object Workflow:
       )
     val lines = List(
       "  coverage:"
-    ) ++ (if ProjectTaskPlan.foldsSuite(graph) then List("    needs: [verify]") ++ verifyIf
+    ) ++ (if ProjectTaskPlan.foldsSuite(graph) then afterVerify(Nil, OnVerify)
           else afterCompile(graph) ++ verifyNeeds) ++ List(
       s"    runs-on: $Runner"
     ) ++ jobLimit(graph) ++ List(
@@ -1526,11 +1624,12 @@ object Workflow:
                else Nil) ++
       (if semver then List(prBaseEnv) else Nil) ++ cacheEnv ++ HandoffYaml.environment(imports)
     val cli    = if plan.together then "./histos verify" else s"./histos verify --job ${job.name.value}"
-    val needs  = if folded then Nil else afterAffected((compileGate(graph) ++ job.needs.map(_.value)).distinct)
+    val needs  = if folded then Nil else "affected" :: (compileGate(graph) ++ job.needs.map(_.value)).distinct
     val format = if folded && formatJobName(graph).isDefined then script(scalaCliCheck(graph)) else Nil
     val deps   = if folded then coursierStep(graph.resolution) else Nil
     val save   = if folded then foldedStoreSave else Nil
-    (List(s"  ${job.name.value}:") ++ needs ++ verifyIf ++ List(s"    runs-on: $Runner") ++ jobLimit(graph) ++
+    val proof  = if plan.together then recordVerifyTree else Nil
+    (List(s"  ${job.name.value}:") ++ gatedVerify(needs) ++ List(s"    runs-on: $Runner") ++ jobLimit(graph) ++
       HandoffYaml.outputs(exports) ++ List(
         "    permissions:",
         "      contents: read",
@@ -1539,29 +1638,32 @@ object Workflow:
         HandoffYaml.download
       ) ++
       List(s"      - run: $cli") ++ HandoffYaml.step(exports) ++
-      (if env.nonEmpty then "        env:" :: env else Nil) ++ exports.flatMap(HandoffYaml.upload) ++ save)
+      (if env.nonEmpty then "        env:" :: env else Nil) ++ proof ++ exports.flatMap(HandoffYaml.upload) ++ save)
       .mkString("\n")
 
   private def aggregateVerify(plan: ProjectTaskPlan): List[String] =
     if plan.together then Nil
     else
-      val jobs         = plan.separateJobs.map(_.value).mkString(", ")
-      val condition    = s"always() && ($OnVerify)"
-      val unsuccessful =
-        List("failure", "cancelled", "skipped").map(result => s"contains(needs.*.result, '$result')").mkString(" || ")
+      val jobs       = plan.separateJobs.map(_.value)
+      val condition  = s"always() && ($OnVerify) && !($OnDefaultPush && $SkipVerify)"
+      val successful = jobs.map(job => s"needs.$job.result == 'success'").mkString(" && ")
       List(
-        List(
-          "  verify:",
-          s"    needs: [$jobs]",
+        (List("  verify:") ++ needsLine(jobs :+ mergeTree) ++ List(
           s"    if: ${quote(condition)}",
           s"    runs-on: $Runner",
-          "    permissions: {}",
+          "    permissions:",
+          "      contents: read",
           "    steps:",
           "      - name: Require every projected verification job",
-          "        run: test \"$HISTOS_VERIFY_FAILED\" = false",
+          "        run: test \"$HISTOS_VERIFY_PASSED\" = true",
           "        env:",
-          s"          HISTOS_VERIFY_FAILED: $${{ $unsuccessful }}",
-        ).mkString("\n")
+          s"          HISTOS_VERIFY_PASSED: $${{ $successful }}",
+          s"      - uses: $Checkout",
+          "        if: github.event_name == 'pull_request'",
+          "        with:",
+          "          persist-credentials: false",
+          "          sparse-checkout: .github/workflows",
+        ) ++ recordVerifyTree).mkString("\n")
       )
 
   def requiredJobs(graph: ProjectGraph): List[String] =
@@ -1594,9 +1696,6 @@ object Workflow:
     */
   private def afterCompile(graph: ProjectGraph): List[String] =
     afterAffected(compileGate(graph))
-
-  private def testPrerequisites(graph: ProjectGraph): List[String] =
-    afterAffected(compileGate(graph) ++ List("verify"))
 
   /** Format, then compile. Empty when this graph has neither. */
   private[workflow] def buildGate(graph: ProjectGraph): List[String] =

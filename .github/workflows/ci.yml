@@ -9,8 +9,61 @@ on:
 permissions:
   contents: read
 jobs:
+  merge-tree:
+    if: "github.event_name == 'push' && github.ref == format('refs/heads/{0}', github.event.repository.default_branch)"
+    runs-on: ubuntu-26.04
+    timeout-minutes: 3
+    permissions:
+      contents: read
+      pull-requests: read
+      checks: read
+    outputs:
+      skip-verify: ${{ steps.tree.outputs.skip-verify }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        id: checkout
+        continue-on-error: true
+        with:
+          persist-credentials: false
+          sparse-checkout: .github/workflows
+      - id: tree
+        if: steps.checkout.outcome == 'success'
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          DEFAULT_BRANCH: ${{ github.event.repository.default_branch }}
+          FORCED_PUSH: ${{ github.event.forced }}
+          TREE_NOTICE: "Histos verified tree"
+        run: |
+          export GH_PROMPT_DISABLED=1
+          can_reuse_verify() {
+            [[ "$FORCED_PUSH" == false ]] || return 1
+            local pushes pr head tree head_tree check checks annotations
+            pushes=$(gh api --paginate --slurp "repos/$GITHUB_REPOSITORY/commits/$GITHUB_SHA/pulls") || return 1
+            pr=$(jq -ce --arg sha "$GITHUB_SHA" --arg base "$DEFAULT_BRANCH" --arg repo "$GITHUB_REPOSITORY" '
+              [ .[][] | select(.state == "closed" and (.merged_at | type == "string")
+                and .merge_commit_sha == $sha and .base.ref == $base and .base.repo.full_name == $repo) ]
+              | if length == 1 then .[0] else empty end' <<< "$pushes") || return 1
+            head=$(jq -er '.head.sha | select(test("^[0-9a-f]{40}$"))' <<< "$pr") || return 1
+            tree=$(git rev-parse --verify "$GITHUB_SHA^{tree}") || return 1
+            head_tree=$(gh api "repos/$GITHUB_REPOSITORY/git/commits/$head" --jq .tree.sha) || return 1
+            [[ -n "$tree" && "$tree" == "$head_tree" ]] || return 1
+            checks=$(gh api --paginate --slurp "repos/$GITHUB_REPOSITORY/commits/$head/check-runs?check_name=verify&filter=all") || return 1
+            check=$(jq -er --arg head "$head" --arg merged "$(jq -r .merged_at <<< "$pr")" '
+              [ .[].check_runs[] | select(.name == "verify" and .head_sha == $head and .app.slug == "github-actions"
+                and (.started_at | type == "string") and .started_at <= $merged) ]
+              | max_by(.id) | select(.status == "completed" and .conclusion == "success"
+                and (.completed_at | type == "string") and .completed_at <= $merged) | .id' <<< "$checks") || return 1
+            annotations=$(gh api --paginate --slurp "repos/$GITHUB_REPOSITORY/check-runs/$check/annotations") || return 1
+            jq -e --arg title "$TREE_NOTICE" --arg proof "PR $(jq -r .number <<< "$pr"): $tree" '
+              any(.[][]; .annotation_level == "notice" and .title == $title and .message == $proof)' <<< "$annotations" > /dev/null
+          }
+          skip=false
+          if can_reuse_verify; then skip=true; fi
+          printf 'skip-verify=%s\n' "$skip" >> "$GITHUB_OUTPUT"
   verify:
-    if: "github.event_name == 'pull_request' || github.event_name == 'workflow_dispatch' || github.event_name == 'push'"
+    needs: [merge-tree]
+    if: "(github.event_name == 'pull_request' || github.event_name == 'workflow_dispatch' || github.event_name == 'push') && !cancelled() && !(github.event_name == 'push' && github.ref == format('refs/heads/{0}', github.event.repository.default_branch) && needs.merge-tree.result == 'success' && needs.merge-tree.outputs.skip-verify == 'true')"
     runs-on: ubuntu-26.04
     permissions:
       contents: read
@@ -38,7 +91,7 @@ jobs:
           chmod +x "$dir/scala-cli"
           "$dir/scala-cli" fmt --check .
       - run: git remote set-head origin --auto
-      - uses: early-effect/histos/.github/actions/setup@1a0d097acb7c08100a547f337d61404a03a01557 # 1a0d097acb7c08100a547f337d61404a03a01557
+      - uses: early-effect/histos/.github/actions/setup@5e2ffe4e36aed492d057a31b3a85ee1fa8622967 # 5e2ffe4e36aed492d057a31b3a85ee1fa8622967
       - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
         with:
           node-version: "25"
@@ -167,6 +220,14 @@ jobs:
           PR_BASE: ${{ github.event.pull_request.base.sha }}
           HISTOS_CACHE_NAMESPACE: "${{ case(github.event_name == 'pull_request', format('pr/{0}', github.event.pull_request.number), 'main') }}"
           HISTOS_CACHE_MODE: "write"
+      - name: Record the verified pull request tree
+        if: github.event_name == 'pull_request'
+        shell: bash
+        env:
+          PR_NUMBER: ${{ github.event.pull_request.number }}
+        run: |
+          tree=$(git rev-parse --verify 'HEAD^{tree}')
+          printf '::notice file=.github/workflows/ci.yml,line=1,title=Histos verified tree::PR %s: %s\n' "$PR_NUMBER" "$tree"
       - if: "success() && (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository)"
         env:
           GH_TOKEN: ${{ github.token }}
@@ -181,15 +242,15 @@ jobs:
           path: "~/.cache/histos"
           key: "histos-store-${{ case(github.event_name == 'pull_request', format('pr-{0}', github.event.pull_request.number), 'main') }}-${{ runner.os }}-${{ runner.arch }}"
   docs:
-    needs: verify
-    if: "(github.event_name == 'pull_request' || (github.event_name == 'push' && github.ref == format('refs/heads/{0}', github.event.repository.default_branch)) || github.event_name == 'workflow_dispatch') && (!cancelled() && !contains(needs.*.result, 'failure'))"
+    needs: [verify, merge-tree]
+    if: "(github.event_name == 'pull_request' || (github.event_name == 'push' && github.ref == format('refs/heads/{0}', github.event.repository.default_branch)) || github.event_name == 'workflow_dispatch') && (!cancelled() && ((needs.verify.result == 'success' || (github.event_name == 'push' && github.ref == format('refs/heads/{0}', github.event.repository.default_branch) && needs.verify.result == 'skipped' && needs.merge-tree.result == 'success' && needs.merge-tree.outputs.skip-verify == 'true')) || (!(github.event_name == 'push' && github.ref == format('refs/heads/{0}', github.event.repository.default_branch)) && needs.verify.result != 'failure')))"
     runs-on: ubuntu-26.04
     permissions:
       contents: read
       actions: write
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-      - uses: early-effect/histos/.github/actions/setup@1a0d097acb7c08100a547f337d61404a03a01557 # 1a0d097acb7c08100a547f337d61404a03a01557
+      - uses: early-effect/histos/.github/actions/setup@5e2ffe4e36aed492d057a31b3a85ee1fa8622967 # 5e2ffe4e36aed492d057a31b3a85ee1fa8622967
       - uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         id: store
         with:
@@ -201,8 +262,8 @@ jobs:
         with:
           path: "target/site"
   pages:
-    needs: [docs, verify]
-    if: "(github.event_name == 'push' && github.ref == format('refs/heads/{0}', github.event.repository.default_branch)) && !cancelled() && !contains(needs.*.result, 'failure') && !contains(needs.*.result, 'cancelled')"
+    needs: [docs, verify, merge-tree]
+    if: "(github.event_name == 'push' && github.ref == format('refs/heads/{0}', github.event.repository.default_branch)) && !cancelled() && needs.docs.result == 'success' && (needs.verify.result == 'success' || (github.event_name == 'push' && github.ref == format('refs/heads/{0}', github.event.repository.default_branch) && needs.verify.result == 'skipped' && needs.merge-tree.result == 'success' && needs.merge-tree.outputs.skip-verify == 'true'))"
     runs-on: ubuntu-26.04
     environment:
       name: github-pages
@@ -219,14 +280,14 @@ jobs:
       - id: deployment
         uses: actions/deploy-pages@368f82528645a54fb793d4d04e342629a3f51346 # v5.0.1
   dependency-snapshot:
-    needs: [verify]
-    if: "github.event_name == 'push' && github.ref == format('refs/heads/{0}', github.event.repository.default_branch)"
+    needs: [verify, merge-tree]
+    if: "(github.event_name == 'push' && github.ref == format('refs/heads/{0}', github.event.repository.default_branch)) && !cancelled() && (needs.verify.result == 'success' || (github.event_name == 'push' && github.ref == format('refs/heads/{0}', github.event.repository.default_branch) && needs.verify.result == 'skipped' && needs.merge-tree.result == 'success' && needs.merge-tree.outputs.skip-verify == 'true'))"
     runs-on: ubuntu-26.04
     permissions:
       contents: write
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-      - uses: early-effect/histos/.github/actions/setup@1a0d097acb7c08100a547f337d61404a03a01557 # 1a0d097acb7c08100a547f337d61404a03a01557
+      - uses: early-effect/histos/.github/actions/setup@5e2ffe4e36aed492d057a31b3a85ee1fa8622967 # 5e2ffe4e36aed492d057a31b3a85ee1fa8622967
       - run: ./histos deps snapshot --submit
         env:
           GH_TOKEN: ${{ github.token }}

@@ -64,6 +64,49 @@ object VerifyJobSpec extends HistosSpec:
     RunnerTools(Some(NodeFloor(25)), None, Some(ToolRevision("1.62.1")))
 
   def spec = suite("verify jobs")(
+    test("merge-tree runs only on a default-branch push with three read grants") {
+      val rendered = render(Projects(api), NpmLock.Absent)
+      assertTrue(rendered.exists: body =>
+        val gate         = slice(body, "merge-tree")
+        val verify       = slice(body, "verify")
+        val verification = verify.linesIterator.find(_.startsWith("    if:")).getOrElse("")
+        gate.contains(s"if: \"${Workflow.onDefaultPush}\"") &&
+        gate.linesIterator.filter(_.matches("      [a-z-]+: (read|write)")).toList ==
+          List("      contents: read", "      pull-requests: read", "      checks: read") &&
+          gate.contains("persist-credentials: false") && !gate.contains("./histos") &&
+          verification.contains(
+            "github.event_name == 'pull_request' || github.event_name == 'workflow_dispatch' || github.event_name == 'push'"
+          ) &&
+          verification.contains(s"!(${Workflow.onDefaultPush} && needs.merge-tree.result == 'success'") &&
+          verify.contains("::notice file=.github/workflows/ci.yml"))
+    },
+    test("main-only plugin tasks wait for real or reused verification; PR-only tasks keep their prerequisites") {
+      val task = TaskName("report")
+      val pr   = new Trigger:
+        val on   = List(On.pullRequest)
+        val cond = Cond.Event(EventKind.PullRequest)
+      val main  = TaskJob(JobName("main-report"), task, trigger = Trigger.DefaultPush)
+      val pull  = TaskJob(JobName("pr-report"), task, trigger = pr)
+      val graph = Projects(api).map(_.withPlugins(List(registered(task, List(main, pull)))))
+      assertTrue(render(graph, NpmLock.Absent).exists: body =>
+        val mainJob = slice(body, "main-report")
+        val pullJob = slice(body, "pr-report")
+        mainJob.contains("needs: [verify, merge-tree]") && acceptsReusedVerify(mainJob) &&
+        !pullJob.contains("merge-tree") && pullJob.contains("github.event_name == 'pull_request'"))
+    },
+    suite("merge-tree decision")(
+      test("skips for a matching merged PR with a successful verify of the tested tree")(gateDecision("match", true)),
+      test("runs for a different PR head tree")(gateDecision("mismatch", false)),
+      test("runs when the pushed commit has no associated PR")(gateDecision("missing-pr", false)),
+      test("runs when the latest verify failed")(gateDecision("failed", false)),
+      test("runs when there is no verify check")(gateDecision("missing-check", false)),
+      test("runs when a successful check tested a different merge tree")(gateDecision("wrong-proof", false)),
+      test("runs when a check completed after the merge")(gateDecision("late-check", false)),
+      test("runs on a PR lookup error")(gateDecision("api-failure", false)),
+      test("runs on a check lookup error")(gateDecision("checks-error", false)),
+      test("runs for a direct push associated with a PR merged at a different SHA")(gateDecision("direct", false)),
+      test("runs for a forced update even if the SHA once qualified")(gateDecision("forced", false)),
+    ),
     test("whole, matrix, and typed tests wait for the sibling checks and compile") {
       val supply     = SupplyChain(checkName = JobName("security-check"))
       val audit      = PluginTaskId(PluginId("rocks.earlyeffect.heddle-build"), TaskName("browser-check"))
@@ -86,8 +129,8 @@ object VerifyJobSpec extends HistosSpec:
         waitsForSuccess(slice(body, "compile"), "affected, format") &&
         waitsForSuccess(slice(body, "verify-checks"), prerequisites) &&
         slice(body, "verify-checks").contains("run: ./histos verify --job verify-checks") &&
-        slice(body, "verify").contains("needs: [verify-checks, browser-check, typed-tests]") &&
-        slice(body, "verify").contains("contains(needs.*.result, 'skipped')") &&
+        slice(body, "verify").contains("needs: [verify-checks, browser-check, typed-tests, merge-tree]") &&
+        slice(body, "verify").contains("needs.typed-tests.result == 'success'") &&
         waitsForSuccess(browser, prerequisites) && browser.contains("./histos verify --job browser-check") &&
         slice(body, "supply-chain").isEmpty
       assertTrue(
@@ -162,7 +205,7 @@ object VerifyJobSpec extends HistosSpec:
         ),
         mixed.exists(body =>
           exports(slice(body, "prepare"), 2) && imports(slice(body, "verify-checks"), "prepare", 2) &&
-            slice(body, "verify").contains("needs: [prepare, verify-checks]")
+            slice(body, "verify").contains("needs: [prepare, verify-checks, merge-tree]")
         ),
         invalid.left.toOption.exists(_.toString.contains("declare a receipt or product handoff")),
         unsupported.left.toOption.exists(_.toString.contains("unsupported product or backend")),
@@ -355,8 +398,10 @@ object VerifyJobSpec extends HistosSpec:
           List("format", "affected", "compile", "test", "cache-seed").forall(slice(body, _).isEmpty) &&
           verify.contains("fmt --check") && verify.contains("id: llvm") && verify.contains("id: playwright") &&
           verify.contains("HISTOS_CACHE_MODE") && verify.contains("actions/cache/save@") &&
-          slice(body, "docs").contains("needs: verify") && slice(body, "pages").contains("needs: [docs, verify]") &&
-          slice(body, "dependency-snapshot").contains("needs: [verify]")
+          slice(body, "docs").contains("needs: [verify, merge-tree]") &&
+          slice(body, "pages").contains("needs: [docs, verify, merge-tree]") &&
+          slice(body, "dependency-snapshot").contains("needs: [verify, merge-tree]") &&
+          List("docs", "pages", "dependency-snapshot").forall(name => acceptsReusedVerify(slice(body, name)))
         },
       )
     },
@@ -389,9 +434,9 @@ object VerifyJobSpec extends HistosSpec:
         text.map { body =>
           val first = slice(body, "affected")
           !first.contains("needs:") && first.contains(".github/actions/setup@") &&
-          slice(body, "verify").contains("needs: [affected, compile]") &&
-          slice(body, "dependency-snapshot").contains("needs: [affected]") &&
-          slice(body, "cache-seed").contains("needs: [affected, compile]")
+          slice(body, "verify").contains("needs: [affected, compile, merge-tree]") &&
+          slice(body, "dependency-snapshot").contains("needs: [affected, verify, merge-tree]") &&
+          slice(body, "cache-seed").contains("needs: [affected, compile, verify, merge-tree]")
         } == Right(true)
       )
     },
@@ -443,9 +488,9 @@ object VerifyJobSpec extends HistosSpec:
           "actions/cache/restore@"
         ) &&
         !suite.contains("actions/cache/save@") && !suite.contains("actions: write") &&
-        doc.contains("needs: [affected, format, compile]") && doc.contains("actions/cache/restore@") &&
+        doc.contains("needs: [affected, format, compile, merge-tree]") && doc.contains("actions/cache/restore@") &&
         !doc.contains("actions/cache/save@") &&
-        seed.contains("needs: [affected, format, compile]") && seed.contains("needs.*.result"))
+        seed.contains("needs: [affected, format, compile, verify, merge-tree]") && acceptsReusedVerify(seed))
     },
     test("a workflow-only doctor drops preflight and keeps the supply-chain doctor") {
       val text = render(
@@ -586,20 +631,69 @@ object VerifyJobSpec extends HistosSpec:
         } == Right(true)
       )
     },
-    test("omission writes no timeout-minutes") {
+    test("omission leaves only the merge-tree timeout") {
       val text = render(Projects(api), NpmLock.Absent)
-      assertTrue(text.exists(!_.contains("timeout-minutes")))
+      assertTrue(text.exists: body =>
+        body.linesIterator.count(_.contains("timeout-minutes")) == 1 &&
+          slice(body, "merge-tree").contains("timeout-minutes: 3"))
     },
-    test("an explicit job timeout is written on every job") {
+    test("an explicit job timeout is written on every job, with a shorter merge-tree cap") {
       val text = render(Projects.jobTimeout(JobTimeout.minutes(90))(api), NpmLock.Absent)
       assertTrue(text.exists { body =>
         val lines = body.split("\n", -1)
         val jobs  = lines.count(_.trim.startsWith("runs-on:"))
         val caps  = lines.count(_.trim == "timeout-minutes: 90")
-        jobs > 0 && jobs == caps
+        jobs > 1 && jobs == caps + 1 && slice(body, "merge-tree").contains("timeout-minutes: 3")
       })
     },
   )
+
+  private def gateDecision(scenario: String, skip: Boolean) =
+    val fixture = """export GITHUB_REPOSITORY=owner/repo GITHUB_SHA=merged DEFAULT_BRANCH=main GITHUB_OUTPUT=/dev/stdout
+                    |export TREE_NOTICE='Histos verified tree' FORCED_PUSH=false
+                    |if [[ "$1" == forced ]]; then FORCED_PUSH=true; fi
+                    |scenario=$1
+                    |fixture_head=0123456789abcdef0123456789abcdef01234567
+                    |git() {
+                    |  [[ "$*" == 'rev-parse --verify merged^{tree}' ]] || return 2
+                    |  printf '%s\n' tree
+                    |}
+                    |gh() {
+                    |  case "$*" in
+                    |    'api --paginate --slurp repos/owner/repo/commits/merged/pulls')
+                    |      case "$scenario" in
+                    |        api-failure) return 1 ;;
+                    |        missing-pr) printf '[[]]\n'; return 0 ;;
+                    |        direct) merged=older ;;
+                    |        *) merged=merged ;;
+                    |      esac
+                    |      printf '[[{"number":17,"state":"closed","merged_at":"2026-12-04T21:00:00Z","merge_commit_sha":"%s","head":{"sha":"%s"},"base":{"ref":"main","repo":{"full_name":"owner/repo"}}}]]\n' "$merged" "$fixture_head" ;;
+                    |    "api repos/owner/repo/git/commits/$fixture_head --jq .tree.sha")
+                    |      if [[ "$scenario" == mismatch ]]; then printf 'different\n'; else printf 'tree\n'; fi ;;
+                    |    "api --paginate --slurp repos/owner/repo/commits/$fixture_head/check-runs?check_name=verify&filter=all")
+                    |      check() {
+                    |        printf '{"id":%s,"name":"verify","app":{"slug":"github-actions"},"head_sha":"%s","status":"completed","conclusion":"%s","started_at":"2026-12-04T20:00:00Z","completed_at":"2026-12-04T%s:30:00Z"}' "$1" "$fixture_head" "$2" "$3"
+                    |      }
+                    |      case "$scenario" in
+                    |        checks-error) return 1 ;;
+                    |        missing-check) printf '[{"check_runs":[]}]\n'; return 0 ;;
+                    |      esac
+                    |      printf '[{"check_runs":['
+                    |      case "$scenario" in
+                    |        failed) check 8 success 20; printf ','; check 9 failure 20 ;;
+                    |        late-check) check 9 success 21 ;;
+                    |        *) check 9 success 20 ;;
+                    |      esac
+                    |      printf ']}]\n' ;;
+                    |    'api --paginate --slurp repos/owner/repo/check-runs/9/annotations')
+                    |      if [[ "$scenario" == wrong-proof ]]; then tree=other; else tree=tree; fi
+                    |      printf '[[{"annotation_level":"notice","title":"Histos verified tree","message":"PR 17: %s"}]]\n' "$tree" ;;
+                    |    *) return 2 ;;
+                    |  esac
+                    |}""".stripMargin
+    runBash(s"$fixture\n${Workflow.mergeTreeScript}", scenario).map { case (code, text) =>
+      assertTrue(code == 0, text.trim == s"skip-verify=$skip")
+    }
 
   private def runPlaywrightScript(script: String, scenario: String) =
     val fixture = """sandbox=$(mktemp -d)
@@ -675,11 +769,14 @@ object VerifyJobSpec extends HistosSpec:
                     |if compgen -G "$sandbox/temp/*" >/dev/null; then exit 96; fi
                     |echo 'apt temp removed'
                     |exit "$code"""".stripMargin
+    runBash(s"$fixture\n$script\n$cleanup", scenario)
+
+  private def runBash(script: String, scenario: String) =
     ZIO.scoped:
       for
         process <- ZIO.acquireRelease(
           ZIO.attemptBlocking(
-            new ProcessBuilder("bash", "-eo", "pipefail", "-c", s"$fixture\n$script\n$cleanup", "bash", scenario)
+            new ProcessBuilder("bash", "-eo", "pipefail", "-c", script, "bash", scenario)
               .redirectErrorStream(true)
               .start()
           )
@@ -689,10 +786,27 @@ object VerifyJobSpec extends HistosSpec:
         code   <- ZIO.attemptBlocking(process.waitFor())
       yield (code, text)
 
+  private def acceptsReusedVerify(job: String): Boolean =
+    job.contains("needs.verify.result == 'success'") && job.contains("needs.verify.result == 'skipped'") &&
+      job.contains("needs.merge-tree.result == 'success'") && job.contains(
+        "needs.merge-tree.outputs.skip-verify == 'true'"
+      )
+
   private def waitsForSuccess(job: String, needs: String): Boolean =
     val lines = job.linesIterator.toList
-    lines.contains(s"    needs: [$needs]") && lines.contains(
-      "    if: \"github.event_name == 'pull_request' || github.event_name == 'workflow_dispatch' || github.event_name == 'push'\""
+    val runOn =
+      "github.event_name == 'pull_request' || github.event_name == 'workflow_dispatch' || github.event_name == 'push'"
+    val gate    = s"    needs: [$needs, merge-tree]"
+    val parents = needs.split(", ").filterNot(_ == "verify")
+    val event   = lines.find(_.startsWith("    if:")).getOrElse("")
+    event.contains(runOn) && (
+      (lines.contains(s"    needs: [$needs]") && event == s"    if: \"$runOn\"") ||
+        (lines.contains(gate) && parents.forall(name => event.contains(s"needs.$name.result == 'success'")) &&
+          (if needs.endsWith("verify") then acceptsReusedVerify(job)
+           else
+             event.contains("&& !(github.event_name == 'push'") && event.contains(
+               "needs.merge-tree.outputs.skip-verify == 'true'"
+             )))
     )
 
   /** `npm ci` follows `setup-node`, precedes the suite, and is not the Chekhov prefix install. */
