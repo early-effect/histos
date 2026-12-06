@@ -76,7 +76,7 @@ private[resolve] final class CoursierResolve(
           case None         => ZIO.unit
           case Some(origin) =>
             for
-              base   <- session()
+              base   <- session(CoursierResolve.solveUse(mode, List(root.revision)))
               result <- execute(
                 base
                   .withRepositories(Seq(toCoursier(origin)))
@@ -91,7 +91,7 @@ private[resolve] final class CoursierResolve(
                 located(root.organization, root.name, root.revision, result)
               )
             yield ()
-      base   <- session()
+      base   <- session(CoursierResolve.solveUse(mode, request.roots.map(_.revision)))
       result <- execute(
         base
           .withRepositories(ordered.map(toCoursier))
@@ -212,7 +212,7 @@ private[resolve] final class CoursierResolve(
     val coursierRepositories =
       Repositories.ordered(repositories).map(toCoursier)
     for
-      base   <- session()
+      base   <- session(CoursierResolve.solveUse(mode, dependencies.map(_.revision.value)))
       result <- execute(
         nativeExclusions(version, platform)(
           base.withRepositories(coursierRepositories).withDependencies(requested)
@@ -472,6 +472,18 @@ end CoursierResolve
 private[resolve] object CoursierResolve:
   enum CacheUse:
     case Solve, Locked, Offline, Recheck
+
+  /** A `-SNAPSHOT` solve rechecks. Offline never does. A release keeps the mode's policy. */
+  private[resolve] def solveUse(mode: CacheMode, revisions: List[String]): CacheUse =
+    val changing = revisions.exists(_.endsWith("-SNAPSHOT"))
+    mode match
+      case CacheMode.Offline                => CacheUse.Offline
+      case CacheMode.Revalidate if changing => CacheUse.Recheck
+      case CacheMode.Retain if changing     => CacheUse.Recheck
+      case CacheMode.Recheck if changing    => CacheUse.Recheck
+      case CacheMode.Revalidate             => CacheUse.Solve
+      case CacheMode.Retain                 => CacheUse.Locked
+      case CacheMode.Recheck                => CacheUse.Recheck
 
   /** `Recheck` sets no TTL, so a changing snapshot is resolved again. `Locked` keeps a cached snapshot. */
   private[resolve] def files(

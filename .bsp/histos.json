@@ -1,1 +1,1 @@
-{"name":"histos","argv":["./histos","bsp"],"version":"0.7.3","bspVersion":"2.2.0","languages":["scala"],"graph":"37bb1b59b492418c988666c9047063f33e331addebc58f26526a6025458f7fa4"}
+{"name":"histos","argv":["./histos","bsp"],"version":"0.9.1-20261205.003810-3","bspVersion":"2.2.0","languages":["scala"],"graph":"aa33dd7e583d5ab320bd8908a40a8e4b55bfaa2bf1af75859ed0590a99b53771"}

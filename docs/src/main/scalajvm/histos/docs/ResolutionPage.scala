@@ -18,6 +18,9 @@ solved build does not consult `dependencies.lock`. A hermetic build does not sol
       md"""
 Solved is the omission. You write the dependencies in `histos.scala`. Histos resolves
 them and remembers the result in `.histos/resolution` until the build file changes. A
+release coordinate stays remembered until that change. A coordinate ending in
+`-SNAPSHOT` is solved again when the remembered file is missing or a solve would
+fetch a different digest, and that digest is written. A reload forgets the memory. A
 jar that is not remembered yet is fetched. That includes a test classpath and a tool
 the test runner needs. You do not write those into a lock first.
 
