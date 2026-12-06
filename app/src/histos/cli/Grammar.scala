@@ -4,7 +4,7 @@ import histos.doctor.{FixMode, Suggest}
 import histos.cache.CacheCleanMode
 import histos.central.DeploymentId
 import histos.plugin.{CommandName, PluginTaskId}
-import histos.publish.PublishToken
+import histos.publish.{PinForm, PublishToken}
 import histos.schedule.CacheNamespace
 import histos.lock.{DispositionSubject, LockMode, LockPrecedence, PrecedenceFault}
 import histos.server.{CatalogQuery, CleanExtent, ForgetFault, ForgetTarget, ResolveAction}
@@ -40,6 +40,7 @@ import zio.cli.{
 object Grammar:
   private enum Wire:
     case Version, Graph, Mcp, Bsp, Server, Portal, CachePath, CacheList, Reload, Reboot, Stop, ToolchainClient
+    case Update(form: PinForm, stable: Boolean)
     case Verify(job: Option[String])
     case Cancel(id: String)
     case New(name: String, bare: Boolean, yes: Boolean, branch: Option[String])
@@ -87,7 +88,17 @@ object Grammar:
     case Bump(part: BumpPart, ships: List[String])
     case Help(words: List[String])
 
-  private val version         = CliCommand("version").map(_ => Wire.Version)
+  private val version = CliCommand("version").map(_ => Wire.Version)
+  private val pinForm =
+    (Options.boolean("freeze") ++ Options.boolean("follow")).mapOrFail:
+      case (false, false) => Right(PinForm.Keep)
+      case (true, false)  => Right(PinForm.Freeze)
+      case (false, true)  => Right(PinForm.Follow)
+      case _              => refused
+  private val launcherUpdate =
+    CliCommand("update", pinForm ++ Options.boolean("stable")).map { (form, stable) =>
+      Wire.Update(form, stable)
+    }
   private val toolchainClient =
     CliCommand("toolchain").subcommands(CliCommand("client").map(_ => Wire.ToolchainClient))
   private val graph = CliCommand("graph").map(_ => Wire.Graph)
@@ -277,7 +288,7 @@ object Grammar:
     previewCompile | previewTest | previewPublish | previewClean | previewRun
   )
   private val commands =
-    version | graph | run | test | coverage | affected | compile | fresh | init | cleanBuild | assembly | publish | mcp | bsp | server | portal | cache | resolve | workflow | projectVerify | fmt | reload | reboot | stop | cancel | observe | doctor | deps | setup | bump | preview | toolchainClient | helpCmd
+    version | launcherUpdate | graph | run | test | coverage | affected | compile | fresh | init | cleanBuild | assembly | publish | mcp | bsp | server | portal | cache | resolve | workflow | projectVerify | fmt | reload | reboot | stop | cancel | observe | doctor | deps | setup | bump | preview | toolchainClient | helpCmd
   private val root = CliCommand("histos").subcommands(commands)
 
   /** The root commands. Each one's word is in `CommandName.reserved`, so no plugin command can take it. */
@@ -466,19 +477,20 @@ object Grammar:
 
   private def command(wire: Wire, programArgs: List[String]): IO[CliParseError, Command] =
     wire match
-      case Wire.Version         => ZIO.succeed(Command.Version)
-      case Wire.ToolchainClient => ZIO.succeed(Command.ToolchainClient)
-      case Wire.Graph           => ZIO.succeed(Command.Graph)
-      case Wire.Mcp             => ZIO.succeed(Command.Mcp)
-      case Wire.Bsp             => ZIO.succeed(Command.Bsp)
-      case Wire.Server          => ZIO.succeed(Command.Server)
-      case Wire.Portal          => ZIO.succeed(Command.Portal)
-      case Wire.CachePath       => ZIO.succeed(Command.CachePath)
-      case Wire.CacheList       => ZIO.succeed(Command.CacheList)
-      case Wire.Reload          => ZIO.succeed(Command.Reload)
-      case Wire.Reboot          => ZIO.succeed(Command.Reboot)
-      case Wire.Stop            => ZIO.succeed(Command.Stop)
-      case Wire.Cancel(id)      =>
+      case Wire.Version              => ZIO.succeed(Command.Version)
+      case Wire.Update(form, stable) => ZIO.succeed(Command.Update(form, stable))
+      case Wire.ToolchainClient      => ZIO.succeed(Command.ToolchainClient)
+      case Wire.Graph                => ZIO.succeed(Command.Graph)
+      case Wire.Mcp                  => ZIO.succeed(Command.Mcp)
+      case Wire.Bsp                  => ZIO.succeed(Command.Bsp)
+      case Wire.Server               => ZIO.succeed(Command.Server)
+      case Wire.Portal               => ZIO.succeed(Command.Portal)
+      case Wire.CachePath            => ZIO.succeed(Command.CachePath)
+      case Wire.CacheList            => ZIO.succeed(Command.CacheList)
+      case Wire.Reload               => ZIO.succeed(Command.Reload)
+      case Wire.Reboot               => ZIO.succeed(Command.Reboot)
+      case Wire.Stop                 => ZIO.succeed(Command.Stop)
+      case Wire.Cancel(id)           =>
         ZIO.fromEither(
           RunId.from(id).left.map(CliParseError.RunId(_)).map(Command.Cancel(_))
         )
@@ -1122,8 +1134,6 @@ object Grammar:
 
   private def shim(args: List[String]): Option[CliParseError] =
     args match
-      case "update" :: _ =>
-        Some(CliParseError.Pattern("histos update is run by the installed shim\nhistos help update"))
       case "self" :: _ =>
         Some(CliParseError.Pattern("histos self update is run by the installed shim\nhistos help self"))
       case "toolchain" :: "install" :: _ =>

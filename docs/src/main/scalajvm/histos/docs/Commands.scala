@@ -502,15 +502,15 @@ job opted in with `toolchain install --client`.
     section("toolchain list")(md"`histos toolchain list` prints the versions installed under `~/.histos/toolchains`."),
     section("update")(
       md"""
-`histos update` moves you to a newer Histos. Inside a project it rewrites
-`build.properties` and then runs `version` on that pin, so you see the toolchain you
-just selected. `--make-default` also writes `~/.histos/default`. A release pin moves to
-the newest release. A pin that ends in `-SNAPSHOT`, including a commit coordinate,
-defaults to `--follow`, which writes the newest line pointer. `--freeze` writes the
-timestamp that pointer's channel file names now. A timestamp pin defaults to `--freeze`.
-`--follow` and `--freeze` are opposites. `--stable` accepts an available stable release
-when the pin was on a snapshot. Security-only dependency updates use `histos deps update
---security`.
+`histos update` moves you to a newer Histos. The shim only launches the jar. The jar
+asks Coursier. Inside a project it then runs `version` on the pin, so you see the
+toolchain you just selected. `--make-default` also writes `~/.histos/default`. A floating
+`<ship>-SNAPSHOT` pin is left as written. `--follow` writes the newest snapshot line
+Coursier lists, still `<line>-SNAPSHOT`. `--freeze` writes the timestamp Coursier
+selected. A release pin moves to the newest stable Coursier lists. A timestamp pin is
+resolved again. `--follow` and `--freeze` are opposites. `--stable` accepts an available
+stable release when the pin was on a snapshot. Security-only dependency updates use
+`histos deps update --security`.
 
 Over MCP, `update` takes `yes: true` to confirm and returns `oldPin` and `newPin`. Set
 `workflow: true` to regenerate workflows with the selected toolchain in the same call.

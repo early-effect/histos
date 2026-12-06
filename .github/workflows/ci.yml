@@ -91,7 +91,7 @@ jobs:
           chmod +x "$dir/scala-cli"
           "$dir/scala-cli" fmt --check .
       - run: git remote set-head origin --auto
-      - uses: early-effect/histos/.github/actions/setup@5e2ffe4e36aed492d057a31b3a85ee1fa8622967 # 5e2ffe4e36aed492d057a31b3a85ee1fa8622967
+      - uses: early-effect/histos/.github/actions/setup@fc1e52e1540eef6d95c2d5490faa5b807bcdb4e5 # fc1e52e1540eef6d95c2d5490faa5b807bcdb4e5
       - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
         with:
           node-version: "25"
@@ -250,7 +250,7 @@ jobs:
       actions: write
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-      - uses: early-effect/histos/.github/actions/setup@5e2ffe4e36aed492d057a31b3a85ee1fa8622967 # 5e2ffe4e36aed492d057a31b3a85ee1fa8622967
+      - uses: early-effect/histos/.github/actions/setup@fc1e52e1540eef6d95c2d5490faa5b807bcdb4e5 # fc1e52e1540eef6d95c2d5490faa5b807bcdb4e5
       - uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         id: store
         with:
@@ -287,7 +287,7 @@ jobs:
       contents: write
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-      - uses: early-effect/histos/.github/actions/setup@5e2ffe4e36aed492d057a31b3a85ee1fa8622967 # 5e2ffe4e36aed492d057a31b3a85ee1fa8622967
+      - uses: early-effect/histos/.github/actions/setup@fc1e52e1540eef6d95c2d5490faa5b807bcdb4e5 # fc1e52e1540eef6d95c2d5490faa5b807bcdb4e5
       - run: ./histos deps snapshot --submit
         env:
           GH_TOKEN: ${{ github.token }}

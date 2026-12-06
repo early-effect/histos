@@ -32,7 +32,6 @@ macOS: brew install --cask temurin@25
 Linux: https://adoptium.net/temurin/releases?version=25'
 wsl_guide='Histos runs on macOS and Linux. On Windows, use WSL. A native Windows build may come later.'
 home=${HISTOS_HOME:-$HOME/.histos}
-stable=no
 # ChannelRefresh.Default is Ttl(1 hour). every-call is ChannelRefresh.EveryCall.
 channel_ttl=3600
 channel_refresh=ttl
@@ -266,17 +265,6 @@ newest() {
     END { if (pick == "") exit 1; print pick }
   '
 }
-# The X.Y.Z a snapshot pin belongs to. A commit pin and a timestamp pin keep that number.
-# A release is not a snapshot line.
-snapshot_line() {
-  printf '%s\n' "$1" | awk '
-    {
-      if (match($0, /^[0-9]+\.[0-9]+\.[0-9]+-/))
-        print substr($0, RSTART, RLENGTH - 1)
-      else exit 1
-    }
-  '
-}
 asset_names() {
   awk '
     {
@@ -331,53 +319,6 @@ published_channel() {
   rm -f "$tmp"
   return 1
 }
-# Yes when --stable was passed or the terminal answers y. Without a terminal, prints how to switch.
-take_stable() {
-  release=$1
-  pin=$2
-  [ "$stable" = yes ] && return 0
-  if [ -t 0 ] && [ -t 2 ] && { [ -z "${CI:-}" ] || [ "${CI:-}" = false ]; }; then
-    printf 'histos %s is a stable release. Switch from %s to %s? [y/N] ' "$release" "$pin" "$release" >&2
-    answer=
-    read -r answer < /dev/tty || answer=
-    case $answer in
-      y|Y|yes|Yes|YES) return 0 ;;
-      *) return 1 ;;
-    esac
-  fi
-  echo "histos $release is a stable release. histos update --stable switches." >&2
-  return 1
-}
-# Sets `next`, the pin `update` writes for $1. A release moves to the newest release. A snapshot moves to the newest
-# line at or above its own and keeps its form unless `form` is freeze or follow. A release at or above that line is
-# offered first.
-next_pin() {
-  pin=$1
-  names=$(mktemp)
-  dist_assets > "$names" || echo "histos: $dist does not list its assets. update keeps the line of $pin." >&2
-  if ! line=$(snapshot_line "$pin"); then
-    next=$(newest release "$pin" < "$names" || printf '%s' "$pin")
-    rm -f "$names"
-    return 0
-  fi
-  pointer=$(newest snapshot "$line" < "$names" || printf '%s-SNAPSHOT' "$line")
-  offer=$(newest release "$line" < "$names" || true)
-  rm -f "$names"
-  if [ -n "$offer" ] && take_stable "$offer" "$pin"; then
-    next=$offer
-    return 0
-  fi
-  if [ "$form" = keep ]; then
-    case $pin in
-      *-SNAPSHOT) form=follow ;;
-      *) form=freeze ;;
-    esac
-  fi
-  case $form in
-    follow) next=$pointer ;;
-    freeze) next=$(resolve_channel "$pointer") ;;
-  esac
-}
 no_default() {
   fail "no default toolchain. Run 'histos toolchain install <version>'"
 }
@@ -410,20 +351,6 @@ read_pin() {
     }
     END { if (!found) exit 1 }
   ' "$props"
-}
-write_pin() {
-  props=$2/build.properties
-  if [ -f "$props" ]; then
-    awk -v version="$1" '
-      BEGIN { done = 0 }
-      /^[ \t]*histos\.version[ \t]*=/ { print "histos.version=" version; done = 1; next }
-      { print }
-      END { if (!done) print "histos.version=" version }
-    ' "$props" > "$props.next"
-    mv "$props.next" "$props"
-  else
-    printf 'histos.version=%s\n' "$1" > "$props"
-  fi
 }
 ci_set() {
   [ -n "${CI:-}" ] && [ "${CI}" != "false" ]
@@ -770,7 +697,7 @@ exec_jar() {
   if ! ci_set && [ -x "$tool/histos-client" ] && stamp_matches "$tool" "$jar"; then use_jar=0; fi
   if [ "$#" -ge 1 ]; then
     case $1 in
-      server|bsp|mcp|toolchain) use_jar=1 ;;
+      server|bsp|mcp|toolchain|update) use_jar=1 ;;
     esac
   fi
   HISTOS_JAVA=$java_bin
@@ -938,12 +865,12 @@ histos help toolchain" ;;
   update)
     shift
     make_default=no
-    form=keep
     client_flag=ask
+    jar_flags=
     for flag in "$@"; do
       case $flag in
         --make-default) make_default=yes ;;
-        --stable) stable=yes ;;
+        --stable|--freeze|--follow) jar_flags="$jar_flags $flag" ;;
         --client)
           [ "$client_flag" = ask ] || [ "$client_flag" = yes ] || fail "--client and --no-client are opposites. Pass one."
           client_flag=yes
@@ -952,32 +879,38 @@ histos help toolchain" ;;
           [ "$client_flag" = ask ] || [ "$client_flag" = no ] || fail "--client and --no-client are opposites. Pass one."
           client_flag=no
           ;;
-        --freeze|--follow)
-          [ "$form" = keep ] || [ "$form" = "${flag#--}" ] || fail "--freeze and --follow are opposites. Pass one."
-          form=${flag#--}
-          ;;
         *) fail "unknown update flag: $flag" ;;
       esac
     done
     channel_refresh=every-call
     repo=$(find_repo || true)
     if [ -n "$repo" ] && pin=$(read_pin "$repo"); then
-      next_pin "$pin"
-      write_pin "$next" "$repo"
-      if [ "$make_default" = yes ]; then write_default "$next"; fi
+      selected=$(resolve_channel "$pin")
     else
       current=$(read_default || true)
       if [ -z "$current" ]; then
         current=$(published_channel) || no_default
       fi
-      next_pin "$current"
-      write_default "$next"
-      selected=$(resolve_channel "$next")
-      ensure_toolchain "$selected" "$(client_mode "$client_flag")"
-      offer_client "$home/toolchains/$selected" "$client_flag" || exit 1
+      selected=$(resolve_channel "$current")
+      repo=
+    fi
+    toolchain_ready "$selected" || ensure_toolchain "$selected" "$(client_mode "$client_flag")"
+    jar=$home/toolchains/$selected/histos.jar
+    check_java
+    # The jar asks Coursier and writes the pin. This script does not choose one.
+    # shellcheck disable=SC2086
+    "$java_bin" --enable-native-access=ALL-UNNAMED -jar "$jar" update $jar_flags
+    if [ -n "$repo" ] && pin=$(read_pin "$repo"); then
+      if [ "$make_default" = yes ]; then write_default "$pin"; fi
+      selected=$(resolve_channel "$pin")
+    else
+      pin=$(read_default) || no_default
+      selected=$(resolve_channel "$pin")
+      version=$selected
+      ensure_toolchain "$version" "$(client_mode "$client_flag")"
+      offer_client "$home/toolchains/$version" "$client_flag" || exit 1
       exit 0
     fi
-    selected=$(resolve_channel "$next")
     version=$selected
     ensure_toolchain "$version" "$(client_mode "$client_flag")"
     jar=$home/toolchains/$version/histos.jar
