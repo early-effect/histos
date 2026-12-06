@@ -12,8 +12,9 @@ should report `NoTests`, not a passing suite.
 ## Compile and execute explicitly
 
 From the repository root, set `NATIVE_PROBE_CLASSPATH` to the matching checkout's compiled **Native** API
-and wire product directories, separated by `:`. Do not use JVM products. The following pins match this
-checkpoint's `histos.scala`; this probe does not change module dependencies or install a build tool.
+and wire product directories, separated by `:`. Do not use JVM products. Take the Scala version, the
+Native version, and the Native ZIO dependencies from `histos.scala` (`scala3`, `nativeNightly`, `zio`,
+`zioJson`). This probe does not change module dependencies or install a build tool.
 
 ```bash
 : "${NATIVE_PROBE_CLASSPATH:?set matching Native API and wire product directories}"
@@ -24,12 +25,13 @@ SCALANATIVE_THREAD_STACK_SIZE=8m scala-cli --power package \
   client/src/histos/client/UnixPipe.scala \
   wire/src/histos/cli/Show.scala \
   client/probes/histos/client/RunStreamsFixture.scala \
-  --server=false --scala 3.10.1 \
-  --native --native-version 0.5.13-20261122-fa4437d-SNAPSHOT \
+  --server=false \
+  --scala <scala3> \
+  --native --native-version <nativeNightly> \
   --native-multithreading=true --native-clang /usr/bin/clang --native-clangpp /usr/bin/clang++ \
   --repository https://central.sonatype.com/repository/maven-snapshots/ \
-  --dependency dev.zio:zio_native0.5_3:2.1.27 \
-  --dependency dev.zio:zio-json_native0.5_3:1.1.1 \
+  --dependency <zio native coordinate from histos.scala> \
+  --dependency <zioJson native coordinate from histos.scala> \
   --classpath "$NATIVE_PROBE_CLASSPATH" --scalac-option -Wunused:all --scalac-option -Werror \
   --main-class histos.client.RunStreamsFixture --force -o /tmp/histos-native-streams-probe
 
@@ -44,7 +46,7 @@ grep -F 'fixture progress' /tmp/histos-native-streams.stderr
 ```
 
 A JVM-launched Scala CLI (`java -jar "$HOME/.histos/coursier.jar" launch
-org.virtuslab.scala-cli:cli_3:1.14.0 -- --power package ...`) can run the same compilation when the
+org.virtuslab.scala-cli:cli_3 -- --power package ...`) can run the same compilation when the
 native Scala CLI launcher is unavailable. The byte equality assertion checks whitespace, Unicode and
 newline preservation in addition to requiring every stdout line to decode as JSON. Do not call this
 checkpoint a client test-suite pass or the installed Heddle initialize gate.

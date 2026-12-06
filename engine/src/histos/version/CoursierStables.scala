@@ -32,6 +32,28 @@ object CoursierStables:
         case Left(_)       => ZIO.fail(BumpFault.Unanswered(coordinate(module)))
         case Right(result) => ZIO.fromEither(fromResult(coordinate(module), result))
 
+  /** Line pointers (`<ship>-SNAPSHOT`) from the same `Versions` lookup. A release, a timestamp, and a commit coordinate
+    * are not pointers. A failed repository is skipped.
+    */
+  def pointers(module: MavenModule, resolvers: List[Resolver]): IO[BumpFault, List[SnapshotPointer]] =
+    pointers(
+      module,
+      coursier.cache.FileCache().withLocation(coursier.cache.CacheDefaults.location.toString),
+      repositories(resolvers),
+    )
+
+  private[version] def pointers(
+      module: MavenModule,
+      cache: => coursier.cache.FileCache[coursier.util.Task],
+      repositories: => Seq[coursier.core.Repository],
+  ): IO[BumpFault, List[SnapshotPointer]] =
+    ZIO
+      .attemptBlockingInterrupt(ask(module, cache, repositories))
+      .mapError(_ => BumpFault.Unanswered(coordinate(module)))
+      .flatMap:
+        case Left(_)       => ZIO.fail(BumpFault.Unanswered(coordinate(module)))
+        case Right(result) => ZIO.fromEither(pointersFrom(coordinate(module), result))
+
   /** Stable ship numbers from a `Versions` result. A snapshot is not one. A failed repository is skipped. */
   def fromResult(coordinate: String, result: coursier.Versions.Result): Either[BumpFault, List[ListedStable]] =
     val answered = result.results.collect { case (repo, Right(versions)) => repo -> versions }
@@ -43,6 +65,20 @@ object CoursierStables:
       val place = placeOf(repo)
       versions.available0.flatMap: version =>
         ShipNumber.from(version.asString).toOption.map(number => ListedStable(number, place))
+
+  def pointersFrom(coordinate: String, result: coursier.Versions.Result): Either[BumpFault, List[SnapshotPointer]] =
+    val answered = result.results.collect { case (_, Right(versions)) => versions }
+    if answered.isEmpty then Left(BumpFault.Unanswered(coordinate))
+    else
+      Right:
+        answered.toList.flatMap: versions =>
+          versions.available0.flatMap(version => linePointer(version.asString))
+
+  /** `<ship>-SNAPSHOT` only. A commit coordinate ends in `-SNAPSHOT` and is not this line. */
+  def linePointer(raw: String): Option[SnapshotPointer] =
+    Revision.parse(raw) match
+      case Right(Revision.Pointer(pointer)) => Some(pointer)
+      case _                                => None
 
   def placeOf(repository: coursier.core.Repository): StablePlace =
     if repository == coursier.LocalRepositories.ivy2Local then StablePlace.Local else StablePlace.Remote

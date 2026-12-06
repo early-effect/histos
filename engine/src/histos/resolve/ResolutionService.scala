@@ -7,9 +7,9 @@ import java.nio.file.{Files, Path}
 
 import zio.{IO, Ref, Semaphore, UIO, ZIO, ZLayer}
 
-/** The jars a loaded build fetches. The build file selects [[Resolution]]. A cell is solved once and kept until
-  * [[ResolutionService.adopt]], which a project reload calls. Solve writes `.histos/resolution`. Lock reads the pin and
-  * does not solve.
+/** The jars a loaded build fetches. The build file selects [[Resolution]]. Solve remembers a result until
+  * [[ResolutionService.adopt]]. A `-SNAPSHOT` revision is solved again when its digest is not the one a solve would
+  * fetch. Solve writes `.histos/resolution`. Lock reads the pin and does not solve.
   */
 trait ResolutionService:
   def resolution: UIO[Resolution]
@@ -89,10 +89,14 @@ object ResolutionService:
       if !persist then ZIO.unit
       else
         val selected = graph.resolution
-        Resolve
-          .readStored(file(repo, selected), selected)
-          .flatMap: lock =>
-            mode.set(selected) *> state.set(lock) *> memory.set(Map.empty)
+        selected match
+          case Resolution.Solve =>
+            mode.set(selected) *> state.set(DependencyLock(Nil)) *> memory.set(Map.empty)
+          case Resolution.Lock =>
+            Resolve
+              .readStored(file(repo, selected), selected)
+              .flatMap: lock =>
+                mode.set(selected) *> state.set(lock) *> memory.set(Map.empty)
 
     def module(cell: ResolveCell): IO[ResolveError, Classpath] =
       val key = moduleKey(cell)
@@ -103,6 +107,8 @@ object ResolutionService:
             .zip(state.get)
             .flatMap: (selected, lock) =>
               Resolve.locate(cell, lock) match
+                case Right(held) if selected == Resolution.Solve && changing(held) =>
+                  solveModule(cell, key)
                 case Right(held) =>
                   fetch(held.artifacts, held.evictions)
                     .flatMap(keep(key, _))
@@ -125,9 +131,11 @@ object ResolutionService:
                 case None                                => solveTool(request, key)
                 case Some(held)                          =>
                   LockedTools.validate(request, held) match
-                    case Left(error) if selected == Resolution.Lock => ZIO.fail(error)
-                    case Left(_)                                    => solveTool(request, key)
-                    case Right(_)                                   =>
+                    case Left(error) if selected == Resolution.Lock                 => ZIO.fail(error)
+                    case Left(_)                                                    => solveTool(request, key)
+                    case Right(_) if selected == Resolution.Solve && changing(held) =>
+                      solveTool(request, key)
+                    case Right(_) =>
                       fetch(held.artifacts, held.evictions)
                         .flatMap(keep(key, _))
                         .catchSome:
@@ -180,17 +188,17 @@ object ResolutionService:
               .zip(state.get)
               .flatMap: (selected, lock) =>
                 Resolve.locate(cell, lock) match
+                  case Right(held) if selected == Resolution.Solve && changing(held) =>
+                    replaceModule(cell, key, Some(held))
                   case Right(held) =>
-                    fetch(held.artifacts, held.evictions).flatMap(keep(key, _))
+                    fetch(held.artifacts, held.evictions)
+                      .flatMap(keep(key, _))
+                      .catchSome:
+                        case _: ResolveError.Checksum if selected == Resolution.Solve =>
+                          replaceModule(cell, key, Some(held))
                   case Left(error) if selected == Resolution.Lock => ZIO.fail(error)
                   case Left(_)                                    =>
-                    for
-                      classpath <- resolve.resolve(cell)
-                      held = Resolve.lockCell(cell, classpath)
-                      _ <- state.update(putCell(_, held))
-                      _ <- save
-                      _ <- memory.update(_.updated(key, classpath))
-                    yield classpath
+                    replaceModule(cell, key, None)
 
     private def solveTool(request: ToolRequest, key: String): IO[ResolveError, Classpath] =
       gate.withPermit:
@@ -201,22 +209,23 @@ object ResolutionService:
               .zip(state.get)
               .flatMap: (selected, lock) =>
                 lock.tools.find(_.id == request.id) match
+                  case Some(held)
+                      if selected == Resolution.Solve && changing(held) &&
+                        LockedTools.validate(request, held).isRight =>
+                    replaceTool(request, key, Some(held))
                   case Some(held) if LockedTools.validate(request, held).isRight =>
-                    fetch(held.artifacts, held.evictions).flatMap(keep(key, _))
+                    fetch(held.artifacts, held.evictions)
+                      .flatMap(keep(key, _))
+                      .catchSome:
+                        case _: ResolveError.Checksum if selected == Resolution.Solve =>
+                          replaceTool(request, key, Some(held))
                   case None if selected == Resolution.Lock =>
                     ZIO.fail(ResolveError.NoTool(request.id))
                   case Some(held) if selected == Resolution.Lock =>
                     ZIO.fromEither(LockedTools.validate(request, held)) *>
                       fetch(held.artifacts, held.evictions).flatMap(keep(key, _))
                   case _ =>
-                    for
-                      classpath <- resolve.resolveTool(request)
-                      held = Resolve.lockTool(request, classpath)
-                      _ <- ZIO.fromEither(LockedTools.validate(request, held))
-                      _ <- state.update(putTool(_, held))
-                      _ <- save
-                      _ <- memory.update(_.updated(key, classpath))
-                    yield classpath
+                    replaceTool(request, key, None)
 
     private def solvePlugin(
         dependency: Dep,
@@ -237,6 +246,54 @@ object ResolutionService:
               _ <- save
               _ <- memory.update(_.updated(key, classpath))
             yield classpath
+
+    /** A floating snapshot is not a pin. A matching digest stays. A different one is written. */
+    private def replaceModule(
+        cell: ResolveCell,
+        key: String,
+        previous: Option[LockedCell],
+    ): IO[ResolveError, Classpath] =
+      for
+        classpath <- resolve.resolve(cell)
+        held = Resolve.lockCell(cell, classpath)
+        _ <- ZIO
+          .unless(previous.exists(prior => sameDigests(prior.artifacts, held.artifacts)))(
+            state.update(putCell(_, held)) *> save
+          )
+          .unit
+        _ <- memory.update(_.updated(key, classpath))
+      yield classpath
+
+    private def replaceTool(
+        request: ToolRequest,
+        key: String,
+        previous: Option[LockedTool],
+    ): IO[ResolveError, Classpath] =
+      for
+        classpath <- resolve.resolveTool(request)
+        held = Resolve.lockTool(request, classpath)
+        _ <- ZIO.fromEither(LockedTools.validate(request, held))
+        _ <- ZIO
+          .unless(previous.exists(prior => sameDigests(prior.artifacts, held.artifacts)))(
+            state.update(putTool(_, held)) *> save
+          )
+          .unit
+        _ <- memory.update(_.updated(key, classpath))
+      yield classpath
+
+    private def changing(cell: LockedCell): Boolean =
+      cell.directs.exists(direct => snapshot(direct.revision)) ||
+        cell.artifacts.exists(artifact => snapshot(artifact.revision))
+
+    private def changing(tool: LockedTool): Boolean =
+      tool.roots.exists(root => snapshot(root.revision)) ||
+        tool.artifacts.exists(artifact => snapshot(artifact.revision))
+
+    private def snapshot(revision: String): Boolean =
+      revision.endsWith("-SNAPSHOT")
+
+    private def sameDigests(held: List[LockedArtifact], next: List[LockedArtifact]): Boolean =
+      held.map(_.sha256) == next.map(_.sha256)
 
     private def remembered(key: String): UIO[Option[Classpath]] =
       memory.get.flatMap: cached =>

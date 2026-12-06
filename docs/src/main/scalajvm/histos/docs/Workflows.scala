@@ -27,9 +27,9 @@ histos update
 histos workflow --update
 ```
 
-`histos update` installs the newer toolchain. It rewrites `histos.version` when the pin
-moves. A release pin moves to the newest release. A snapshot pin follows its line unless
-you pass `--freeze`. `histos workflow --update` then writes the workflow files that
+`histos update` installs the newer toolchain. A floating snapshot pin stays a floating
+snapshot. A release pin moves to the newest stable. `--freeze` writes the timestamp
+Coursier selected. `histos workflow --update` then writes the workflow files that
 toolchain would write. The setup action in those files names the commit of the Histos
 that wrote them. Commit the files and push.
 

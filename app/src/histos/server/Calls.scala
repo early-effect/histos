@@ -41,7 +41,16 @@ import histos.plugin.{
   PluginTaskId,
   ResolutionIntent,
 }
-import histos.publish.{IvyRoot, LauncherPin, LauncherScript, PublishedShim, PublishRun, ReleaseError, ScriptError}
+import histos.publish.{
+  IvyRoot,
+  LauncherPin,
+  LauncherScript,
+  PinForm,
+  PublishedShim,
+  PublishRun,
+  ReleaseError,
+  ScriptError,
+}
 import histos.lock.{ExecutionKind, LockBlocked, LockMode, LockRefusal, LockStrategyError, LockTransactionError}
 import histos.resolve.{
   BuildResolvers,
@@ -1106,7 +1115,7 @@ object Calls:
 
   def launcher(repo: Path, action: LauncherAction, say: Say): IO[ServerError, Unit] =
     val wrote = action match
-      case LauncherAction.Update => LauncherPin.update(repo)
+      case LauncherAction.Update => LauncherPin.update(repo, PinForm.Keep, stable = false)
       case LauncherAction.Latest => LauncherPin.latest(repo)
     wrote.foldZIO(
       error => fault(say, BuildFault.Launcher(error)),

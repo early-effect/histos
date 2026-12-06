@@ -1,7 +1,7 @@
 package histos.server
 
-/** A channel write. `update` freezes the channel. `latest` follows it. The `launcher` command is removed and names
-  * `update`.
+/** A channel write. `update` leaves a floating pointer and resolves a timestamp again. `latest` rewrites a timestamp
+  * back to its pointer. The `launcher` command is removed and names `update`.
   */
 enum LauncherAction:
   case Update, Latest

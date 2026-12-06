@@ -91,8 +91,7 @@ object ShimSpec extends HistosSpec:
         yield assertTrue(copied.installed == copied.staged, !copied.log.contains("coursier"))
       }
     },
-    test("a commit pin does not offer an older release") {
-      val pin   = "0.5.0-dc7382bc347b-SNAPSHOT"
+    test("a release below the floor is not the newest") {
       val names =
         """0.4.4-manifest.json
           |0.5.0-manifest.json
@@ -104,18 +103,10 @@ object ShimSpec extends HistosSpec:
         case Left(message) => ZIO.fail(new java.io.IOException(message))
         case Right(file)   =>
           for
-            line     <- invoke(file, "snapshot_line", Chunk(pin), "")
-            stamp    <- invoke(file, "snapshot_line", Chunk("0.5.0-20261119.025603-1"), "")
-            pointer  <- invoke(file, "snapshot_line", Chunk("0.5.0-SNAPSHOT"), "")
-            release  <- invoke(file, "snapshot_line", Chunk("0.4.4"), "")
-            older    <- invoke(file, "newest", Chunk("release", line.out), "0.4.4-manifest.json\n")
-            ahead    <- invoke(file, "newest", Chunk("release", line.out), names)
-            followed <- invoke(file, "newest", Chunk("snapshot", line.out), names)
+            older    <- invoke(file, "newest", Chunk("release", "0.5.0"), "0.4.4-manifest.json\n")
+            ahead    <- invoke(file, "newest", Chunk("release", "0.5.0"), names)
+            followed <- invoke(file, "newest", Chunk("snapshot", "0.5.0"), names)
           yield assertTrue(
-            line.code == 0 && line.out == "0.5.0",
-            stamp.code == 0 && stamp.out == "0.5.0",
-            pointer.code == 0 && pointer.out == "0.5.0",
-            release.code != 0,
             older.code != 0,
             ahead.code == 0 && ahead.out == "0.5.0",
             followed.code == 0 && followed.out == "0.6.0-SNAPSHOT",

@@ -39,7 +39,7 @@ import histos.load.{LoadError, Loader}
 import histos.plugin.{FlagNameError, PluginArgs, PluginTaskError, PluginTaskId}
 import histos.preview.{Plan, PreviewError}
 import histos.program.ProgramError
-import histos.publish.{IvyRoot, LauncherError, LauncherPin, UpgradeNotice}
+import histos.publish.{IvyRoot, LauncherError, LauncherPin, PinForm, UpgradeNotice}
 import histos.scaffold.{ImportSource, Provision, ProvisionError, ScaffoldKind, Skeleton}
 import histos.report.{BuildFault, CallResult, Rejection, Report, Severity}
 import histos.toolchain.Runtimes
@@ -68,6 +68,7 @@ import zio.json.*
 
 enum Command:
   case Version
+  case Update(form: PinForm, stable: Boolean)
   case ToolchainClient
   case Graph
   case Run(
@@ -320,6 +321,15 @@ object Cli:
           .map:
             case Some(passed) if passed.trim.nonEmpty => passed.trim
             case _                                    => s"histos ${pin.version}"
+
+  /** The pin file changes only when [[histos.publish.PinUpdate]] says so. A floating pointer is left. */
+  private def refreshPin(repo: Path, form: PinForm, stable: Boolean): UIO[Completed] =
+    LauncherPin
+      .update(repo, form, stable)
+      .foldZIO(
+        error => ZIO.succeed(Completed(CliExit.Failed, "", error.message, Playback.Held)),
+        _ => ZIO.succeed(Completed(CliExit.Success, "", "", Playback.Heard)),
+      )
 
   /** A missing file is no run version. A bad line fails. */
   private def versionOf(repo: Path): IO[LauncherError, Option[String]] =
@@ -757,8 +767,8 @@ object Cli:
   /** These commands operate before a project exists, without starting a project session. */
   private def bootstrapCommand(args: List[String]): Boolean =
     args.isEmpty || args.headOption.exists {
-      case "new" | "init" | "help" | "--help" | "-h" | "completion" | "toolchain" => true
-      case _                                                                      => false
+      case "new" | "init" | "help" | "--help" | "-h" | "completion" | "toolchain" | "update" => true
+      case _                                                                                 => false
     }
 
   private def launchAt(
@@ -859,6 +869,8 @@ object Cli:
               )
             },
         )
+      case Command.Update(form, stable) =>
+        refreshPin(repo, form, stable)
       case Command.ToolchainClient =>
         toolchainClient
       case Command.Graph                                   => graph(repo, apiJar)
@@ -2842,6 +2854,8 @@ object Cli:
           error => ZIO.succeed(held("", CallResult.Fault(BuildFault.Launcher(error)))),
           text => attach(repo, Call.Version, ZIO.succeed(held(text, CallResult.reported()))),
         )
+      case Command.Update(form, stable) =>
+        refreshPin(repo, form, stable)
       case Command.ToolchainClient =>
         toolchainClient
       case Command.Graph =>

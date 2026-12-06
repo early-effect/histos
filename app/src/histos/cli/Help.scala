@@ -192,7 +192,7 @@ object Help:
       "update",
       "toolchain",
       "histos update [--stable] [--freeze | --follow] [--make-default] [--client | --no-client]",
-      "Move the selected Histos version. The installed shim runs this. Inside a project it runs version on the pin it just wrote. HISTOS_PIN is ignored. A server recorded for another toolchain is stopped, and the server that starts records this one. That rewrites the BSP connection.",
+      "Move the selected Histos version. The shim launches the jar, and the jar asks Coursier. A floating snapshot pin is left as written. --follow writes the newest snapshot line. --freeze writes the timestamp Coursier selected. Inside a project it then runs version on that pin. HISTOS_PIN is ignored.",
     ),
     Entry("self", "toolchain", "histos self update", "Replace the shim when the published hash differs."),
     Entry("bsp", "server", "histos bsp", "Speak the build server protocol."),

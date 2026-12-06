@@ -62,9 +62,9 @@ once they have the `histos` command on their `PATH`.
     ),
     section("Four ways to write the pin")(
       md"""
-A release pin is a ship number, such as `0.5.0`. The shim runs that release.
+A release pin is a ship number. The shim runs that release.
 
-A line pointer is `<ship>-SNAPSHOT`, such as `0.5.0-SNAPSHOT`. The shim reads
+A line pointer is `<ship>-SNAPSHOT`. The shim reads
 `channel-<ship>-SNAPSHOT` and runs the timestamp that file names now. `publish snapshots`
 moves that file.
 
@@ -75,11 +75,12 @@ does not move the line pointer.
 A revision is a timestamp, `<ship>-yyyyMMdd.HHmmss-<n>`. The shim runs that build. It does
 not read a channel file. A commit is not a revision.
 
-`histos update` rewrites the pin. A release pin moves to the newest release. A pin that
-ends in `-SNAPSHOT`, a line pointer or a commit coordinate, defaults to `--follow`. That
-writes the newest line pointer, `<line>-SNAPSHOT`. `--freeze` writes the timestamp that
-pointer's channel file names now. A timestamp pin defaults to `--freeze`. `--follow` and
-`--freeze` are opposites.
+`histos update` asks Coursier and then launches that toolchain. A floating
+`<ship>-SNAPSHOT` pin is left as written. Coursier still resolves that pointer when the
+command runs. `--follow` writes the newest snapshot line Coursier lists, which is still
+`<line>-SNAPSHOT`. `--freeze` writes the timestamp Coursier selected for the current
+line. A release pin moves to the newest stable Coursier lists. A timestamp pin is
+resolved again. `--follow` and `--freeze` are opposites.
 
 After that update, regenerate the project's workflows and commit them:
 

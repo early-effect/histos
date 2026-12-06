@@ -1,7 +1,18 @@
 package histos.publish
 
-import histos.version.{PinLag, Revision, ShipNumber, SnapshotCoordinate, SnapshotPointer}
-import histos.workspace.{IoFailure, IoFault}
+import histos.central.ReleaseFeed
+import histos.version.{
+  BumpFault,
+  CoursierStables,
+  PinLag,
+  Revision,
+  ShipBump,
+  ShipNumber,
+  SnapshotCoordinate,
+  SnapshotPointer,
+}
+import histos.workspace.{IoFailure, IoFault, ProjectRoot}
+import histos.{RepositoryUrl, Resolver}
 
 import java.nio.file.{Files, LinkOption, Path}
 import java.nio.file.attribute.BasicFileAttributes
@@ -103,12 +114,27 @@ object LauncherPin:
   def read(repo: Path): IO[LauncherError, LauncherPin] =
     readString(repo.resolve(file)).flatMap(text => ZIO.fromEither(parse(text)))
 
-  /** Resolve the channel and write the timestamp Coursier selected. */
-  def update(repo: Path): IO[LauncherError, LauncherPin] =
-    ZIO
-      .attempt(coursier.cache.CacheDefaults.location.toPath)
-      .orElseFail(LauncherError.Io(IoFailure(Path.of("coursier-cache"), IoFault.Stat)))
-      .flatMap(cache => updateAt(repo, cache))
+  /** `Keep` on a pointer does not write. `Follow` writes a `<ship>-SNAPSHOT` line from `coursier.Versions`. `Freeze`
+    * writes the timestamp `coursier.Fetch` selected. `stable` writes a release at or above the pin's line.
+    */
+  def update(repo: Path, form: PinForm, stable: Boolean): IO[LauncherError, LauncherPin] =
+    read(repo).foldZIO(
+      {
+        case LauncherError.Absent(_) =>
+          ProjectRoot
+            .require(repo)
+            .foldZIO(
+              {
+                case ProjectRoot.Error.NotFound(_)      => updateDefault(form, stable)
+                case ProjectRoot.Error.Unreadable(path) =>
+                  ZIO.fail(LauncherError.Io(IoFailure(path, IoFault.Read)))
+              },
+              root => read(root).flatMap(pin => settle(root, pin, form, stable)),
+            )
+        case other => ZIO.fail(other)
+      },
+      pin => settle(repo, pin, form, stable),
+    )
 
   /** Write the snapshot pointer for the channel already in the file. A release pin stays. Does not fetch. */
   def latest(repo: Path): IO[LauncherError, LauncherPin] =
@@ -120,19 +146,131 @@ object LauncherPin:
       _ <- write(repo, pin)
     yield pin
 
-  private[publish] def updateAt(repo: Path, cache: Path): IO[LauncherError, LauncherPin] =
-    read(repo).flatMap: current =>
-      current.choice match
-        case LauncherChoice.Release(number)      => ZIO.fail(LauncherError.Release(number.render))
-        case LauncherChoice.Pointer(channel)     => refresh(repo, channel, cache)
-        case LauncherChoice.Revision(channel, _) => refresh(repo, channel, cache)
+  private def settle(
+      repo: Path,
+      pin: LauncherPin,
+      form: PinForm,
+      stable: Boolean,
+  ): IO[LauncherError, LauncherPin] =
+    evidence(pin, form, stable).flatMap: (release, pointer) =>
+      PinUpdate.decide(pin, form, stable, release, pointer) match
+        case PinUpdate.Step.Leave           => ZIO.succeed(pin)
+        case PinUpdate.Step.Write(version)  => store(repo, version)
+        case PinUpdate.Step.Freeze(channel) => freeze(repo, channel)
 
-  private def refresh(repo: Path, channel: LauncherChannel, cache: Path): IO[LauncherError, LauncherPin] =
+  private def updateDefault(form: PinForm, stable: Boolean): IO[LauncherError, LauncherPin] =
+    defaultFile.flatMap: path =>
+      readVersion(path).foldZIO(
+        {
+          case LauncherError.Absent(_) =>
+            listedRelease.flatMap:
+              case Some(number) => writeVersion(path, number.render)
+              case None         => ZIO.fail(LauncherError.Missing)
+          case other => ZIO.fail(other)
+        },
+        pin =>
+          evidence(pin, form, stable).flatMap: (release, pointer) =>
+            PinUpdate.decide(pin, form, stable, release, pointer) match
+              case PinUpdate.Step.Leave           => ZIO.succeed(pin)
+              case PinUpdate.Step.Write(version)  => writeVersion(path, version)
+              case PinUpdate.Step.Freeze(channel) =>
+                freezeChannel(channel).flatMap(found => writeVersion(path, found.version)),
+      )
+
+  private def evidence(
+      pin: LauncherPin,
+      form: PinForm,
+      stable: Boolean,
+  ): IO[LauncherError, (Option[ShipNumber], Option[SnapshotPointer])] =
+    val release = stable || (pin.choice match
+      case LauncherChoice.Release(_) => true
+      case _                         => false)
+    val pointer = form == PinForm.Follow && (pin.choice match
+      case LauncherChoice.Release(_) => false
+      case _                         => true)
     for
-      base     <- repository
-      selected <- fetch(base, channel.render, cache)
+      newestRelease <- if release then listedRelease else ZIO.succeed(None)
+      newestPointer <- if pointer then listedPointer(pin.choice.line) else ZIO.succeed(None)
+    yield (newestRelease, newestPointer)
+
+  private def listedRelease: IO[LauncherError, Option[ShipNumber]] =
+    CoursierStables
+      .list(ReleaseFeed.histos, launcherResolvers)
+      .mapBoth(coursierFault, rows => ShipBump.choose(rows).map(_.number))
+
+  private def listedPointer(floor: ShipNumber): IO[LauncherError, Option[SnapshotPointer]] =
+    CoursierStables
+      .pointers(ReleaseFeed.histos, launcherResolvers)
+      .mapBoth(
+        coursierFault,
+        rows =>
+          rows
+            .filter(pointer => Ordering[ShipNumber].gteq(pointer.ship, floor))
+            .maxByOption(_.ship),
+      )
+
+  private def coursierFault(fault: BumpFault): LauncherError =
+    LauncherError.Resolve(fault.message)
+
+  private def launcherResolvers: List[Resolver] =
+    List(
+      Resolver.Central,
+      Resolver.Maven(RepositoryUrl("https://central.sonatype.com/repository/maven-snapshots")),
+    )
+
+  private def store(repo: Path, version: String): IO[LauncherError, LauncherPin] =
+    for
+      pin <- ZIO.fromEither(from(version))
+      _   <- write(repo, pin)
+    yield pin
+
+  private def freeze(repo: Path, channel: LauncherChannel): IO[LauncherError, LauncherPin] =
+    for
+      pin <- freezeChannel(channel)
+      _   <- write(repo, pin)
+    yield pin
+
+  private def freezeChannel(channel: LauncherChannel): IO[LauncherError, LauncherPin] =
+    for
+      cache    <- coursierCache
+      selected <- refresh(channel, cache)
       pin      <- ZIO.fromEither(from(selected))
-      _        <- write(repo, pin)
+    yield pin
+
+  private def coursierCache: IO[LauncherError, java.nio.file.Path] =
+    ZIO
+      .attempt(coursier.cache.CacheDefaults.location.toPath)
+      .orElseFail(LauncherError.Io(IoFailure(java.nio.file.Path.of("coursier-cache"), IoFault.Stat)))
+
+  private def refresh(channel: LauncherChannel, cache: java.nio.file.Path): IO[LauncherError, String] =
+    repository.flatMap(base => fetch(base, channel.render, cache))
+
+  private def defaultFile: IO[LauncherError, java.nio.file.Path] =
+    ZIO
+      .systemWith(_.env("HISTOS_HOME"))
+      .mapError(_ => LauncherError.Io(IoFailure(java.nio.file.Path.of("HISTOS_HOME"), IoFault.Read)))
+      .flatMap:
+        case Some(raw) if raw.trim.nonEmpty => ZIO.succeed(java.nio.file.Path.of(raw.trim).resolve("default"))
+        case _                              =>
+          ZIO
+            .systemWith(_.property("user.home"))
+            .mapError(_ => LauncherError.Io(IoFailure(java.nio.file.Path.of("user.home"), IoFault.Read)))
+            .flatMap:
+              case Some(home) if home.nonEmpty =>
+                ZIO.succeed(java.nio.file.Path.of(home, ".histos", "default"))
+              case _ => ZIO.fail(LauncherError.Absent(java.nio.file.Path.of(".histos", "default")))
+
+  private def readVersion(path: java.nio.file.Path): IO[LauncherError, LauncherPin] =
+    readString(path).flatMap(text => ZIO.fromEither(from(text.trim)))
+
+  private def writeVersion(path: java.nio.file.Path, version: String): IO[LauncherError, LauncherPin] =
+    for
+      pin <- ZIO.fromEither(from(version))
+      _   <- ZIO
+        .attemptBlocking:
+          Option(path.getParent).foreach(java.nio.file.Files.createDirectories(_))
+          java.nio.file.Files.writeString(path, s"${pin.version}\n")
+        .mapError(_ => LauncherError.Io(IoFailure(path, IoFault.Write)))
     yield pin
 
   def renderBase(raw: String): Either[LauncherError, String] =

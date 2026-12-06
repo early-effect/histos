@@ -738,91 +738,77 @@ object GraphCompile:
       note: CacheNote,
   )
 
-  /** Lock checksums and source bytes. A hit does not open a compiler. A module that compiles against the host api still
-    * hashes that jar. Logical source identities and current bytes make added, deleted, or edited inputs a miss without
-    * treating a rematerialized generation as an edit. The key is [[CellTools.recall]]'s, which the compile stores
-    * through the same function.
+  /** Classpath checksums and source bytes. `hashes` is the classpath just resolved, so a lock copied before that solve
+    * cannot replay a moved snapshot. The runtime suffix is unchanged, and an unchanged classpath keeps today's key. A
+    * hit does not open a compiler. A module that compiles against the host api still hashes that jar. Logical source
+    * identities and current bytes make added, deleted, or edited inputs a miss without treating a rematerialized
+    * generation as an edit. The key is [[CellTools.recall]]'s, which the compile stores through the same function.
     */
   private def recall(
       work: CellWork,
       sourceInputs: List[CompileSource],
-      upstream: List[UpstreamCell],
       apis: List[Sha256],
       classes: Path,
       recorded: Path,
       identity: Option[String],
-  ): ZIO[CompileMemo, GraphCompileError, Option[CompileOutput]] =
+      hashes: List[Sha256],
+  ): ZIO[Any, GraphCompileError, Option[CompileOutput]] =
     val CellWork(plan, module, version, platform, _, _) = work
     val failed = (error: CompileError) => GraphCompileError.Failed(module.name, version, platform, error)
-    ZIO.serviceWithZIO[CompileMemo]: memo =>
-      memo
-        .hashes(
-          plan.lock,
-          module,
-          upstream,
-          version,
-          platform,
-          ClasspathScope.Compile,
-          plan.stamp,
-          plan.plugins,
-        )
-        .flatMap:
-          case None         => ZIO.none
-          case Some(hashes) =>
-            CellPlatform.of(module, platform, plan.tools.catalog, plan.native) match
-              case Left(_)       => ZIO.none
-              case Right(placed) =>
-                val carried = (error: GraphCompileError) =>
-                  error match
-                    case GraphCompileError.RootRead(path) =>
-                      GraphCompileError.Failed(
-                        module.name,
-                        version,
-                        platform,
-                        CompileError.Io(IoFailure(path, IoFault.Read)),
-                      )
-                    case GraphCompileError.LockRead(path) =>
-                      GraphCompileError.Failed(
-                        module.name,
-                        version,
-                        platform,
-                        CompileError.Io(IoFailure(path, IoFault.Read)),
-                      )
-                    case GraphCompileError.Output(path) =>
-                      GraphCompileError.Failed(
-                        module.name,
-                        version,
-                        platform,
-                        CompileError.Io(IoFailure(path, IoFault.Write)),
-                      )
-                    case other => other
-                for
-                  jars <- ScalacClasspath
-                    .substituted(plan.repo, module, plan.plugins)
-                    .mapError(carried)
-                  bytes <- CompileInputs.jarBytes(jars).mapError(failed)
-                  plugin = covered(plan, version, platform).flatMap(_.plugin(version))
-                  runtimeHashes <- CompileInputs.jarBytes(plugin.map(_.runtime).toList).mapError(failed)
-                  base = CompileRequest(
-                    CompileToolchain(version, platform, plan.jdk, module.flags),
-                    sourceInputs.map(_.path),
-                    Nil,
-                    classes,
-                    recorded,
-                    hashes ++ runtimeHashes,
-                    apis,
-                    coverage = identity,
-                    coverageTools = plugin.fold(List.empty[ToolInput])(_.tools),
-                    checkout = plan.repo,
-                    apiBytes = bytes,
-                    sourceInputs = sourceInputs,
-                  )
-                  digest <- JvmCompile.sourceDigest(base).mapError(failed)
-                  keyed  <- CellTools.recall(plan.tools, placed, base, digest)
-                  found  <- keyed match
-                    case Some(hit) => CompileReplay.recall(hit.request, hit.key).mapError(failed)
-                    case None      => ZIO.none
-                yield found
+    CellPlatform.of(module, platform, plan.tools.catalog, plan.native) match
+      case Left(_)       => ZIO.none
+      case Right(placed) =>
+        val carried = (error: GraphCompileError) =>
+          error match
+            case GraphCompileError.RootRead(path) =>
+              GraphCompileError.Failed(
+                module.name,
+                version,
+                platform,
+                CompileError.Io(IoFailure(path, IoFault.Read)),
+              )
+            case GraphCompileError.LockRead(path) =>
+              GraphCompileError.Failed(
+                module.name,
+                version,
+                platform,
+                CompileError.Io(IoFailure(path, IoFault.Read)),
+              )
+            case GraphCompileError.Output(path) =>
+              GraphCompileError.Failed(
+                module.name,
+                version,
+                platform,
+                CompileError.Io(IoFailure(path, IoFault.Write)),
+              )
+            case other => other
+        for
+          jars <- ScalacClasspath
+            .substituted(plan.repo, module, plan.plugins)
+            .mapError(carried)
+          bytes <- CompileInputs.jarBytes(jars).mapError(failed)
+          plugin = covered(plan, version, platform).flatMap(_.plugin(version))
+          runtimeHashes <- CompileInputs.jarBytes(plugin.map(_.runtime).toList).mapError(failed)
+          base = CompileRequest(
+            CompileToolchain(version, platform, plan.jdk, module.flags),
+            sourceInputs.map(_.path),
+            Nil,
+            classes,
+            recorded,
+            hashes ++ runtimeHashes,
+            apis,
+            coverage = identity,
+            coverageTools = plugin.fold(List.empty[ToolInput])(_.tools),
+            checkout = plan.repo,
+            apiBytes = bytes,
+            sourceInputs = sourceInputs,
+          )
+          digest <- JvmCompile.sourceDigest(base).mapError(failed)
+          keyed  <- CellTools.recall(plan.tools, placed, base, digest)
+          found  <- keyed match
+            case Some(hit) => CompileReplay.recall(hit.request, hit.key).mapError(failed)
+            case None      => ZIO.none
+        yield found
 
   private def compileOf(
       work: CellWork,
@@ -849,8 +835,16 @@ object GraphCompile:
             implementations <- ZIO.foreach(cells)(cell => CellCapture.implementation(cell.classes).mapError(failed))
             apis     = read.map(_._2) ++ implementations
             upstream = read.flatMap(_._3)
-            planned  <- coveragePlan(plan, module.name, version, platform).mapError(failed)
-            known    <- recall(work, sourceInputs, cells, apis, classes, analysis, planned.map(_.identity))
+            planned <- coveragePlan(plan, module.name, version, platform).mapError(failed)
+            known   <- recall(
+              work,
+              sourceInputs,
+              apis,
+              classes,
+              analysis,
+              planned.map(_.identity),
+              assembled.hashes,
+            )
             produced <- known match
               case Some(output) => ZIO.succeed(output)
               case None         =>

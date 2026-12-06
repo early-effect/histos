@@ -21,4 +21,15 @@ object RecheckSpec extends HistosSpec:
         cache.cachePolicies == Seq(CachePolicy.LocalOnly, CachePolicy.FetchMissing)
       )
     },
+    test("a snapshot solve rechecks and a release keeps the mode") {
+      assertTrue(
+        CoursierResolve.solveUse(CacheMode.Retain, List("0.16.0-SNAPSHOT")) == CoursierResolve.CacheUse.Recheck,
+        CoursierResolve.solveUse(CacheMode.Revalidate, List("1.0.0", "0.16.0-SNAPSHOT")) ==
+          CoursierResolve.CacheUse.Recheck,
+        CoursierResolve.solveUse(CacheMode.Offline, List("0.16.0-SNAPSHOT")) == CoursierResolve.CacheUse.Offline,
+        CoursierResolve.solveUse(CacheMode.Retain, List("1.2.3")) == CoursierResolve.CacheUse.Locked,
+        CoursierResolve.solveUse(CacheMode.Revalidate, List("1.2.3")) == CoursierResolve.CacheUse.Solve,
+        CoursierResolve.solveUse(CacheMode.Recheck, Nil) == CoursierResolve.CacheUse.Recheck,
+      )
+    },
   )
