@@ -155,7 +155,12 @@ object Help:
       "histos resolve [--update | --check | --refresh [module ...]] [--lock=offer|update|local|frozen]",
       "Check the lock, or write it. --refresh revalidates retained snapshot locators: offer by default, --lock=update commits, no selector means every retained locator, no fetch, and a dependency lock is not rewritten.",
     ),
-    Entry("deps", "dependencies", "histos deps check", "Check, update, audit, or snapshot dependencies."),
+    Entry(
+      "deps",
+      "dependencies",
+      "histos deps <check | update [--yes] [--security] | audit [--report] | pr [--security] [--open] | alert | snapshot [--submit]>",
+      "One status line per root library, and per action pin that moved or could not be read. update asks on a terminal before each offered write. --yes writes every offer and does not ask. With no terminal and no --yes, update prints the report and writes nothing. --security offers advisory fixes, skips the cooldown, and can write a major. A locked build that was written still needs histos resolve --update.",
+    ),
     Entry(
       "verify",
       "ci",

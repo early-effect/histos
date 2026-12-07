@@ -116,6 +116,20 @@ end Audit
 
 final case class BumpPlan(apply: List[ChosenBump], listed: List[ChosenBump])
 
+/** Why a root library is or is not an offered write. */
+enum LibraryStatus:
+  case Current(version: String)
+  case Update(from: String, to: String, published: Date, bump: ChosenBump)
+  case Major(from: String, to: String, published: Date, bump: ChosenBump)
+  case Held(from: String, to: String, published: Date, reason: Hold)
+  case Snapshot(version: String)
+  case Unread(version: String, detail: String)
+
+/** A newer release the policy will not write. */
+enum Hold:
+  case Cooldown
+  case PreRelease
+
 object Bump:
   def choose(
       locked: List[LockedDependency],
@@ -131,6 +145,41 @@ object Bump:
         val chosen          = locked.flatMap(row => pick(row, releases, policy, today, security, transitive))
         val (listed, apply) = chosen.partition(_.listed)
         Right(BumpPlan(apply.map(_.bump), listed.map(_.bump)))
+
+  /** What the report says about one direct. A `-SNAPSHOT` pin is not a release to move. */
+  def regard(
+      locked: LockedDependency,
+      releases: List[Release],
+      policy: VersionPolicy,
+      today: Date,
+      security: Boolean,
+      transitive: TransitiveFix,
+  ): LibraryStatus =
+    if locked.version.endsWith("-SNAPSHOT") then LibraryStatus.Snapshot(locked.version)
+    else
+      pick(locked, releases, policy, today, security, transitive) match
+        case Some(row) if row.listed =>
+          LibraryStatus.Major(locked.version, row.bump.to.version, row.bump.to.published, row.bump)
+        case Some(row) =>
+          LibraryStatus.Update(locked.version, row.bump.to.version, row.bump.to.published, row.bump)
+        case None =>
+          val newerOnes =
+            releases
+              .filter(_.coordinate == locked.coordinate)
+              .filter(release => newer(locked.version, release.version))
+          val pool = if security then newerOnes.filter(_.security.isDefined) else newerOnes
+          pool.sortBy(release => numbers(release.version)).reverse.headOption match
+            case None          => LibraryStatus.Current(locked.version)
+            case Some(release) =>
+              val reason =
+                if blockedPre(locked.version, release, policy.preRelease) then Hold.PreRelease else Hold.Cooldown
+              LibraryStatus.Held(locked.version, release.version, release.published, reason)
+
+  /** Fail when one coordinate is locked at two versions. The report does not pick one. */
+  def guard(locked: List[LockedDependency]): Either[SupplyFault, Unit] =
+    split(locked) match
+      case Some(fault) => Left(fault)
+      case None        => Right(())
 
   /** The first coordinate, in lock order, that two cells lock at different versions, with the cells that lock it. */
   private def split(locked: List[LockedDependency]): Option[SupplyFault] =
@@ -199,6 +248,13 @@ object Bump:
       case PreRelease.Skip              => !release.preRelease
       case PreRelease.FollowCurrentLine => !release.preRelease || current.exists(char => char == '-' || char == '+')
     cooled && pre
+
+  private def blockedPre(current: String, release: Release, policy: PreRelease): Boolean =
+    policy match
+      case PreRelease.Allow             => false
+      case PreRelease.Skip              => release.preRelease
+      case PreRelease.FollowCurrentLine =>
+        release.preRelease && !current.exists(char => char == '-' || char == '+')
 
   private def cooledEnough(published: Date, cooldown: Cooldown, today: Date): Boolean =
     cooldown match

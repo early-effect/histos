@@ -1,5 +1,7 @@
 package histos.supply
 
+import histos.cli.{Appearance, Paint, Part}
+import histos.theme.{Role, Theme}
 import histos.version.CommitSha
 import histos.workflow.{ActionPins, PinScan}
 import histos.workspace.{IoFailure, ManagedRoots, Workspace}
@@ -9,7 +11,7 @@ import java.nio.charset.StandardCharsets
 import java.nio.file.Path
 import java.time.{Instant, LocalDate, ZoneOffset}
 
-import zio.{IO, ZIO}
+import zio.{Chunk, durationInt, IO, Schedule, UIO, ZIO}
 
 /** A direct dependency plus the published module the Maven index is queried with. */
 final case class IndexedDirect(
@@ -28,43 +30,57 @@ final case class ActionChange(
     fromSha: String,
     sha: String,
     listed: Boolean,
+    published: Date,
 )
 
-final case class Proposal(text: String, libraries: BumpPlan, actions: List[ActionChange])
+/** One painted report row. `plain` is the same words with no color. `offer` is a write the person can accept. */
+final case class ReportLine(spans: Chunk[Part], plain: String, offer: Option[Offer])
+
+/** A library or action pin `deps update` can write. */
+enum Offer:
+  case Library(bump: ChosenBump, spans: Chunk[Part])
+  case Action(change: ActionChange, spans: Chunk[Part])
+
+  def painted: Chunk[Part] = this match
+    case Library(_, spans) => spans
+    case Action(_, spans)  => spans
+end Offer
+
+/** How `deps update` chooses writes. `--yes` is [[UpdateChoice.ApplyAll]]. A pipe is [[UpdateChoice.DeclineAll]]. */
+enum UpdateChoice:
+  case ApplyAll
+  case DeclineAll
+  case Ask(decide: Offer => UIO[Boolean])
+
+final case class Proposal(
+    text: String,
+    lines: List[ReportLine],
+    libraries: BumpPlan,
+    actions: List[ActionChange],
+)
 
 /** Release indexes and the file edits a plan applies. */
 object Plan:
   def directs(lock: String): List[IndexedDirect] =
     val lines = lock.split('\n').toList.map(_.trim).filter(_.nonEmpty)
     lines
-      .foldLeft((false, "jvm", Option.empty[(String, String, String)], List.empty[IndexedDirect])):
-        case ((_, cell, pending, rows), line) if line.startsWith("cell ") =>
-          (false, line.split(" ").lift(1).getOrElse(cell), pending, rows)
-        case ((_, cell, pending, rows), line) if line == "test" || line.startsWith("test ") =>
-          (true, cell, pending, rows)
-        case ((testOnly, cell, _, rows), line) if line.startsWith("direct ") =>
+      .foldLeft((false, "jvm", List.empty[Wait], List.empty[IndexedDirect])):
+        case ((_, _, _, rows), line) if line.startsWith("cell ") =>
+          (false, line.split(" ").lift(1).getOrElse("jvm"), Nil, rows)
+        case ((_, cell, _, rows), line) if line == "test" || line.startsWith("test ") =>
+          (true, line.split(" ").lift(1).getOrElse(cell), Nil, rows)
+        case ((testOnly, cell, waiting, rows), line) if line.startsWith("direct ") =>
           val parts = line.split(" ").toList
           parts match
-            case _ :: org :: name :: version :: _ => (testOnly, cell, Some((org, name, version)), rows)
-            case _                                => (testOnly, cell, None, rows)
-        case ((testOnly, cell, Some((org, name, version)), rows), line) if line.startsWith("artifact ") =>
-          val parts = line.split(" ").toList
-          parts match
-            case _ :: artifactOrg :: module :: artifactVersion :: _
-                if artifactOrg == org && artifactVersion == version =>
-              val row = IndexedDirect(
-                Coordinate.trusted(s"$org:$name"),
-                version,
-                module,
-                Purl.trusted(s"pkg:maven/$org/$module@$version"),
-                cell,
-                testOnly,
-              )
-              (testOnly, cell, None, rows :+ row)
-            case _ => (testOnly, cell, None, rows)
+            case _ :: org :: name :: version :: _ =>
+              (testOnly, cell, waiting :+ Wait(org, name, version), rows)
+            case _ =>
+              (testOnly, cell, waiting, rows)
+        case ((testOnly, cell, waiting, rows), line) if line.startsWith("artifact ") =>
+          val (next, added) = attach(testOnly, cell, waiting, line)
+          (testOnly, cell, next, rows ++ added)
         case (state, _) => state
       ._4
-      .distinctBy(_.coordinate.value)
 
   /** A lock direct the graph names as a root `dep"..."` literal. A `.module` member is not one. */
   def roots(lock: String, graph: String): List[IndexedDirect] =
@@ -120,42 +136,50 @@ object Plan:
       security: Boolean,
       net: Net,
   ): IO[SupplyFault, Proposal] =
-    val rows = roots(lock, graph)
+    val found = roots(lock, graph)
     for
+      _ <- ZIO.fromEither(Bump.guard(found.map(locked)))
+      rows = found.distinctBy(_.coordinate.value)
       fetched <- ZIO.foreach(rows)(row => fetchMaven(row, security, net))
-      actions <- ZIO.foreach(catalog.toList):
-        case (name, pin) => fetchAction(name, pin, policy, today, net)
-      chosen <- ZIO.fromEither:
-        val releases = fetched.flatMap(_._2)
-        val locked   = rows.map: row =>
-          LockedDependency(row.coordinate, row.version, row.purl, true, row.testOnly, row.cell)
-        Bump.choose(locked, releases, policy.updates.versions, today, security, policy.transitive)
-    yield
-      val marks      = fetched.flatMap(_._1).toMap
-      val actionPlan = actions.flatten
-      Proposal(render(chosen, actionPlan, Nil, marks), chosen, actionPlan)
+      actions <- ZIO.foreach(catalog.toList) { (name, pin) =>
+        fetchAction(name, pin, policy, today, net)
+      }
+    yield present(rows.zip(fetched), actions, policy, today, security)
 
-  def render(
-      libraries: BumpPlan,
-      actions: List[ActionChange],
-      failed: List[SupplyFault],
-      notes: Map[String, String],
-  ): String =
-    val libraryLines =
-      libraries.apply.map(bump =>
-        s"apply ${bump.kind} ${bump.from.coordinate.value} ${bump.from.version} -> ${bump.to.version}"
-      ) ++
-        libraries.listed.map(bump =>
-          s"listed ${bump.kind} ${bump.from.coordinate.value} ${bump.from.version} -> ${bump.to.version}"
-        )
-    val actionLines = actions
-      .filterNot(change => change.fromTag == change.toTag && change.fromSha == change.sha)
-      .map: change =>
-        val verb = if change.listed then "listed" else "apply"
-        s"$verb Actions ${change.name} ${change.fromTag} -> ${change.toTag} ${change.sha}"
-    val faults = failed.map(fault => s"fault ${fault.message}")
-    val extra  = notes.toList.map((key, value) => s"note $key $value")
-    (List("deps plan") ++ libraryLines ++ actionLines ++ faults ++ extra).mkString("\n") + "\n"
+  /** The plain report. A terminal paints [[show]] from the same lines. */
+  def textOf(lines: List[ReportLine]): String =
+    ("deps plan" :: lines.map(_.plain)).mkString("\n") + "\n"
+
+  /** The report in `appearance`. Plain ink is [[textOf]]. */
+  def show(proposal: Proposal, theme: Theme, appearance: Appearance): String =
+    val head = Chunk(Chunk[Part](Part.Plain("deps plan")))
+    val body = Chunk.fromIterable(proposal.lines.map(_.spans))
+    Paint.paintLines(head ++ body, theme, appearance) + "\n"
+
+  def offers(proposal: Proposal): List[Offer] =
+    proposal.lines.flatMap(_.offer)
+
+  /** The accepted offers, in report order. [[UpdateChoice.ApplyAll]] and [[UpdateChoice.DeclineAll]] do not ask. */
+  def decide(offers: List[Offer], choice: UpdateChoice): UIO[List[Offer]] =
+    choice match
+      case UpdateChoice.ApplyAll   => ZIO.succeed(offers)
+      case UpdateChoice.DeclineAll => ZIO.succeed(Nil)
+      case UpdateChoice.Ask(ask)   => ZIO.filter(offers)(ask)
+
+  /** A proposal whose writes are `taken`. Listed majors stay listed and are not written. */
+  def keep(proposal: Proposal, taken: List[Offer]): Proposal =
+    val libraries = taken.collect { case Offer.Library(bump, _) => bump.from.coordinate }.toSet
+    val actions   = taken.collect { case Offer.Action(change, _) => change.name }.toSet
+    proposal.copy(
+      libraries = proposal.libraries
+        .copy(apply = proposal.libraries.apply.filter(bump => libraries.contains(bump.from.coordinate))),
+      actions = proposal.actions.filter(change => change.listed || actions.contains(change.name)),
+    )
+
+  def offerName(offer: Offer): String =
+    offer match
+      case Offer.Library(bump, _)  => bump.from.coordinate.value
+      case Offer.Action(change, _) => change.name
 
   /** Writes `histos.scala`, then each workflow file the plan changes, and names each from `root`. */
   def write(
@@ -215,27 +239,202 @@ object Plan:
   private def revisionContinues(char: Char): Boolean =
     char.isLetterOrDigit || char == '.' || char == '-' || char == '+'
 
-  private def fetchMaven(
-      row: IndexedDirect,
+  private[histos] enum Fetched:
+    case Ready(releases: List[Release])
+    case Unread(detail: String)
+
+  private[histos] enum ActionOutcome:
+    case Moved(change: ActionChange)
+    case Unread(name: String, detail: String)
+    case Still
+
+  private final case class Wait(org: String, name: String, version: String)
+
+  private[histos] def present(
+      rows: List[(IndexedDirect, Fetched)],
+      actions: List[ActionOutcome],
+      policy: SupplyChain,
+      today: Date,
       security: Boolean,
-      net: Net,
-  ): IO[SupplyFault, (Map[String, String], List[Release])] =
+  ): Proposal =
+    val libraries = rows.map: (row, fetched) =>
+      val status = fetched match
+        case Fetched.Unread(detail)  => LibraryStatus.Unread(row.version, detail)
+        case Fetched.Ready(releases) =>
+          Bump.regard(locked(row), releases, policy.updates.versions, today, security, policy.transitive)
+      (row, status)
+    val lines = libraries.map((row, status) => libraryLine(row.coordinate.value, status)) ++
+      actions.flatMap(actionLine) :+ tally(libraries.map(_._2), actions)
+    val apply   = libraries.collect { case (_, LibraryStatus.Update(_, _, _, bump)) => bump }
+    val listed  = libraries.collect { case (_, LibraryStatus.Major(_, _, _, bump)) => bump }
+    val changes = actions.collect { case ActionOutcome.Moved(change) => change }
+    Proposal(textOf(lines), lines, BumpPlan(apply, listed), changes)
+
+  private def libraryLine(coordinate: String, status: LibraryStatus): ReportLine =
+    status match
+      case LibraryStatus.Current(version) =>
+        marked(s"$coordinate $version ", "current", "", Role.Unchanged, None)
+      case LibraryStatus.Update(from, to, published, bump) =>
+        val tail = s" published ${published.value}"
+        val line = marked(s"$coordinate $from ", s"-> $to", tail, Role.Warn, None)
+        line.copy(offer = Some(Offer.Library(bump, line.spans)))
+      case LibraryStatus.Major(from, to, published, _) =>
+        marked(
+          s"$coordinate $from -> $to ",
+          "major",
+          s" published ${published.value}",
+          Role.Pulse,
+          None,
+        )
+      case LibraryStatus.Held(from, to, published, reason) =>
+        val why = reason match
+          case Hold.Cooldown   => "cooldown"
+          case Hold.PreRelease => "pre-release"
+        marked(
+          s"$coordinate $from -> $to ",
+          s"held $why",
+          s" published ${published.value}",
+          Role.Pulse,
+          None,
+        )
+      case LibraryStatus.Snapshot(version) =>
+        marked(s"$coordinate $version ", "snapshot", "", Role.Unmatched, None)
+      case LibraryStatus.Unread(version, detail) =>
+        marked(s"$coordinate $version ", "unread", s" $detail", Role.Error, None)
+
+  private def actionLine(outcome: ActionOutcome): Option[ReportLine] =
+    outcome match
+      case ActionOutcome.Still                => None
+      case ActionOutcome.Unread(name, detail) =>
+        Some(marked(s"$name ", "unread", s" $detail", Role.Error, None))
+      case ActionOutcome.Moved(change) if change.listed =>
+        Some(
+          marked(
+            s"${change.name} ${change.fromTag} -> ${change.toTag} ",
+            "major",
+            s" published ${change.published.value} ${change.sha.take(8)}",
+            Role.Pulse,
+            None,
+          )
+        )
+      case ActionOutcome.Moved(change) =>
+        val line = marked(
+          s"${change.name} ${change.fromTag} ",
+          s"-> ${change.toTag}",
+          s" published ${change.published.value} ${change.sha.take(8)}",
+          Role.Warn,
+          None,
+        )
+        Some(line.copy(offer = Some(Offer.Action(change, line.spans))))
+
+  private def tally(libraries: List[LibraryStatus], actions: List[ActionOutcome]): ReportLine =
+    val updates = libraries.count {
+      case LibraryStatus.Update(_, _, _, _) => true
+      case _                                => false
+    } + actions.count {
+      case ActionOutcome.Moved(change) if !change.listed => true
+      case _                                             => false
+    }
+    val current = libraries.count {
+      case LibraryStatus.Current(_) => true
+      case _                        => false
+    }
+    val held = libraries.count {
+      case LibraryStatus.Major(_, _, _, _) | LibraryStatus.Held(_, _, _, _) => true
+      case _                                                                => false
+    } + actions.count {
+      case ActionOutcome.Moved(change) if change.listed => true
+      case _                                            => false
+    }
+    val snapshots = libraries.count {
+      case LibraryStatus.Snapshot(_) => true
+      case _                         => false
+    }
+    val unread = libraries.count {
+      case LibraryStatus.Unread(_, _) => true
+      case _                          => false
+    } + actions.count {
+      case ActionOutcome.Unread(_, _) => true
+      case _                          => false
+    }
+    val text =
+      s"${count(updates, "update", "updates")}, $current current, ${count(held, "held", "held")}, ${count(snapshots, "snapshot", "snapshots")}, ${count(unread, "unread", "unread")}"
+    if unread > 0 then marked("", text, "", Role.TallyBad, None)
+    else if updates == 0 then marked("", text, "", Role.TallyOk, None)
+    else
+      val head = count(updates, "update", "updates")
+      val rest = text.drop(head.length)
+      marked("", head, rest, Role.Warn, None)
+
+  private def count(value: Int, one: String, many: String): String =
+    if value == 1 then s"$value $one" else s"$value $many"
+
+  private def marked(prefix: String, mark: String, suffix: String, role: Role, offer: Option[Offer]): ReportLine =
+    val spans =
+      if prefix.isEmpty && suffix.isEmpty then Chunk(Part.Mark(mark, role))
+      else if prefix.isEmpty then Chunk(Part.Mark(mark, role), Part.Plain(suffix))
+      else Chunk(Part.Plain(prefix), Part.Mark(mark, role), Part.Plain(suffix))
+    ReportLine(spans, Part.text(spans), offer)
+
+  private def locked(row: IndexedDirect): LockedDependency =
+    LockedDependency(row.coordinate, row.version, row.purl, true, row.testOnly, row.cell)
+
+  private def attach(
+      testOnly: Boolean,
+      cell: String,
+      waiting: List[Wait],
+      line: String,
+  ): (List[Wait], List[IndexedDirect]) =
+    val parts = line.split(" ").toList
+    parts match
+      case _ :: org :: module :: version :: _ =>
+        waiting.zipWithIndex.find { case (wait, _) =>
+          wait.org == org && wait.version == version && moduleFits(wait.name, module)
+        } match
+          case None =>
+            (waiting, Nil)
+          case Some((wait, index)) =>
+            val row = IndexedDirect(
+              Coordinate.trusted(s"${wait.org}:${wait.name}"),
+              wait.version,
+              module,
+              Purl.trusted(s"pkg:maven/$org/$module@$version"),
+              cell,
+              testOnly,
+            )
+            (waiting.patch(index, Nil, 1), List(row))
+      case _ => (waiting, Nil)
+
+  /** The published module is the direct name, or that name plus a Scala binary suffix. */
+  private def moduleFits(name: String, module: String): Boolean =
+    module == name || module.startsWith(name + "_")
+
+  private def fetchMaven(row: IndexedDirect, security: Boolean, net: Net): UIO[Fetched] =
     val group = row.coordinate.value.takeWhile(_ != ':')
-    for
-      page  <- get(net, mavenUrl(group, row.module), "maven")
-      marks <-
-        if security then advisoryMarks(row, net)
-        else ZIO.succeed(Map.empty[String, AdvisoryId])
-    yield (Map(row.coordinate.value -> row.module), releases(row.coordinate, page.body, marks))
+    get(net, mavenUrl(group, row.module)).foldZIO(
+      fault => ZIO.succeed(Fetched.Unread(fault.message)),
+      reply =>
+        if reply.status != 200 then ZIO.succeed(Fetched.Unread(s"answered ${reply.status}"))
+        else if !security then ZIO.succeed(Fetched.Ready(releases(row.coordinate, reply.body, Map.empty)))
+        else
+          advisoryMarks(row, net).fold(
+            fault => Fetched.Unread(fault.message),
+            marks => Fetched.Ready(releases(row.coordinate, reply.body, marks)),
+          ),
+    )
 
   private def advisoryMarks(row: IndexedDirect, net: Net): IO[SupplyFault, Map[String, AdvisoryId]] =
     val payload = s"""{"queries":[{"package":{"purl":"${row.purl.value}"}}]}"""
-    get(net, "https://api.osv.dev/v1/querybatch", "osv", "POST", payload).map: reply =>
-      fixedByPurl(reply.body)
-        .getOrElse(row.purl.value, Nil)
-        .flatMap: (id, version) =>
-          if AdvisoryId.from(id).isRight then Some(version -> AdvisoryId.trusted(id)) else None
-        .toMap
+    get(net, "https://api.osv.dev/v1/querybatch", "POST", payload).flatMap: reply =>
+      if reply.status != 200 then ZIO.fail(SupplyFault.Lookup(s"answered ${reply.status}"))
+      else
+        ZIO.succeed(
+          fixedByPurl(reply.body)
+            .getOrElse(row.purl.value, Nil)
+            .flatMap: (id, version) =>
+              if AdvisoryId.from(id).isRight then Some(version -> AdvisoryId.trusted(id)) else None
+            .toMap
+        )
 
   private def fetchAction(
       name: String,
@@ -243,16 +442,24 @@ object Plan:
       policy: SupplyChain,
       today: Date,
       net: Net,
-  ): IO[SupplyFault, Option[ActionChange]] =
+  ): UIO[ActionOutcome] =
     val (sha, tag) = pin
     val owner      = name.split("/").take(2).mkString("/")
     val tagsUrl    = s"https://api.github.com/repos/$owner/tags?per_page=30"
-    for
-      listed <- get(net, tagsUrl, "github")
-      dated  <- ZIO.foreach(tags(listed.body)):
-        case (tagName, tagSha) => datedTag(owner, tagName, tagSha, net)
-    yield chooseAction(name, tag, sha, dated.flatten, policy, today).filter(change =>
-      CommitSha.from(change.sha).isRight
+    get(net, tagsUrl).foldZIO(
+      fault => ZIO.succeed(ActionOutcome.Unread(name, fault.message)),
+      listed =>
+        if listed.status != 200 then ZIO.succeed(ActionOutcome.Unread(name, s"answered ${listed.status}"))
+        else
+          ZIO
+            .foreach(tags(listed.body)) { (tagName, tagSha) =>
+              datedTag(owner, tagName, tagSha, net).orElseSucceed(None)
+            }
+            .map: dated =>
+              chooseAction(name, tag, sha, dated.flatten, policy, today)
+                .filter(change => CommitSha.from(change.sha).isRight) match
+                case Some(change) => ActionOutcome.Moved(change)
+                case None         => ActionOutcome.Still,
     )
 
   private final case class Dated(tag: String, sha: CommitSha, published: Date)
@@ -261,7 +468,7 @@ object Plan:
     CommitSha.from(sha) match
       case Left(_)       => ZIO.succeed(None)
       case Right(commit) =>
-        get(net, s"https://api.github.com/repos/$owner/commits/$sha", "github").map: reply =>
+        get(net, s"https://api.github.com/repos/$owner/commits/$sha").map: reply =>
           commitDay(reply.body).map(day => Dated(tag, commit, day))
 
   private def chooseAction(
@@ -292,7 +499,7 @@ object Plan:
         chosen.map: (bump, listed) =>
           val nextTag = dated.find(item => strip(item.tag) == bump.to.version).fold(currentTag)(_.tag)
           val nextSha = dated.find(_.tag == nextTag).fold(currentSha)(_.sha.value)
-          ActionChange(name, currentTag, nextTag, currentSha, nextSha, listed)
+          ActionChange(name, currentTag, nextTag, currentSha, nextSha, listed, bump.to.published)
 
   private def strip(tag: String): String =
     if tag.startsWith("v") then tag.drop(1) else tag
@@ -301,16 +508,34 @@ object Plan:
     val core = strip(tag).takeWhile(char => char.isDigit || char == '.')
     core.count(_ == '.') >= 1
 
+  /** Three more tries after the first. The waits are 200ms, 400ms, then 800ms. */
+  private val lookupRetry =
+    Schedule.exponential(200.millis) && Schedule.recurs(3)
+
   private def get(
       net: Net,
       url: String,
-      source: String,
       method: String = "GET",
       body: String = "",
   ): IO[SupplyFault, Reply] =
+    exchange(net, url, method, body).retry(lookupRetry)
+
+  private def exchange(
+      net: Net,
+      url: String,
+      method: String,
+      body: String,
+  ): IO[SupplyFault, Reply] =
     net
       .send(method, url, body, Nil)
-      .mapError(_ => SupplyFault.ServiceDown(SourceName.trusted(source), OutageStrategy.FailClosed))
+      .mapError(fault => SupplyFault.Lookup(fault.message))
+      .flatMap: reply =>
+        if transient(reply.status) then ZIO.fail(SupplyFault.Lookup(s"answered ${reply.status}"))
+        else ZIO.succeed(reply)
+
+  /** A timeout, a rate limit, or a server failure. A 404 is the index answering. */
+  private def transient(status: Int): Boolean =
+    status == 408 || status == 429 || status >= 500
 
   def catalog(extra: Map[histos.plugin.ActionName, histos.plugin.ActionPin]): Map[String, (String, String)] =
     ActionPins.catalog(extra).map((name, pin) => name -> (pin.sha.value, pin.tag))

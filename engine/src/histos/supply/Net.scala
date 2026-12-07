@@ -1,9 +1,8 @@
 package histos.supply
 
-import java.net.URI
-import java.net.http.{HttpClient, HttpRequest, HttpResponse}
-import java.nio.charset.StandardCharsets
-import java.time.Duration
+import heddle.client.Client
+import heddle.http.{Body, Method}
+import heddle.http.header.Headers
 
 import zio.{IO, ZIO}
 
@@ -24,28 +23,19 @@ object Net:
   def live: Net = Live
 
   private object Live extends Net:
-    private val client = HttpClient.newBuilder().connectTimeout(Duration.ofSeconds(10)).build()
-
     def send(
         method: String,
         url: String,
         body: String,
         headers: List[(String, String)],
     ): IO[SupplyFault, Reply] =
-      ZIO
-        .attempt:
-          val builder = HttpRequest.newBuilder(URI.create(url)).timeout(Duration.ofSeconds(20))
-          headers.foreach: (name, value) =>
-            builder.header(name, value)
-          val publisher =
-            if body.isEmpty && (method == "GET" || method == "DELETE") then HttpRequest.BodyPublishers.noBody()
-            else HttpRequest.BodyPublishers.ofString(body, StandardCharsets.UTF_8)
-          builder.method(method, publisher)
-          val response = client.send(builder.build(), HttpResponse.BodyHandlers.ofString(StandardCharsets.UTF_8))
-          Reply(response.statusCode(), response.body())
-        .mapError: _ =>
-          SupplyFault.ServiceDown(SourceName.trusted("net"), OutageStrategy.FailClosed)
-  end Live
+      val verb    = Method.parse(method).getOrElse(Method.GET)
+      val heading = headers.foldLeft(Headers.empty)((acc, pair) => acc.add(pair._1, pair._2))
+      val payload = if body.isEmpty then Body.empty else Body.text(body)
+      Client
+        .request(verb, url, heading, payload)
+        .map(response => Reply(response.status.code, response.body.text.getOrElse("")))
+        .mapError(error => SupplyFault.Lookup(error.message))
 end Net
 
 /** Pull quoted JSON strings and integers out of a document. The engine does not depend on a JSON library. */

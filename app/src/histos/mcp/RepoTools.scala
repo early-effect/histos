@@ -136,8 +136,13 @@ private[mcp] object RepoTools:
               case None         => ZIO.succeed(Outcome.invalid("from must be sbt or zipx"))
       deps <- initialized.tool[DepsArgs](
         Names.deps,
-        "Check, Update (yes, security), Audit (report), Pr (security, open), Alert, or Snapshot (submit) dependencies. Explicit flags enable writes and submissions.",
-      )(args => Cli.deps(repo, apiJar, args.action).map(Outcome.from))
+        "Check, Update, Audit (report), Pr (security, open), Alert, or Snapshot (submit) dependencies. Update with yes writes every offer; without yes it prints the report and writes nothing. The tool does not prompt.",
+      )(args =>
+        Cli
+          .deps(repo, apiJar, args.action)(using histos.cli.Appearance.plain)
+          .provideSomeLayer[HistosMcp.Env](ZLayer.succeed(Stdio.redirected))
+          .map(Outcome.from)
+      )
       setup <- deps.tool[SetupArgs](
         Names.setupSupplyChain,
         "Preview or write the supply-chain policy; fix applies it, from is zipx or a relative directory, and yes confirms the import.",
