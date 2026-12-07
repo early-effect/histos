@@ -453,7 +453,7 @@ object BspMetalsSpec extends HistosSpec:
                   testItem.map(_.jvmOptions.isEmpty) == Right(true),
                   testItem.map(_.classpath).map(startsWith(testClasses)) == Right(true),
                   extra.forall(key => variables.get(key) == runtimes.env.get(key)),
-                  !directory.contains(".histos"),
+                  directory == repo.toAbsolutePath.normalize.toString,
                   !directory.startsWith("file:"),
                   parsed[Rpc.CompileResult](compiled).map(_.statusCode) == Right(1),
                   parsed[Rpc.CompileResult](repeated).map(_.statusCode) == Right(1),

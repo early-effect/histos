@@ -4,7 +4,7 @@ import heddle.client.Client
 import heddle.http.{Body, Method}
 import heddle.http.header.Headers
 
-import zio.{IO, ZIO}
+import zio.{durationInt, IO, ZIO}
 
 /** One HTTP exchange. Tests supply a [[Net]] that never opens a socket. */
 final case class Exchange(method: String, url: String, body: String)
@@ -32,10 +32,12 @@ object Net:
       val verb    = Method.parse(method).getOrElse(Method.GET)
       val heading = headers.foldLeft(Headers.empty)((acc, pair) => acc.add(pair._1, pair._2))
       val payload = if body.isEmpty then Body.empty else Body.text(body)
+      val config  = Client.Config.default.copy(connectTimeout = 5.seconds, idleTimeout = 8.seconds)
       Client
-        .request(verb, url, heading, payload)
+        .request(verb, url, heading, payload, config)
         .map(response => Reply(response.status.code, response.body.text.getOrElse("")))
         .mapError(error => SupplyFault.Lookup(error.message))
+        .timeoutFail(SupplyFault.Lookup("timed out"))(8.seconds)
 end Net
 
 /** Pull quoted JSON strings and integers out of a document. The engine does not depend on a JSON library. */

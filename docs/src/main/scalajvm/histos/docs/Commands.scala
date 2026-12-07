@@ -390,6 +390,11 @@ An action line names the action, `fromTag -> toTag`, the published day, and the 
 eight characters of the new sha. A write stores the full sha. A listed action major is
 not written.
 
+Library rows are one Central query for the newest release of every root. When that
+newest release is held, that artifact gets a second query, so an older release the policy
+allows can still be offered. An action pin is the tag list and the release list, read
+together, not a commit request for every tag.
+
 A dropped connection, or a 408, 429, or 5xx, is retried three times, waiting 200ms, then
 400ms, then 800ms. The row is unread only after those attempts. Any other status,
 including a 404, is unread on the first answer. One unread coordinate does not drop the

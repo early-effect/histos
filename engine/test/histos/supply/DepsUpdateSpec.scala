@@ -123,6 +123,92 @@ object DepsUpdateSpec extends HistosSpec:
         exhausted.text.contains("com.example:foo 1.0.0 unread answered 503"),
       )
     },
+    test("the maven index is the host that answers HTTP/1.1, newest version first") {
+      val url   = Plan.mavenUrl("dev.zio", "zio_3")
+      val batch = Plan.indexUrl(List("dev.zio" -> "zio_3", "dev.zio" -> "zio-json_3"))
+      assertTrue(
+        url.startsWith("https://central.sonatype.com/solrsearch/select?"),
+        url.contains("sort=v+desc"),
+        !url.contains("search.maven.org"),
+        batch.startsWith("https://central.sonatype.com/solrsearch/select?"),
+        batch.contains("OR"),
+        !batch.contains("sort=v"),
+        !batch.contains("search.maven.org"),
+      )
+    },
+    test("one index query names every root") {
+      val lock  = """
+        cell core 3.10.1 jvm
+        direct dev.zio zio 2.1.27 binary
+        direct dev.zio zio-json 1.1.2 binary
+        artifact dev.zio zio_3 2.1.27 aaa central
+        artifact dev.zio zio-json_3 1.1.2 bbb central
+      """
+      val graph = "dep\"dev.zio::zio:2.1.27\"\ndep\"dev.zio::zio-json:1.1.2\"\n"
+      val index = """{"response":{"docs":[
+        {"g":"dev.zio","a":"zio_3","latestVersion":"2.1.27","timestamp":1791896414000},
+        {"g":"dev.zio","a":"zio-json_3","latestVersion":"1.1.3","timestamp":1793491200000}
+      ]}}"""
+      for
+        seen     <- Ref.make(List.empty[String])
+        proposal <- Plan.propose(lock, graph, Map.empty, SupplyChain(), today, false, routed(seen, index, ""))
+        urls     <- seen.get
+      yield assertTrue(
+        urls.length == 1,
+        urls.forall(url => !url.contains("sort=v+desc")),
+        proposal.text.contains("dev.zio:zio 2.1.27 current"),
+        proposal.text.contains("dev.zio:zio-json 1.1.2 -> 1.1.3 published 2026-11-01"),
+      )
+    },
+    test("a held newest release reads that artifact's versions") {
+      val lock    = """
+        cell core 3.10.1 jvm
+        direct com.example foo 1.0.0 java
+        artifact com.example foo 1.0.0 eee central
+      """
+      val graph   = "dep\"com.example:foo:1.0.0\""
+      val index   = """{"response":{"docs":[
+        {"g":"com.example","a":"foo","latestVersion":"1.2.0-RC1","timestamp":1796601600000}
+      ]}}"""
+      val history = """{"response":{"docs":[
+        {"v":"1.2.0-RC1","timestamp":1796601600000},
+        {"v":"1.1.0","timestamp":1793491200000}
+      ]}}"""
+      for
+        seen     <- Ref.make(List.empty[String])
+        proposal <- Plan.propose(lock, graph, Map.empty, SupplyChain(), today, false, routed(seen, index, history))
+        urls     <- seen.get
+      yield assertTrue(
+        urls.length == 2,
+        urls.exists(_.contains("sort=v+desc")),
+        proposal.text.contains("com.example:foo 1.0.0 -> 1.1.0 published 2026-11-01"),
+      )
+    },
+    test("an action update reads the tag list and the release list") {
+      val sha      = "a" * 40
+      val next     = "b" * 40
+      val tagsBody =
+        s"""[{"name":"v7.2.0","commit":{"sha":"$next"}},{"name":"v7.1.0","commit":{"sha":"$sha"}}]"""
+      val releasesBody =
+        """[{"tag_name":"v7.2.0","published_at":"2026-12-01T00:00:00Z"},{"tag_name":"v7.1.0","published_at":"2026-11-01T00:00:00Z"}]"""
+      for
+        seen     <- Ref.make(List.empty[String])
+        proposal <- Plan.propose(
+          "",
+          "",
+          Map("actions/setup-node" -> (sha, "v7.1.0")),
+          SupplyChain(),
+          today,
+          false,
+          answering(seen, tagsBody, releasesBody),
+        )
+        urls <- seen.get
+      yield assertTrue(
+        proposal.text.contains("actions/setup-node v7.1.0 -> v7.2.0 published 2026-12-01"),
+        urls.length == 2,
+        urls.forall(url => !url.contains("/commits/")),
+      )
+    },
   )
 
   private def acceptJson(offer: Offer): ZIO[Any, Nothing, Boolean] =
@@ -184,7 +270,37 @@ object DepsUpdateSpec extends HistosSpec:
           .updateAndGet(_ + 1)
           .flatMap: n =>
             if n <= failFirst then ZIO.fail(SupplyFault.Lookup("reset"))
-            else ZIO.succeed(Reply(status, ""))
+            else ZIO.succeed(Reply(status, if status == 200 then fooCurrent else ""))
+
+  private def answering(seen: Ref[List[String]], tagsBody: String, releasesBody: String): Net =
+    new Net:
+      def send(
+          method: String,
+          url: String,
+          request: String,
+          headers: List[(String, String)],
+      ): IO[SupplyFault, Reply] =
+        seen.update(_ :+ url) *>
+          ZIO.succeed:
+            if url.contains("/tags?") then Reply(200, tagsBody)
+            else if url.contains("/releases?") then Reply(200, releasesBody)
+            else Reply(500, "")
+
+  private val fooCurrent =
+    """{"response":{"docs":[{"g":"com.example","a":"foo","latestVersion":"1.0.0","timestamp":1700000000000}]}}"""
+
+  private def routed(seen: Ref[List[String]], index: String, history: String): Net =
+    new Net:
+      def send(
+          method: String,
+          url: String,
+          request: String,
+          headers: List[(String, String)],
+      ): IO[SupplyFault, Reply] =
+        seen.update(_ :+ url) *>
+          ZIO.succeed:
+            if url.contains("sort=v+desc") then Reply(200, history)
+            else Reply(200, index)
 
   private def statuses(calls: Ref[Int], codes: List[Int]): Net =
     new Net:
@@ -197,7 +313,8 @@ object DepsUpdateSpec extends HistosSpec:
         calls
           .updateAndGet(_ + 1)
           .flatMap: n =>
-            ZIO.succeed(Reply(codes.lift(n - 1).getOrElse(500), ""))
+            val code = codes.lift(n - 1).getOrElse(500)
+            ZIO.succeed(Reply(code, if code == 200 then fooCurrent else ""))
 
   private def lockOf(row: IndexedDirect): LockedDependency =
     LockedDependency(row.coordinate, row.version, row.purl, true, row.testOnly, row.cell)

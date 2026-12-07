@@ -86,9 +86,21 @@ object Plan:
   def roots(lock: String, graph: String): List[IndexedDirect] =
     directs(lock).filter(row => literal(graph, row))
 
+  /** Recent versions of one artifact, newest first. `search.maven.org` accepts the HTTP/1.1 handshake `Client.request`
+    * sends and then writes no bytes. Central answers, and `sort=v+desc` is the newest page: the unsorted page is old
+    * versions. The batch query does not return this list.
+    */
   def mavenUrl(group: String, artifact: String): String =
     val query = URLEncoder.encode(s"""g:"$group" AND a:"$artifact"""", StandardCharsets.UTF_8)
-    s"https://search.maven.org/solrsearch/select?q=$query&rows=50&wt=json&core=gav"
+    s"https://central.sonatype.com/solrsearch/select?q=$query&rows=50&wt=json&core=gav&sort=v+desc"
+
+  /** One query for the newest release of each artifact. An `OR` of these clauses returns `latestVersion`, not the
+    * version list `mavenUrl` returns.
+    */
+  def indexUrl(modules: List[(String, String)]): String =
+    val clauses = modules.map((group, artifact) => s"""(g:"$group" AND a:"$artifact")""").mkString(" OR ")
+    val query   = URLEncoder.encode(clauses, StandardCharsets.UTF_8)
+    s"https://central.sonatype.com/solrsearch/select?q=$query&rows=${modules.length}&wt=json"
 
   def releases(coordinate: Coordinate, body: String, security: Map[String, AdvisoryId]): List[Release] =
     Scan
@@ -112,12 +124,19 @@ object Plan:
         semver(name) && sha.length == 40
 
   def commitDay(body: String): Option[Date] =
+    Scan.strings(body, "date").headOption.flatMap(dayOf)
+
+  /** Release days keyed by tag. One releases document, not a commit request per tag. */
+  def releaseDays(body: String): Map[String, Date] =
     Scan
-      .strings(body, "date")
-      .headOption
-      .flatMap: raw =>
-        val day = raw.take(10)
-        if day.length == 10 && day.charAt(4) == '-' && day.charAt(7) == '-' then Some(Date.trusted(day)) else None
+      .strings(body, "tag_name")
+      .zip(Scan.strings(body, "published_at"))
+      .flatMap((tag, raw) => dayOf(raw).map(tag -> _))
+      .toMap
+
+  private def dayOf(raw: String): Option[Date] =
+    val day = raw.take(10)
+    if day.length == 10 && day.charAt(4) == '-' && day.charAt(7) == '-' then Some(Date.trusted(day)) else None
 
   /** Fixed versions named by an OSV batch body, keyed by the purl they follow. */
   def fixedByPurl(body: String): Map[String, List[(String, String)]] =
@@ -140,11 +159,8 @@ object Plan:
     for
       _ <- ZIO.fromEither(Bump.guard(found.map(locked)))
       rows = found.distinctBy(_.coordinate.value)
-      fetched <- ZIO.foreach(rows)(row => fetchMaven(row, security, net))
-      actions <- ZIO.foreach(catalog.toList) { (name, pin) =>
-        fetchAction(name, pin, policy, today, net)
-      }
-    yield present(rows.zip(fetched), actions, policy, today, security)
+      both <- lookups(rows, policy, today, security, net).zipPar(actionLookups(catalog, policy, today, net))
+    yield present(rows.zip(both._1), both._2, policy, today, security)
 
   /** The plain report. A terminal paints [[show]] from the same lines. */
   def textOf(lines: List[ReportLine]): String =
@@ -446,30 +462,35 @@ object Plan:
     val (sha, tag) = pin
     val owner      = name.split("/").take(2).mkString("/")
     val tagsUrl    = s"https://api.github.com/repos/$owner/tags?per_page=30"
-    get(net, tagsUrl).foldZIO(
-      fault => ZIO.succeed(ActionOutcome.Unread(name, fault.message)),
-      listed =>
-        if listed.status != 200 then ZIO.succeed(ActionOutcome.Unread(name, s"answered ${listed.status}"))
-        else
-          ZIO
-            .foreach(tags(listed.body)) { (tagName, tagSha) =>
-              datedTag(owner, tagName, tagSha, net).orElseSucceed(None)
-            }
-            .map: dated =>
-              chooseAction(name, tag, sha, dated.flatten, policy, today)
-                .filter(change => CommitSha.from(change.sha).isRight) match
-                case Some(change) => ActionOutcome.Moved(change)
-                case None         => ActionOutcome.Still,
-    )
+    val daysUrl    = s"https://api.github.com/repos/$owner/releases?per_page=30"
+    get(net, tagsUrl)
+      .zipPar(get(net, daysUrl))
+      .foldZIO(
+        fault => ZIO.succeed(ActionOutcome.Unread(name, fault.message)),
+        (listed, released) =>
+          if listed.status != 200 then ZIO.succeed(ActionOutcome.Unread(name, s"answered ${listed.status}"))
+          else if released.status != 200 && released.status != 404 then
+            ZIO.succeed(ActionOutcome.Unread(name, s"answered ${released.status}"))
+          else
+            val days  = if released.status == 200 then releaseDays(released.body) else Map.empty
+            val dated = tags(listed.body).flatMap: (tagName, tagSha) =>
+              CommitSha.from(tagSha).toOption.flatMap(commit => days.get(tagName).map(Dated(tagName, commit, _)))
+            ZIO.succeed(chosen(name, tag, sha, dated, policy, today)),
+      )
 
   private final case class Dated(tag: String, sha: CommitSha, published: Date)
 
-  private def datedTag(owner: String, tag: String, sha: String, net: Net): IO[SupplyFault, Option[Dated]] =
-    CommitSha.from(sha) match
-      case Left(_)       => ZIO.succeed(None)
-      case Right(commit) =>
-        get(net, s"https://api.github.com/repos/$owner/commits/$sha").map: reply =>
-          commitDay(reply.body).map(day => Dated(tag, commit, day))
+  private def chosen(
+      name: String,
+      tag: String,
+      sha: String,
+      dated: List[Dated],
+      policy: SupplyChain,
+      today: Date,
+  ): ActionOutcome =
+    chooseAction(name, tag, sha, dated, policy, today).filter(change => CommitSha.from(change.sha).isRight) match
+      case Some(change) => ActionOutcome.Moved(change)
+      case None         => ActionOutcome.Still
 
   private def chooseAction(
       name: String,
@@ -511,6 +532,130 @@ object Plan:
   /** Three more tries after the first. The waits are 200ms, 400ms, then 800ms. */
   private val lookupRetry =
     Schedule.exponential(200.millis) && Schedule.recurs(3)
+
+  private val lookupParallelism = 8
+
+  /** How many artifacts one index query names. Past this, the query string gets long and the page can drop a row. */
+  private val indexPage = 25
+
+  private def lookups(
+      rows: List[IndexedDirect],
+      policy: SupplyChain,
+      today: Date,
+      security: Boolean,
+      net: Net,
+  ): UIO[List[Fetched]] =
+    if security then ZIO.foreachPar(rows)(row => fetchMaven(row, security, net)).withParallelism(lookupParallelism)
+    else fetchIndexed(rows, policy, today, net)
+
+  /** One page names the newest release of every root. A newest release the policy will not take is the only row that
+    * then reads its version list, so an older allowed release is still offered.
+    */
+  private def fetchIndexed(
+      rows: List[IndexedDirect],
+      policy: SupplyChain,
+      today: Date,
+      net: Net,
+  ): UIO[List[Fetched]] =
+    val live = rows.filterNot(row => row.version.endsWith("-SNAPSHOT"))
+    if live.isEmpty then ZIO.succeed(rows.map(_ => Fetched.Ready(Nil)))
+    else
+      ZIO
+        .foreachPar(live.grouped(indexPage).toList)(chunk => fetchChunk(chunk, policy, today, net))
+        .withParallelism(lookupParallelism)
+        .map(_.flatten)
+        .map: fetched =>
+          val byModule = live.zip(fetched).map((row, item) => moduleKey(row) -> item).toMap
+          rows.map: row =>
+            if row.version.endsWith("-SNAPSHOT") then Fetched.Ready(Nil)
+            else byModule.getOrElse(moduleKey(row), Fetched.Unread("not in the index"))
+
+  private def fetchChunk(
+      rows: List[IndexedDirect],
+      policy: SupplyChain,
+      today: Date,
+      net: Net,
+  ): UIO[List[Fetched]] =
+    val modules = rows.map(row => (groupOf(row), row.module))
+    get(net, indexUrl(modules)).foldZIO(
+      fault => ZIO.succeed(rows.map(_ => Fetched.Unread(fault.message))),
+      reply =>
+        if reply.status != 200 then ZIO.succeed(rows.map(_ => Fetched.Unread(s"answered ${reply.status}")))
+        else
+          val found = latests(reply.body)
+          ZIO
+            .foreachPar(rows)(row => fromLatest(row, found.get(moduleKey(row)), policy, today, net))
+            .withParallelism(lookupParallelism),
+    )
+
+  private def fromLatest(
+      row: IndexedDirect,
+      latest: Option[Latest],
+      policy: SupplyChain,
+      today: Date,
+      net: Net,
+  ): UIO[Fetched] =
+    latest match
+      case None        => ZIO.succeed(Fetched.Unread("not in the index"))
+      case Some(found) =>
+        val one  = List(releaseOf(row, found))
+        val held = Bump.regard(locked(row), one, policy.updates.versions, today, false, policy.transitive) match
+          case LibraryStatus.Held(_, _, _, _) => true
+          case _                              => false
+        if !held then ZIO.succeed(Fetched.Ready(one))
+        else
+          get(net, mavenUrl(groupOf(row), row.module)).foldZIO(
+            _ => ZIO.succeed(Fetched.Ready(one)),
+            reply =>
+              if reply.status != 200 then ZIO.succeed(Fetched.Ready(one))
+              else
+                val parsed = releases(row.coordinate, reply.body, Map.empty)
+                ZIO.succeed(Fetched.Ready(if parsed.isEmpty then one else parsed)),
+          )
+
+  private def groupOf(row: IndexedDirect): String =
+    row.coordinate.value.takeWhile(_ != ':')
+
+  private def moduleKey(row: IndexedDirect): String =
+    s"${groupOf(row)}:${row.module}"
+
+  private final case class Latest(version: String, published: Date)
+
+  /** Newest release of each `group:artifact` the batch page named. */
+  private def latests(body: String): Map[String, Latest] =
+    val groups   = Scan.strings(body, "g")
+    val arts     = Scan.strings(body, "a")
+    val versions = Scan.strings(body, "latestVersion")
+    val stamps   = Scan.longs(body, "timestamp")
+    groups
+      .zip(arts)
+      .zip(versions)
+      .zip(stamps)
+      .map { case (((group, artifact), version), stamp) =>
+        val day = Instant.ofEpochMilli(stamp).atZone(ZoneOffset.UTC).toLocalDate.toString
+        s"$group:$artifact" -> Latest(version, Date.trusted(day))
+      }
+      .toMap
+
+  private def releaseOf(row: IndexedDirect, latest: Latest): Release =
+    Release(
+      row.coordinate,
+      latest.version,
+      latest.published,
+      None,
+      latest.version.exists(char => char == '-' || char == '+'),
+    )
+
+  private def actionLookups(
+      catalog: Map[String, (String, String)],
+      policy: SupplyChain,
+      today: Date,
+      net: Net,
+  ): UIO[List[ActionOutcome]] =
+    ZIO
+      .foreachPar(catalog.toList): (name, pin) =>
+        fetchAction(name, pin, policy, today, net)
+      .withParallelism(lookupParallelism)
 
   private def get(
       net: Net,

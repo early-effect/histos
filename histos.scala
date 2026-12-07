@@ -17,7 +17,7 @@ object build extends HistosBuild:
       .nativeVersion(nativeNightly)
       .testDependencies(zioTest, zioTestSbt)
     val zioStreams = zio.module("zio-streams")
-    val zioJson    = dep"dev.zio::zio-json:1.1.1"
+    val zioJson    = dep"dev.zio::zio-json:1.1.3"
     val api        = module("api", Jvm, Native)(scala3)
       .clang(ClangMajor(21))
       .nativeVersion(nativeNightly)
@@ -36,7 +36,7 @@ object build extends HistosBuild:
       .libraryDependencies(zio, zioJson)
       .testDependencies(zioTest, zioTestSbt)
       .testDependsOn(suite)
-    val heddle    = dep"rocks.earlyeffect::heddle:0.15.0"
+    val heddle    = dep"rocks.earlyeffect::heddle:0.15.2"
     val heddleMcp = heddle.module("heddle-mcp")
     val central   = module("central", Jvm)(scala3)
       .dependsOn(api, wire)
@@ -47,18 +47,18 @@ object build extends HistosBuild:
     val scaladoc        = scalaCompiler.module("scaladoc")
     val asm             = dep"org.ow2.asm:asm:9.11.1"
     val asmTree         = asm.module("asm-tree")
-    val grpc            = dep"io.grpc:grpc-api:1.85.1"
+    val grpc            = dep"io.grpc:grpc-api:1.86.0"
     val grpcNetty       = grpc.module("grpc-netty-shaded")
     val grpcStub        = grpc.module("grpc-stub")
-    val jacksonCore     = dep"com.fasterxml.jackson.core:jackson-core:2.22.4"
+    val jacksonCore     = dep"com.fasterxml.jackson.core:jackson-core:2.23.0"
     val jacksonDatabind = jacksonCore.module("jackson-databind")
-    val jackson3        = dep"tools.jackson.core:jackson-core:3.2.4"
+    val jackson3        = dep"tools.jackson.core:jackson-core:3.3.0"
     val jackson3Bind    = jackson3.module("jackson-databind")
     val splice          = module("splice", Jvm)(scala3)
       .dependsOn(wire)
       .libraryDependencies(
         zio,
-        dep"io.get-coursier::coursier-cache:2.1.26",
+        dep"io.get-coursier::coursier-cache:2.1.27",
         dep"org.apache.commons:commons-compress:1.28.0",
         dep"com.google.javascript:closure-compiler:v20260726",
         dep"org.scala-js::scalajs-ir:1.23.0",
@@ -67,9 +67,9 @@ object build extends HistosBuild:
       .testDependencies(
         zioTest,
         zioTestSbt,
-        dep"org.graalvm.polyglot:polyglot:25.2.4",
-        dep"org.graalvm.js:js-language:25.2.4",
-        dep"org.graalvm.truffle:truffle-runtime:25.2.4",
+        dep"org.graalvm.polyglot:polyglot:25.6.5.1",
+        dep"org.graalvm.js:js-language:25.6.5.1",
+        dep"org.graalvm.truffle:truffle-runtime:25.6.5.1",
       )
       .testDependsOn(suite)
     val engine = module("engine", Jvm)(scala3)
@@ -84,26 +84,26 @@ object build extends HistosBuild:
         dep"org.scala-js::scalajs-sbt-test-adapter:1.23.0",
         dep"org.scala-js::scalajs-env-nodejs:1.7.0",
         dep"rocks.earlyeffect::chekhov-jsenv:0.1.3",
-        dep"org.scala-sbt::zinc:2.0.5",
+        dep"org.scala-sbt::zinc:2.1.1",
         dep"org.scala-sbt::sbinary:0.6.0",
         dep"org.scala-lang.modules::scala-parser-combinators:2.5.0",
-        dep"io.get-coursier::coursier:2.1.26",
+        dep"io.get-coursier::coursier:2.1.27",
         asm,
         asmTree,
-        dep"org.bouncycastle:bcpg-jdk18on:1.86",
+        dep"org.bouncycastle:bcpg-jdk18on:1.87",
         dep"org.scalameta:scalafmt-interfaces:3.11.5",
         grpc,
         grpcNetty,
-        dep"com.fasterxml.jackson.core:jackson-annotations:2.22",
+        dep"com.fasterxml.jackson.core:jackson-annotations:2.23",
         jacksonCore,
         jacksonDatabind,
-        dep"com.fasterxml.jackson.datatype:jackson-datatype-jsr310:2.22.4",
+        dep"com.fasterxml.jackson.datatype:jackson-datatype-jsr310:2.23.0",
         jackson3,
         jackson3Bind,
-        dep"tools.jackson.dataformat:jackson-dataformat-yaml:3.2.4",
+        dep"tools.jackson.dataformat:jackson-dataformat-yaml:3.3.0",
         dep"org.jsoup:jsoup:1.24.1",
         dep"com.google.guava:guava:33.8.0-jre",
-        dep"com.typesafe::mima-core:1.1.5",
+        dep"com.typesafe::mima-core:1.2.1",
       )
       .testDependencies(
         zioTest,
@@ -129,8 +129,8 @@ object build extends HistosBuild:
       .libraryDependencies(
         zio,
         heddleMcp,
-        dep"dev.zio::zio-cli:0.8.2",
-        dep"dev.zio::zio-process:0.8.1",
+        dep"dev.zio::zio-cli:0.8.3",
+        dep"dev.zio::zio-process:0.8.2",
       )
       .testDependencies(
         zioTest,
@@ -142,7 +142,7 @@ object build extends HistosBuild:
       .testDependsOn(suite)
     val library =
       ship
-        .next(0, 11, 0)(histos, api, wire, splice, central, engine)
+        .next(0, 11, 1)(histos, api, wire, splice, central, engine)
         .toolchain(launcher = histos, client = client)
     val docs = module("docs", Jvm, Js)(scala3)
       .dependsOn(Jvm)(api, histos)
