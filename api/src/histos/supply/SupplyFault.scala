@@ -15,6 +15,9 @@ enum SupplyFault:
   case IgnoreTooLong(id: AdvisoryId, max: Days)
   case IgnoresDisallowed(ids: List[AdvisoryId])
   case ServiceDown(source: SourceName, strategy: OutageStrategy)
+
+  /** One lookup failed. The detail is the transport or status, and the rest of the report still prints. */
+  case Lookup(detail: String)
   case IdentityMissing
   case HumanCommitsOnBranch(branch: BranchName, shas: List[CommitSha])
   case HeadMoved(branch: BranchName, expected: CommitSha)
@@ -41,6 +44,8 @@ enum SupplyFault:
       s"ignores are not allowed: ${ids.map(_.value).mkString(", ")}"
     case ServiceDown(source, _) =>
       s"${source.value} is down"
+    case Lookup(detail) =>
+      detail
     case IdentityMissing =>
       "Identity.FirstDeveloper needs one developer on the organization"
     case HumanCommitsOnBranch(branch, shas) =>

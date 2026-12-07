@@ -673,7 +673,7 @@ object Cli:
       repo: Path,
       apiJar: Path,
       action: DepsAction,
-  ): URIO[Loader & Scope & ContentStore & Resolve, Completed] =
+  )(using Appearance): URIO[Loader & Scope & ContentStore & Resolve & Stdio, Completed] =
     ZIO
       .serviceWithZIO[Loader](_.load(repo, apiJar))
       .either
@@ -686,7 +686,7 @@ object Cli:
       repo: Path,
       graph: histos.ProjectGraph,
       action: DepsAction,
-  ): URIO[Scope & Resolve, Completed] =
+  )(using appearance: Appearance): URIO[Scope & Resolve & Stdio, Completed] =
     val policy     = graph.supply
     val resolution = graph.resolution
     val net        = histos.supply.Net.live
@@ -699,11 +699,13 @@ object Cli:
             if present then ZIO.unit
             else Resolve.remember(repo, graph, histos.resolve.BuildResolvers(graph.resolvers))
           }
+    val theme  = graph.theme.orElse(histos.theme.Theme.standard)
     val effect = action match
       case DepsAction.Check =>
-        histos.supply.DepsSurface.check(repo, resolution, policy, net)
+        histos.supply.DepsSurface.check(repo, resolution, policy, net, theme, appearance)
       case DepsAction.Update(yes, security) =>
-        histos.supply.DepsSurface.update(repo, resolution, policy, net, yes, security)
+        updateChoice(yes, theme, appearance).flatMap: choice =>
+          histos.supply.DepsSurface.update(repo, resolution, policy, net, security, theme, appearance, choice)
       case DepsAction.Audit(report) =>
         histos.supply.DepsSurface.audit(repo, resolution, report, net)
       case DepsAction.Pr(security, open) =>
@@ -716,7 +718,7 @@ object Cli:
       case Left(error) =>
         ZIO.succeed(Completed(CliExit.Failed, "", error.message, Playback.Held))
       case Right(_) =>
-        effect.provide(histos.supply.GitRead.live).map { result =>
+        effect.provideSomeLayer[Stdio](histos.supply.GitRead.live).map { result =>
           val exit =
             if result.code == 0 then CliExit.Success
             else if result.code == 2 then CliExit.Usage
@@ -724,6 +726,25 @@ object Cli:
           Completed(exit, result.text, "", Playback.Held)
         }
     }
+
+  /** `--yes` writes every offer. A terminal asks. A pipe prints the report and writes nothing. */
+  private def updateChoice(
+      yes: Boolean,
+      theme: histos.theme.Theme,
+      appearance: Appearance,
+  ): URIO[Stdio, histos.supply.UpdateChoice] =
+    if yes then ZIO.succeed(histos.supply.UpdateChoice.ApplyAll)
+    else
+      ZIO.serviceWith[Stdio]: stdio =>
+        if stdio.prompts then histos.supply.UpdateChoice.Ask(prompt(theme, appearance))
+        else histos.supply.UpdateChoice.DeclineAll
+
+  private def prompt(theme: histos.theme.Theme, appearance: Appearance)(offer: histos.supply.Offer): UIO[Boolean] =
+    val text = Paint.paint(offer.painted, theme, appearance)
+    (zio.Console.print(s"$text ? [y/N] ") *> zio.Console.readLine)
+      .map(line => line.trim.equalsIgnoreCase("y") || line.trim.equalsIgnoreCase("yes"))
+      .orElseSucceed(false)
+      .withConsole(zio.Console.ConsoleLive)
 
   /** The surface reads the build and the zipx files and writes the build on the calling thread. */
   private[histos] def setup(

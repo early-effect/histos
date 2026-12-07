@@ -1,12 +1,9 @@
 package histos.central
 
+import heddle.client.Client
+
 import histos.Organization
 import histos.version.ShipNumber
-
-import java.net.URI
-import java.net.http.{HttpClient, HttpRequest, HttpResponse}
-import java.nio.charset.StandardCharsets
-import java.time.Duration as JavaDuration
 
 import zio.{durationInt, IO, ZIO, ZLayer}
 
@@ -37,12 +34,7 @@ object ReleaseFeed:
 
   /** Reads Maven Central. A slow answer is unreachable well inside a doctor check's limit. */
   val live: ZLayer[Any, Nothing, ReleaseFeed] =
-    ZLayer.scoped:
-      ZIO
-        .acquireRelease(
-          ZIO.succeed(HttpClient.newBuilder().connectTimeout(JavaDuration.ofSeconds(2)).build())
-        )(client => ZIO.succeed(client.close()))
-        .map(Live(_))
+    ZLayer.succeed(Live())
 
   def newest(xml: String): Option[ShipNumber] =
     Version
@@ -52,18 +44,17 @@ object ReleaseFeed:
 
   private val Version = "<version>([^<]+)</version>".r
 
-  private final class Live(client: HttpClient) extends ReleaseFeed:
+  private final class Live extends ReleaseFeed:
     def newest(module: MavenModule): IO[FeedError, Option[ShipNumber]] =
-      val url = module.metadata
-      ZIO
-        .attemptBlockingInterrupt:
-          val request = HttpRequest.newBuilder(URI.create(url)).timeout(JavaDuration.ofSeconds(3)).GET().build()
-          client.send(request, HttpResponse.BodyHandlers.ofString(StandardCharsets.UTF_8))
-        .orElseFail(FeedError.Unreachable(url))
+      val url    = module.metadata
+      val config = Client.Config.default.copy(connectTimeout = 2.seconds)
+      Client
+        .get(url, config)
+        .mapError(_ => FeedError.Unreachable(url))
         .timeoutFail(FeedError.Unreachable(url))(5.seconds)
         .flatMap: response =>
-          response.statusCode() match
-            case 200  => ZIO.succeed(ReleaseFeed.newest(response.body()))
+          response.status.code match
+            case 200  => ZIO.succeed(ReleaseFeed.newest(response.body.text.getOrElse("")))
             case 404  => ZIO.none
             case code => ZIO.fail(FeedError.Status(url, code))
 end ReleaseFeed

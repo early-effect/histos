@@ -372,11 +372,49 @@ chooses how far the command is allowed to move the lock.
     ),
     section("deps")(
       md"""
-`histos deps check` reports available updates. `deps update` applies them. `--yes` does
-not ask, and `--security` limits the set to security updates. `deps audit` reports known
-problems, and `--report` writes the report. `deps pr` opens an update as a branch.
-`--open` opens the pull request. `deps alert` prints the alerts. `deps snapshot` works
-with snapshot dependencies, and `--submit` sends the result.
+`histos deps check` and `histos deps update` print one line per root `dep"..."` literal
+in `histos.scala`, and one line per action pin that moved or whose lookup failed. A
+`.module` member is not its own line. An action pin that did not move is omitted.
+
+A library line names the coordinate, the version in the build, and one status:
+
+- `current`, when nothing newer is selected
+- an update, `from -> to`, and the day that release was published
+- `major`, shown and not written while majors are list-only, which is the default
+- `held cooldown` or `held pre-release`, when a newer release exists and policy skipped
+  it. The default cooldown is three days, and the default is to skip a pre-release
+- `snapshot`, when the pin ends in `-SNAPSHOT`. That pin is not offered
+- `unread`, when the lookup is still failing, followed by the transport or status detail
+
+An action line names the action, `fromTag -> toTag`, the published day, and the first
+eight characters of the new sha. A write stores the full sha. A listed action major is
+not written.
+
+A dropped connection, or a 408, 429, or 5xx, is retried three times, waiting 200ms, then
+400ms, then 800ms. The row is unread only after those attempts. Any other status,
+including a 404, is unread on the first answer. One unread coordinate does not drop the
+other rows. Two cells that lock one coordinate at different versions fail the command.
+The report does not pick a version.
+
+On a terminal the status word is colored. A pipe, `NO_COLOR`, and `--no-color` stay
+plain. `--color` forces color on a pipe.
+
+`deps update` then asks once per offered update, repeating that line. `y` or `yes`
+accepts it. Any other answer, or no answer, leaves it. Current, held, snapshot, unread,
+and listed majors are not questions. `--yes` writes every offered library bump and every
+non-listed action pin, and does not ask. That is what CI runs. With no terminal and no
+`--yes`, the command prints the report and writes nothing.
+
+`--security` offers only releases that carry an advisory. It skips the cooldown, and it
+will write a major that an ordinary run would only list. A pre-release stays held when
+the policy skips pre-releases.
+
+The command does not run resolve. A locked build that was written still needs
+`histos resolve --update`. A solved build re-resolves on the next compile.
+
+`deps audit` reports known problems, and `--report` writes the report. `deps pr` opens
+an update as a branch. `--open` opens the pull request. `deps alert` prints the alerts.
+`deps snapshot` works with snapshot dependencies, and `--submit` sends the result.
 """
     ),
   )

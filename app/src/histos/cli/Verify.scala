@@ -353,7 +353,7 @@ private[cli] object Verify:
       val audit = Cli.depsLoaded(repo, graph, DepsAction.Audit(false)).tap(emit).tap(alertOnFailure)
       ZIO.foreach((doctor :: lock).map(_.tap(emit)) :+ audit)(identity).map(aggregate)
 
-    private def alertOnFailure(result: Completed): URIO[Scope & Resolve, Unit] =
+    private def alertOnFailure(result: Completed): URIO[Scope & Resolve & Stdio, Unit] =
       ZIO.whenDiscard(result.exit != CliExit.Success):
         ZIO
           .config(Config.string("GITHUB_EVENT_NAME").optional)

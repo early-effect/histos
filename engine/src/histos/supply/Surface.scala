@@ -386,33 +386,64 @@ object DepsSurface:
   end Stop
 
   /** A cooldown counts days to today in UTC on the caller's clock. */
-  def check(repo: Path, resolution: Resolution, policy: SupplyChain, net: Net): UIO[DepsResult] =
-    propose(repo, resolution, policy, net, false).fold(_.result, (proposal, _) => DepsResult(0, proposal.text))
+  def check(
+      repo: Path,
+      resolution: Resolution,
+      policy: SupplyChain,
+      net: Net,
+      theme: Theme,
+      appearance: Appearance,
+  ): UIO[DepsResult] =
+    propose(repo, resolution, policy, net, false).fold(
+      _.result,
+      (proposal, _) => DepsResult(0, Plan.show(proposal, theme, appearance)),
+    )
 
+  /** `choice` decides which offered rows are written. The report is painted either way. */
   def update(
       repo: Path,
       resolution: Resolution,
       policy: SupplyChain,
       net: Net,
-      yes: Boolean,
       security: Boolean,
+      theme: Theme,
+      appearance: Appearance,
+      choice: UpdateChoice,
   ): UIO[DepsResult] =
     propose(repo, resolution, policy, net, security).foldZIO(
       stop => ZIO.succeed(stop.result),
       (proposal, graph) =>
-        if !yes then ZIO.succeed(DepsResult(0, proposal.text))
-        else
-          val wrote =
-            for
-              paths <- Plan.workflowFiles(repo)
-              files <- ZIO.foreach(paths)(path => Workspace.readString(path).map(path -> _))
-              names <- Plan.write(repo, proposal, graph, files)
-            yield names
-          wrote.fold(
-            failure => DepsResult(1, failure.message + "\n"),
-            names => DepsResult(0, proposal.text + names.map(name => s"wrote $name\n").mkString),
-          ),
+        val shown = Plan.show(proposal, theme, appearance)
+        Plan
+          .decide(Plan.offers(proposal), choice)
+          .flatMap: taken =>
+            val skipped = declined(choice, proposal, taken)
+            if taken.isEmpty then ZIO.succeed(DepsResult(0, shown + skipped + "updated nothing\n"))
+            else
+              val kept  = Plan.keep(proposal, taken)
+              val wrote =
+                for
+                  paths <- Plan.workflowFiles(repo)
+                  files <- ZIO.foreach(paths)(path => Workspace.readString(path).map(path -> _))
+                  names <- Plan.write(repo, kept, graph, files)
+                yield names
+              wrote.fold(
+                failure => DepsResult(1, shown + failure.message + "\n"),
+                names =>
+                  val files =
+                    if names.isEmpty then "updated nothing\n"
+                    else names.map(name => s"wrote $name\n").mkString
+                  val next =
+                    if names.nonEmpty && resolution == Resolution.Lock then "next: histos resolve --update\n" else ""
+                  DepsResult(0, shown + skipped + files + next),
+              ),
     )
+
+  private def declined(choice: UpdateChoice, proposal: Proposal, taken: List[Offer]): String =
+    choice match
+      case UpdateChoice.Ask(_) =>
+        Plan.offers(proposal).filterNot(taken.contains).map(offer => s"skipped ${Plan.offerName(offer)}\n").mkString
+      case UpdateChoice.ApplyAll | UpdateChoice.DeclineAll => ""
 
   def audit(repo: Path, resolution: Resolution, report: Boolean, net: Net): UIO[DepsResult] =
     pins(repo, resolution).foldZIO(

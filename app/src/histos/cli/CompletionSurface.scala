@@ -268,7 +268,10 @@ object CompletionSurface:
         Node(
           "update",
           "Update dependencies",
-          flags = List(Flag("--yes", "Apply the update"), Flag("--security", "Security updates")),
+          flags = List(
+            Flag("--yes", "Write every offered update without asking"),
+            Flag("--security", "Advisory fixes only"),
+          ),
         ),
         Node("audit", "Audit dependencies", flags = List(Flag("--report", "Write the report"))),
         Node(

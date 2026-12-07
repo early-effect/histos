@@ -38,7 +38,7 @@ operations are `cachePath`, `cacheList`, `cacheClean`, `cachePromote`, `cacheFor
 | CLI surface | MCP equivalent |
 | --- | --- |
 | `publish check/local/withdraw/snapshots/release/assets/promote/drop` | `publish` with `place`. `base` scopes only check and local, and a scoping failure refuses the publish. Snapshots and release always compare every published JVM member. `automatic` opts into automatic release; promote and drop take `deployment`. CLI credentials and release-session requirements still apply. Withdraw removes the local revisions and toolchain for HEAD. |
-| `deps check/update/audit/pr/alert/snapshot` | `deps` with `operation` (`Check`, `Update`, `Audit`, `Pr`, `Alert`, or `Snapshot`). `yes` applies an update, `security` limits update or PR, `report` writes an audit report, `open` opens a PR, and `submit` submits a snapshot. |
+| `deps check/update/audit/pr/alert/snapshot` | `deps` with `operation` (`Check`, `Update`, `Audit`, `Pr`, `Alert`, or `Snapshot`). The tool does not prompt. `yes` writes every offered update; without it, update prints the report and writes nothing. `security` limits update or PR, `report` writes an audit report, `open` opens a PR, and `submit` submits a snapshot. |
 | `setup supply-chain` | `setupSupplyChain` previews by default; `fix` writes, `from` takes `zipx` or a relative directory, and `yes` confirms the import. |
 | `new`, `init` | `new` takes `name`; both take `bare` and `branch`. Calls are non-interactive and default to a full scaffold. `init` can import from `sbt` or `zipx`. |
 | `coverage`, `affected --base`, `bump`, `--explain` | `coverage` accepts JVM projects, Scala versions, floors, and exclude regexes; `affected` takes `base`; `bump` takes `part` and `ships`; `explain` takes a check `id`. These and the project and supply-chain tools return `code`, `out`, and `err`. |
@@ -74,6 +74,8 @@ output; fix the error and retry `workflow`. Review and commit the changed files 
 `security: true` returns `SecurityUnavailable` and leaves both pins equal. The launcher
 has no security-advisory release channel or `--security` flag. Project dependency security
 updates are a separate operation: `deps` with `{"operation": "Update", "security": true}`.
+That call prints the report. Add `"yes": true` to write the offered rows. The tool does
+not prompt.
 """
     ),
     section("Intentional CLI-only forms")(
