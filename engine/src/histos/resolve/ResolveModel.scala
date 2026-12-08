@@ -2,7 +2,7 @@ package histos.resolve
 
 import histos.jdk.Sha256
 import histos.workspace.{IoFailure, Workspace}
-import histos.plugin.{LinkStrategy, PluginCoordinate, PluginLoadError}
+import histos.plugin.{LinkStrategy, PluginCoordinate, PluginLoadError, ScalaReleaseDep}
 import histos.{Aggregate, Dep, DepKind, Module, Platform, ProjectGraph, ProjectName, ScalaVersion}
 
 import java.nio.file.{AtomicMoveNotSupportedException, Files, Path, StandardCopyOption}
@@ -16,6 +16,7 @@ final case class ResolveCell(
     platform: Platform,
     repositories: Repositories,
     scope: ClasspathScope = ClasspathScope.Compile,
+    scalaRelease: List[ScalaReleaseDep] = Nil,
 )
 
 final case class ResolvedArtifact(
