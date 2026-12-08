@@ -2,6 +2,7 @@ package histos.resolve
 
 import histos.jdk.{Sha256, Sha256Digest}
 import histos.workspace.{IoFailure, IoFault}
+import histos.plugin.ScalaReleaseDep
 import histos.{Dep, Platform, ScalaVersion}
 
 import java.nio.file.{Files, Path}
@@ -43,6 +44,7 @@ private[resolve] final class CoursierResolve(
           cell.scalaVersion,
           cell.platform,
           cell.repositories,
+          cell.scalaRelease,
         )
     }
 
@@ -51,7 +53,7 @@ private[resolve] final class CoursierResolve(
       repositories: Repositories,
   ): IO[ResolveError, Classpath] =
     if Resolve.ranged(dependency) then ZIO.fail(ResolveError.Range(dependency))
-    else Resolve.pluginScala.flatMap(version => solve(List(dependency), version, Platform.Jvm, repositories))
+    else Resolve.pluginScala.flatMap(version => solve(List(dependency), version, Platform.Jvm, repositories, Nil))
 
   override def resolveTool(request: ToolRequest): IO[ResolveError, Classpath] =
     val dependencies = request.roots.map(root =>
@@ -200,6 +202,7 @@ private[resolve] final class CoursierResolve(
       version: ScalaVersion,
       platform: Platform,
       repositories: Repositories,
+      scalaRelease: List[ScalaReleaseDep],
   ): IO[ResolveError, Classpath] =
     val requested = dependencies.map(dep =>
       dependency(
@@ -214,8 +217,10 @@ private[resolve] final class CoursierResolve(
     for
       base   <- session(CoursierResolve.solveUse(mode, dependencies.map(_.revision.value)))
       result <- execute(
-        nativeExclusions(version, platform)(
-          base.withRepositories(coursierRepositories).withDependencies(requested)
+        releaseForces(version, platform, scalaRelease)(
+          nativeExclusions(version, platform)(
+            base.withRepositories(coursierRepositories).withDependencies(requested)
+          )
         )
       )
       rows <- ZIO.fromEither(
@@ -374,6 +379,26 @@ private[resolve] final class CoursierResolve(
 
   private def distinct(items: List[Eviction]): List[Eviction] =
     items.foldLeft(List.empty[Eviction])((seen, item) => if seen.contains(item) then seen else seen :+ item)
+
+  /** The module's compiler is the revision. A newer inspector cannot be read by an older compiler, so latest-wins is
+    * the wrong rule. The force does not add an artifact the graph did not already request.
+    */
+  private def releaseForces(
+      version: ScalaVersion,
+      platform: Platform,
+      release: List[ScalaReleaseDep],
+  )(
+      fetch: coursier.Fetch[coursier.util.Task]
+  ): coursier.Fetch[coursier.util.Task] =
+    if platform != Platform.Jvm || release.isEmpty then fetch
+    else
+      val rules = release.map: dep =>
+        val name = ArtifactName.published(dep.artifact.value, version, Platform.Jvm)
+        coursier.Module(
+          coursier.Organization(dep.organization.value),
+          coursier.ModuleName(name),
+        ) -> version.value
+      fetch.mapResolutionParams(_.addForceVersion(rules*))
 
   /** Scala Native publishes one standard library for Scala 2.13 and another for Scala 3. A native resolve keeps the
     * binary version it is compiling. Scala 3.8 and later also has its own `scalalib`, so the 2.13 one is excluded too.

@@ -1,7 +1,25 @@
 package histos.plugin
 
 import histos.doctor.DoctorCheck
-import histos.{JsOptimize, Platform, PlatformSelection, ProjectName, ResourceName, RootKind, ScalaVersion}
+import histos.{
+  ArtifactBase,
+  JsOptimize,
+  Organization,
+  Platform,
+  PlatformSelection,
+  ProjectName,
+  ResourceName,
+  RootKind,
+  ScalaVersion,
+}
+
+/** A library whose published revision is the consuming module's Scala version.
+  *
+  * `artifact` is the base name, before the Scala suffix (`scala3-tasty-inspector`, not `scala3-tasty-inspector_3`). The
+  * force applies on the JVM and does not add a dependency the graph did not already request. A locked cell at another
+  * revision is drift.
+  */
+final case class ScalaReleaseDep(organization: Organization, artifact: ArtifactBase)
 
 /** Data copied onto the project graph. Not an effect. */
 final case class Contribution(
@@ -10,6 +28,7 @@ final case class Contribution(
     jobs: List[CiJob],
     checks: List[DoctorCheck] = Nil,
     preflight: List[DoctorCheck] = Nil,
+    scalaRelease: List[ScalaReleaseDep] = Nil,
 )
 
 final case class DeclaredTask(

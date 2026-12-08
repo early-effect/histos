@@ -78,6 +78,7 @@ object Resolve:
       graph: ProjectGraph,
       repositories: Repositories,
   ): List[ResolveCell] =
+    val release = ScalaRelease.of(graph)
     graph.projects.flatMap:
       case Aggregate(_, _, _) => Nil
       case module: Module     =>
@@ -90,6 +91,7 @@ object Resolve:
           versions.all.flatMap: version =>
             val compileDeps = Dep.select(dependencies, platform)
             val testDeps    = Dep.select(testDependencies, platform)
+            val pinned      = ScalaRelease.forPlatform(release, platform)
             val compile     = ResolveCell(
               name,
               compileDeps,
@@ -97,6 +99,7 @@ object Resolve:
               platform,
               repositories,
               ClasspathScope.Compile,
+              pinned,
             )
             val tests =
               if testDeps.isEmpty then Nil
@@ -109,6 +112,7 @@ object Resolve:
                     platform,
                     repositories,
                     ClasspathScope.Test,
+                    pinned,
                   )
                 )
             compile :: tests

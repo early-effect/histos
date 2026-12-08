@@ -1,6 +1,6 @@
 package histos.resolve
 
-import histos.plugin.{LinkStrategy, PluginLoadError}
+import histos.plugin.{LinkStrategy, PluginLoadError, ScalaReleaseDep}
 import histos.{Dep, ProjectGraph, Resolution}
 
 import java.nio.file.{Files, Path}
@@ -34,10 +34,7 @@ object ResolutionService:
 
   def open(repo: Path, resolution: Resolution): ZIO[Resolve, ResolveError, ResolutionService] =
     ZIO.serviceWithZIO[Resolve]: resolve =>
-      load(repo, resolution, resolve)
-
-  def open(repo: Path, graph: ProjectGraph): ZIO[Resolve, ResolveError, ResolutionService] =
-    open(repo, graph.resolution)
+      load(repo, resolution, resolve, Nil)
 
   def layer(repo: Path, graph: ProjectGraph): ZLayer[Resolve, ResolveError, ResolutionService] =
     ZLayer.fromZIO(open(repo, graph))
@@ -46,17 +43,22 @@ object ResolutionService:
   def pinned(lock: DependencyLock): ZLayer[Resolve, Nothing, ResolutionService] =
     ZLayer.fromZIO:
       ZIO.serviceWithZIO[Resolve]: resolve =>
-        live(Path.of(""), Resolution.Lock, lock, resolve, persist = false)
+        live(Path.of(""), Resolution.Lock, lock, resolve, persist = false, Nil)
+
+  def open(repo: Path, graph: ProjectGraph): ZIO[Resolve, ResolveError, ResolutionService] =
+    ZIO.serviceWithZIO[Resolve]: resolve =>
+      load(repo, graph.resolution, resolve, ScalaRelease.of(graph))
 
   private def load(
       repo: Path,
       resolution: Resolution,
       resolve: Resolve,
+      scalaRelease: List[ScalaReleaseDep],
   ): IO[ResolveError, ResolutionService] =
     Resolve
       .readStored(file(repo, resolution), resolution)
       .flatMap: lock =>
-        live(repo, resolution, lock, resolve, persist = true)
+        live(repo, resolution, lock, resolve, persist = true, scalaRelease)
 
   private def live(
       repo: Path,
@@ -64,13 +66,15 @@ object ResolutionService:
       lock: DependencyLock,
       resolve: Resolve,
       persist: Boolean,
+      scalaRelease: List[ScalaReleaseDep],
   ): UIO[ResolutionService] =
     for
-      mode   <- Ref.make(resolution)
-      state  <- Ref.make(lock)
-      memory <- Ref.make(Map.empty[String, Classpath])
-      gate   <- Semaphore.make(1)
-    yield Live(repo, mode, state, memory, gate, resolve, persist)
+      mode    <- Ref.make(resolution)
+      state   <- Ref.make(lock)
+      memory  <- Ref.make(Map.empty[String, Classpath])
+      gate    <- Semaphore.make(1)
+      release <- Ref.make(scalaRelease)
+    yield Live(repo, mode, state, memory, gate, resolve, persist, release)
 
   private final class Live(
       repo: Path,
@@ -80,6 +84,7 @@ object ResolutionService:
       gate: Semaphore,
       resolve: Resolve,
       persist: Boolean,
+      release: Ref[List[ScalaReleaseDep]],
   ) extends ResolutionService:
     def resolution: UIO[Resolution] = mode.get
 
@@ -89,34 +94,42 @@ object ResolutionService:
       if !persist then ZIO.unit
       else
         val selected = graph.resolution
-        selected match
-          case Resolution.Solve =>
-            mode.set(selected) *> state.set(DependencyLock(Nil)) *> memory.set(Map.empty)
-          case Resolution.Lock =>
-            Resolve
-              .readStored(file(repo, selected), selected)
-              .flatMap: lock =>
-                mode.set(selected) *> state.set(lock) *> memory.set(Map.empty)
+        release.set(ScalaRelease.of(graph)) *> {
+          selected match
+            case Resolution.Solve =>
+              mode.set(selected) *> state.set(DependencyLock(Nil)) *> memory.set(Map.empty)
+            case Resolution.Lock =>
+              Resolve
+                .readStored(file(repo, selected), selected)
+                .flatMap: lock =>
+                  mode.set(selected) *> state.set(lock) *> memory.set(Map.empty)
+        }
 
     def module(cell: ResolveCell): IO[ResolveError, Classpath] =
-      val key = moduleKey(cell)
-      remembered(key).flatMap:
-        case Some(classpath) => ZIO.succeed(classpath)
-        case None            =>
-          mode.get
-            .zip(state.get)
-            .flatMap: (selected, lock) =>
-              Resolve.locate(cell, lock) match
-                case Right(held) if selected == Resolution.Solve && changing(held) =>
-                  solveModule(cell, key)
-                case Right(held) =>
-                  fetch(held.artifacts, held.evictions)
-                    .flatMap(keep(key, _))
-                    .catchSome:
-                      case _: ResolveError.Checksum if selected == Resolution.Solve =>
-                        solveModule(cell, key)
-                case Left(error) if selected == Resolution.Lock => ZIO.fail(error)
-                case Left(_)                                    => solveModule(cell, key)
+      release.get.flatMap: extra =>
+        val asked = ScalaRelease.attach(cell, extra)
+        val key   = moduleKey(asked)
+        remembered(key).flatMap:
+          case Some(classpath) => ZIO.succeed(classpath)
+          case None            =>
+            mode.get
+              .zip(state.get)
+              .flatMap: (selected, lock) =>
+                Resolve.locate(asked, lock) match
+                  case Right(held) if ScalaRelease.stale(held.artifacts, asked) && selected == Resolution.Lock =>
+                    ZIO.fail(releaseDrift(asked, held))
+                  case Right(held) if ScalaRelease.stale(held.artifacts, asked) =>
+                    solveModule(asked, key)
+                  case Right(held) if selected == Resolution.Solve && changing(held) =>
+                    solveModule(asked, key)
+                  case Right(held) =>
+                    fetch(held.artifacts, held.evictions)
+                      .flatMap(keep(key, _))
+                      .catchSome:
+                        case _: ResolveError.Checksum if selected == Resolution.Solve =>
+                          solveModule(asked, key)
+                  case Left(error) if selected == Resolution.Lock => ZIO.fail(error)
+                  case Left(_)                                    => solveModule(asked, key)
 
     def tool(request: ToolRequest): IO[ResolveError, Classpath] =
       val key = toolKey(request)
@@ -188,6 +201,10 @@ object ResolutionService:
               .zip(state.get)
               .flatMap: (selected, lock) =>
                 Resolve.locate(cell, lock) match
+                  case Right(held) if ScalaRelease.stale(held.artifacts, cell) && selected == Resolution.Lock =>
+                    ZIO.fail(releaseDrift(cell, held))
+                  case Right(held) if ScalaRelease.stale(held.artifacts, cell) =>
+                    replaceModule(cell, key, Some(held))
                   case Right(held) if selected == Resolution.Solve && changing(held) =>
                     replaceModule(cell, key, Some(held))
                   case Right(held) =>
@@ -322,6 +339,15 @@ object ResolutionService:
       mode.get.flatMap: selected =>
         if !persist || selected != Resolution.Solve then ZIO.unit
         else state.get.flatMap(lock => Resolve.write(reportPath(repo), lock))
+
+    private def releaseDrift(cell: ResolveCell, held: LockedCell): ResolveError =
+      ResolveError.LockDrift(
+        cell.module,
+        cell.scalaVersion,
+        cell.platform,
+        cell.scope,
+        ScalaRelease.moves(held.artifacts, cell),
+      )
   end Live
 
   private def moduleKey(cell: ResolveCell): String =
@@ -332,7 +358,12 @@ object ResolutionService:
         s"${dep.organization}:${dep.name}:${dep.revision.value}:${dep.kind}:[$excluded]$series"
       )
       .mkString(",")
-    s"module ${cell.module.value} ${cell.scalaVersion.value} ${cell.platform.token} ${cell.scope.header} $directs"
+    val forced = cell.scalaRelease
+      .map(dep => s"${dep.organization.value}:${dep.artifact.value}")
+      .sorted
+      .mkString(",")
+    val force = if forced.isEmpty then "" else s" force[$forced]"
+    s"module ${cell.module.value} ${cell.scalaVersion.value} ${cell.platform.token} ${cell.scope.header} $directs$force"
 
   private def toolKey(request: ToolRequest): String =
     val roots = request.roots
