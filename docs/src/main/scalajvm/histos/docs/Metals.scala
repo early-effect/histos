@@ -15,9 +15,10 @@ go-to-definition. It does not read `histos.scala` itself. It asks a build server
 (the Build Server Protocol), for the targets, the classpath, and the compiler diagnostics.
 
 Histos is that build server. When you import the build, Metals reads `.bsp/histos.json` in
-the project and starts the command listed there. That command is `histos bsp`. `histos
-update` rewrites the file from the pin, so after you change Histos versions the editor
-starts the Histos you just pinned.
+the project and starts the command listed there. That command is `histos bsp`. The file is
+generated on the first Histos command and is not committed. `histos update` rewrites the
+file from the pin, so after you change Histos versions the editor starts the Histos you
+just pinned.
 """,
     illustration {
       MermoidAscent.diagram(Figures.clients)

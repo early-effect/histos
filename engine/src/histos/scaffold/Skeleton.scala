@@ -36,7 +36,7 @@ object Skeleton:
   val scalaVersion: String = "3.10.1"
   val zioVersion: String   = "2.1.27"
 
-  val ignoreLines: List[String] = List(".histos/", "out/")
+  val ignoreLines: List[String] = List(".histos/", "out/", ".bsp/")
 
   def create(
       parent: Path,
