@@ -4,7 +4,7 @@ import histos.cache.ContentStore
 import histos.jdk.{Sha256, Sha256Digest}
 import histos.plugin.*
 import histos.schedule.Digest
-import histos.workspace.IoFault
+import histos.workspace.{IoFault, ManagedRoots}
 import java.nio.file.{Files, Path, StandardCopyOption}
 import java.util.Locale
 import scala.jdk.CollectionConverters.*
@@ -465,10 +465,11 @@ final class PluginProducts private (
           io(path, IoFault.Delete)(Files.deleteIfExists(path)).unit
 
   private def listChildren(path: Path): IO[ProductError, List[Path]] =
-    io(path, IoFault.List):
-      val stream = Files.newDirectoryStream(path)
-      try stream.iterator.asScala.toList
-      finally stream.close()
+    ManagedRoots
+      .directoryIO(ManagedRoots.Origin.BuildProducts, path)
+      .flatMap(_.list.map(_.map(_.path)))
+      .mapError: failure =>
+        if failure.fault == IoFault.Link then ProductError.Link(failure.path) else ProductError.Io(failure)
 
   private def discard(path: Path): UIO[Unit] =
     io(path, IoFault.Delete)(if Files.notExists(path, NoLinks) then false else Files.deleteIfExists(path)).ignore
