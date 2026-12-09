@@ -3,12 +3,27 @@ package histos.zinc
 import histos.*
 import histos.jdk.Sha256Digest
 import histos.js.JsRequests
-import histos.resolve.{ClasspathScope, DependencyLock, LockedArtifact, LockedCell, Repository}
+import histos.resolve.{
+  BuildResolvers,
+  Classpath,
+  ClasspathScope,
+  DependencyLock,
+  LockedArtifact,
+  LockedCell,
+  LockedTools,
+  Repositories,
+  Repository,
+  Resolve,
+  ResolveError,
+  ResolvedArtifact,
+  ToolRequest,
+}
 import histos.suite.HistosSpec
 
 import java.nio.charset.StandardCharsets
+import java.nio.file.Path
 
-import zio.{Chunk, ZIO}
+import zio.{Chunk, ZIO, ZLayer}
 import zio.test.*
 
 object JsClasspathSpec extends HistosSpec:
@@ -69,7 +84,84 @@ object JsClasspathSpec extends HistosSpec:
                 .contains(List(dependency.sha256, unrelated.sha256)),
           )
     },
+    test("scalac paths keep a dependency jar and drop the JS library tool roots") {
+      val defined   = module("app", Js)(version)
+      val libraries = JsRequests
+        .libraryRoots(version, revision)
+        .map: root =>
+          artifact(root.organization, root.name, root.revision)
+      val dependency = artifact("dev.zio", "zio_sjs1_3", "2.1.27")
+      val kept       = Path.of(s"${dependency.name}-${dependency.revision}.jar")
+      ZIO
+        .fromEither(Projects(defined))
+        .flatMap: graph =>
+          val found = graph.projects.collect { case item: Module => item }
+          found match
+            case item :: Nil =>
+              val lock = DependencyLock(
+                List(
+                  LockedCell(
+                    item.name,
+                    version,
+                    Platform.Js,
+                    Nil,
+                    libraries :+ dependency,
+                    Nil,
+                  )
+                )
+              )
+              val resolve = Scripted()
+              val tools   = LockedTools(lock, graph.tools, BuildResolvers(graph.resolvers), resolve)
+              ScalacClasspath
+                .of(
+                  Path.of("repo"),
+                  item,
+                  Nil,
+                  version,
+                  Platform.Js,
+                  lock,
+                  BuildResolvers(graph.resolvers),
+                  ClasspathScope.Compile,
+                )
+                .provide(ZLayer.succeed(resolve) ++ ZLayer.succeed(tools))
+                .map: classpath =>
+                  assertTrue(classpath.paths == List(kept))
+            case other =>
+              ZIO.succeed(assertTrue(other.size == 1))
+    },
   )
+
+  private final class Scripted extends Resolve:
+    def resolveTool(request: ToolRequest): ZIO[Any, ResolveError, Classpath] =
+      ZIO.dieMessage("resolveTool")
+
+    def resolve(cell: histos.resolve.ResolveCell): ZIO[Any, ResolveError, Classpath] =
+      ZIO.dieMessage("resolve")
+
+    def fetch(artifact: LockedArtifact): ZIO[Any, ResolveError, ResolvedArtifact] =
+      ZIO.succeed(
+        ResolvedArtifact(
+          artifact.organization,
+          artifact.name,
+          artifact.revision,
+          Path.of(s"${artifact.name}-${artifact.revision}.jar"),
+          artifact.sha256,
+          artifact.repository,
+          artifact.classifier,
+        )
+      )
+
+    def resolvePlugin(dependency: Dep, repositories: Repositories): ZIO[Any, ResolveError, Classpath] =
+      ZIO.dieMessage("resolvePlugin")
+
+    def sources(
+        organization: String,
+        name: String,
+        revision: String,
+        repository: Repository,
+    ): ZIO[Any, ResolveError, ResolvedArtifact] =
+      ZIO.dieMessage("sources")
+  end Scripted
 
   private def artifact(organization: String, name: String, revision: String): LockedArtifact =
     LockedArtifact(

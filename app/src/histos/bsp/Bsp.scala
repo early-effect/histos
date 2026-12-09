@@ -5,6 +5,7 @@ import histos.schedule.{CacheConfig, Parallelism, RemoteCache}
 import histos.jdk.JdkRuntime
 import zio.stream.ZStream
 
+import histos.js.ScalaJs
 import histos.load.{ApiDep, BuildNotes, LoadError}
 import histos.resolve.LockedTools
 import histos.toolchain.BuildCompiler
@@ -855,7 +856,7 @@ object Bsp:
             )
           )
         case id: Id.Main =>
-          assembled(id.module, id.version, id.platform, ClasspathScope.Compile).map: paths =>
+          editorClasspath(id.module, id.version, id.platform, ClasspathScope.Compile).map: paths =>
             Rpc.ScalacOptionsItem(
               Rpc.TargetId(uri),
               id.module.flags.argv ++ SemanticDb.argv(repo, id.version),
@@ -870,7 +871,7 @@ object Bsp:
               ),
             )
         case id: Id.Test =>
-          assembled(id.module, id.version, id.platform, ClasspathScope.Test).map: paths =>
+          editorClasspath(id.module, id.version, id.platform, ClasspathScope.Test).map: paths =>
             Rpc.ScalacOptionsItem(
               Rpc.TargetId(uri),
               id.module.flags.argv ++ SemanticDb.argv(repo, id.version),
@@ -886,6 +887,25 @@ object Bsp:
             )
 
       }
+
+    /** The presentation compiler sees the requested JS library tool cell. Compile hashes and test products do not. */
+    private def editorClasspath(
+        module: Module,
+        version: ScalaVersion,
+        platform: Platform,
+        scope: ClasspathScope,
+    ): ZIO[
+      Resolve & ContentStore & histos.zinc.Compilers & histos.zinc.CompileMemo & histos.resolve.ResolutionService,
+      BspError,
+      List[Path],
+    ] =
+      for
+        paths     <- assembled(module, version, platform, scope)
+        libraries <- platform match
+          case Platform.Jvm | Platform.Native => ZIO.succeed(Nil)
+          case Platform.Js                    =>
+            withTools(ScalaJs.libraries(version, module.jsVersion).mapError(BspError.Toolchain(_)))
+      yield (paths ++ libraries).distinct
 
     private def assembled(
         module: Module,
