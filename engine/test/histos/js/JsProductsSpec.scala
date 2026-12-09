@@ -61,19 +61,20 @@ object JsProductsSpec extends HistosSpec:
               Some(own),
               List(root.resolve("dependency-one/classes")),
             )
-            before <- bytes(own.resolve("demo/Main$.sjsir"))
-            first  <- JsLink.link(request).mapError(Failure.Link(_))
-            one    <- execute(root, first.script)
-            _      <- compile(
+            before     <- bytes(own.resolve("demo/Main$.sjsir"))
+            generation <- JsProducts.session.mapError(Failure.Link(_))
+            first      <- generation.link(request).mapError(Failure.Link(_))
+            one        <- execute(root, first.script)
+            _          <- compile(
               root,
               jdk,
               "dependency-two",
               "package demo\nobject Dependency:\n  def text: String = \"two\"",
             )
             _      <- irJar(root.resolve("dependency-two/classes"), dependency)
-            second <- JsLink.link(request).mapError(Failure.Link(_))
+            second <- generation.link(request).mapError(Failure.Link(_))
             two    <- execute(root, second.script)
-            again  <- JsLink.link(request).mapError(Failure.Link(_))
+            again  <- generation.link(request).mapError(Failure.Link(_))
             after  <- bytes(own.resolve("demo/Main$.sjsir"))
             count  <- starts.get
           yield assertTrue(
@@ -94,18 +95,19 @@ object JsProductsSpec extends HistosSpec:
           val explicitFull = JsOptimize.effective(JsOptimize.Fast, None, Some(JsOptimize.Full))
           for
             _                 <- compile(root, jdk, "own-build", argumentMain, Some(own))
-            fast              <- JsLink.link(request).mapError(Failure.Link(_))
+            generation        <- JsProducts.session.mapError(Failure.Link(_))
+            fast              <- generation.link(request).mapError(Failure.Link(_))
             fastBytes         <- bytes(fast.script)
-            full              <- JsLink.link(request.copy(optimize = implicitFull)).mapError(Failure.Link(_))
+            full              <- generation.link(request.copy(optimize = implicitFull)).mapError(Failure.Link(_))
             fullBytes         <- bytes(full.script)
             unchangedFast     <- bytes(fast.script)
             fastText          <- execute(root, fast.script)
             fullText          <- execute(root, full.script)
-            againFast         <- JsLink.link(request).mapError(Failure.Link(_))
-            againFull         <- JsLink.link(request.copy(optimize = explicitFull)).mapError(Failure.Link(_))
+            againFast         <- generation.link(request).mapError(Failure.Link(_))
+            againFull         <- generation.link(request.copy(optimize = explicitFull)).mapError(Failure.Link(_))
             _                 <- io(root, IoFault.Delete) { Files.delete(fast.script); Files.delete(full.script); () }
-            restoredFull      <- JsLink.link(request.copy(optimize = explicitFull)).mapError(Failure.Link(_))
-            restoredFast      <- JsLink.link(request).mapError(Failure.Link(_))
+            restoredFull      <- generation.link(request.copy(optimize = explicitFull)).mapError(Failure.Link(_))
+            restoredFast      <- generation.link(request).mapError(Failure.Link(_))
             restoredFullBytes <- bytes(restoredFull.script)
             restoredFastBytes <- bytes(restoredFast.script)
             count             <- starts.get
@@ -162,16 +164,17 @@ object JsProductsSpec extends HistosSpec:
           val own     = root.resolve("own")
           val request = JsLinkRequest(version, main, List(own), root.resolve("work"), jdk)
           for
-            _        <- compile(root, jdk, "own-build", argumentMain, Some(own))
-            previous <- JsLink.link(request).mapError(Failure.Link(_))
-            original <- bytes(previous.script)
-            store    <- ZIO.service[ContentStore]
-            before   <- store.list.mapError(Failure.Cache(_))
-            failed   <- JsLink.link(request.copy(main = MainClass.trusted("demo.Missing"))).either
-            after    <- store.list.mapError(Failure.Cache(_))
-            retained <- bytes(previous.script)
-            again    <- JsLink.link(request).mapError(Failure.Link(_))
-            count    <- starts.get
+            _          <- compile(root, jdk, "own-build", argumentMain, Some(own))
+            generation <- JsProducts.session.mapError(Failure.Link(_))
+            previous   <- generation.link(request).mapError(Failure.Link(_))
+            original   <- bytes(previous.script)
+            store      <- ZIO.service[ContentStore]
+            before     <- store.list.mapError(Failure.Cache(_))
+            failed     <- generation.link(request.copy(main = MainClass.trusted("demo.Missing"))).either
+            after      <- store.list.mapError(Failure.Cache(_))
+            retained   <- bytes(previous.script)
+            again      <- generation.link(request).mapError(Failure.Link(_))
+            count      <- starts.get
           yield assertTrue(
             failed match
               case Left(JsLinkError.Linker(text)) => text.contains("demo.Missing")
