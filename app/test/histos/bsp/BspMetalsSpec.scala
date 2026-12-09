@@ -4,12 +4,13 @@ import histos.*
 import histos.cache.ContentStore
 import histos.jdk.{Machine, Toolchain}
 import histos.load.BuildNotes
-import histos.resolve.{ClasspathScope, DependencyLock, LockedCell, ResolutionService, Resolve}
+import histos.js.JsRequests
+import histos.resolve.{ClasspathScope, DependencyLock, LockedCell, LockedTools, ResolutionService, Resolve}
 import histos.schedule.RemoteCache
 import histos.testrun.TestCompile
 import histos.toolchain.Runtimes
 import histos.workspace.{IoFailure, IoFault, Workspace}
-import histos.zinc.{CompileMemo, Compilers, GraphCompile}
+import histos.zinc.{CompileMemo, Compilers, GraphCompile, JvmCompile}
 import histos.suite.HistosSpec
 
 import java.nio.file.{Files, Path}
@@ -222,6 +223,58 @@ object BspMetalsSpec extends HistosSpec:
             yield
               val classpath = parsed[Rpc.ScalacOptionsResult](line).map(_.items.flatMap(_.classpath))
               assertTrue(classpath == Right(List(Bsp.fileUri(plugin))))
+          }
+        }
+      }
+    },
+    test("a JavaScript scalacOptions classpath carries the library tool cell") {
+      val card   = module("card", Js)(scala3).jsVersion(JsVersion("1.23.0"))
+      val desk   = module("desk", Jvm)(scala3)
+      val built  = Projects(card, desk)
+      val names  = JsRequests.libraryRoots(scala3, JsVersion("1.23.0")).map(_.name)
+      val jsOnly = List(
+        "scala3-library_sjs1_3",
+        "scalajs-library_2.13",
+        "scalajs-scalalib_2.13",
+        "scalajs-javalib",
+      )
+      editorLock(built).flatMap { lock =>
+        ZIO.scoped {
+          Workspace.work("bsp-js-libraries").flatMap { repo =>
+            open(repo, built, lock) { (bsp, _, _) =>
+              val cardMain = Bsp.mainUri(repo, "card", scala3, Platform.Js)
+              val cardTest = Bsp.testUri(repo, "card", scala3, Platform.Js)
+              val deskMain = Bsp.mainUri(repo, "desk", scala3, Platform.Jvm)
+              for
+                _    <- call(bsp, "build/initialize", Json.Obj(), 1)
+                line <- call(
+                  bsp,
+                  "buildTarget/scalacOptions",
+                  targets(List(cardMain, cardTest, deskMain)),
+                  2,
+                )
+                runtime <- jvmRuntime(built, lock)
+              yield
+                val items       = parsed[Rpc.ScalacOptionsResult](line).map(_.items)
+                val main        = classpathOf(items, cardMain)
+                val test        = classpathOf(items, cardTest)
+                val deskCp      = classpathOf(items, deskMain)
+                val runtimeUris = runtime.map(Bsp.fileUri)
+                assertTrue(
+                  names == List(
+                    "scala-library",
+                    "scala3-library_3",
+                    "scala3-library_sjs1_3",
+                    "scalajs-library_2.13",
+                    "scalajs-scalalib_2.13",
+                    "scalajs-javalib",
+                  ),
+                  main.exists(found => names.forall(name => jarCount(found, name) == 1)),
+                  test.exists(found => names.forall(name => jarCount(found, name) == 1)),
+                  deskCp.exists(found => runtimeUris.nonEmpty && runtimeUris.forall(found.contains)),
+                  deskCp.exists(found => jsOnly.forall(name => jarCount(found, name) == 0)),
+                )
+            }
           }
         }
       }
@@ -484,6 +537,36 @@ object BspMetalsSpec extends HistosSpec:
       .resolve("demo")
       .resolve("UseMarker.class")
 
+  private def classpathOf(
+      items: Either[String, List[Rpc.ScalacOptionsItem]],
+      uri: String,
+  ): Either[String, List[String]] =
+    items.map: found =>
+      found.find(_.target.uri == uri) match
+        case Some(item) => item.classpath
+        case None       => Nil
+
+  private def jarCount(classpath: List[String], name: String): Int =
+    classpath.count: uri =>
+      _root_.scala.util
+        .Try(Path.of(java.net.URI.create(uri)))
+        .toOption
+        .flatMap { path =>
+          Option(path.getFileName).map(_.toString)
+        }
+        .exists(_.startsWith(s"$name-"))
+
+  private def jvmRuntime(
+      built: Either[BuildError, ProjectGraph],
+      lock: DependencyLock,
+  ): ZIO[Resolve & ResolutionService, Any, List[Path]] =
+    ZIO.fromEither(built).mapError(_.message).flatMap { graph =>
+      ZIO.serviceWithZIO[ResolutionService]: service =>
+        LockedTools.make(lock, graph, service).flatMap { tools =>
+          JvmCompile.runtime(scala3).provide(ZLayer.succeed(tools))
+        }
+    }
+
   private def startsWith(path: Path)(classpath: List[String]): Boolean =
     classpath match
       case first :: _ =>
@@ -616,6 +699,54 @@ object BspMetalsSpec extends HistosSpec:
     ZIO.attemptBlocking(Option(System.getenv("HISTOS_REPO"))).orDie.flatMap {
       case Some(value) if value.nonEmpty => ZIO.succeed(Path.of(value))
       case _                             => ZIO.fail("HISTOS_REPO is not set")
+    }
+
+  /** Compiler and JS library tool cells from the checkout record, plus an empty compile cell per module platform. */
+  private def editorLock(graph: Either[BuildError, ProjectGraph]): ZIO[Any, String, DependencyLock] =
+    record.flatMap: lines =>
+      for
+        compiler  <- toolText(lines, "tool compiler 3.10.1 jvm")
+        libraries <- toolText(lines, "tool jslibraries 3.10.1 js:1.23.0")
+        built     <- ZIO.fromEither(graph.left.map(_.message))
+        cells = built.projects.flatMap:
+          case module: Module =>
+            module.platforms.all.map: platform =>
+              LockedCell(
+                module.name,
+                module.versions.first,
+                platform,
+                Nil,
+                Nil,
+                Nil,
+                ClasspathScope.Compile,
+              )
+          case _ => Nil
+        head = cells.map(DependencyLock.renderCell).mkString("\n")
+        raw  = s"$head\n$compiler\n$libraries"
+        lock <- ZIO.fromEither(DependencyLock.parse(raw).left.map(_.message))
+      yield lock
+
+  private def toolText(lines: List[String], header: String): ZIO[Any, String, String] =
+    val start = lines.indexWhere(_ == header)
+    if start < 0 then ZIO.fail(s"$header is not in the lock")
+    else
+      val rest = lines.drop(start + 1)
+      val next = rest.indexWhere(_.startsWith("tool "))
+      val tool = if next < 0 then lines.drop(start) else lines.slice(start, start + 1 + next)
+      ZIO.succeed(tool.mkString("\n"))
+
+  private def record: ZIO[Any, String, List[String]] =
+    checkout.flatMap { root =>
+      val lock   = root.resolve("dependencies.lock")
+      val report = histos.resolve.ResolutionService.reportPath(root)
+      ZIO
+        .attemptBlocking(if Files.isRegularFile(lock) then lock else report)
+        .orDie
+        .flatMap: path =>
+          ZIO
+            .attemptBlocking(Files.readString(path))
+            .mapError(_ => s"no compiler record at $path")
+            .map(_.linesIterator.toList)
     }
 
   /** The compiler tool record. A solved checkout keeps it in `.histos/resolution`. A hermetic checkout keeps it in
