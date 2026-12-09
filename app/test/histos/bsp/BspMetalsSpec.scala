@@ -333,7 +333,8 @@ object BspMetalsSpec extends HistosSpec:
                 options <- call(bsp, "buildTarget/scalacOptions", targetsOf(testOf(repo, "consumer")), 2)
                 listed  <- call(bsp, "workspace/buildTargets", Json.Obj(), 3)
                 sources <- call(bsp, "buildTarget/sources", targetsOf(testOf(repo, "scoped")), 4)
-                cold    <- ZIO
+                emittedSources <- call(bsp, "buildTarget/sources", targetsOf(testOf(repo, "emitted")), 6)
+                cold           <- ZIO
                   .attemptBlocking(
                     Files.notExists(repo.resolve(".histos/classes")) &&
                       Files.notExists(repo.resolve(".histos/test-classes")) && Files
@@ -372,9 +373,70 @@ object BspMetalsSpec extends HistosSpec:
                     )
                   ),
                   sources.contains(Bsp.fileUri(repo.resolve("scoped-exact/Only.scala"))),
+                  parsed[Rpc.SourcesResult](emittedSources).isRight,
+                  !emittedSources.contains("no committed products"),
+                  !emittedSources.contains("Fixture.scala"),
                   cold,
                   parsed[Rpc.CompileResult](compiled).map(_.statusCode) == Right(1),
                   fixtureProducts,
+                )
+            }
+          }
+        }
+      }
+    },
+    test("an unbuilt resource symlink does not fail buildTarget/sources") {
+      ZIO.scoped {
+        Workspace.work("bsp-unbuilt-generation").flatMap { repo =>
+          import histos.plugin.*
+          val mcp    = module("mcp", Jvm)(scala3)
+          val bundle = new HistosPlugin:
+            val id         = PluginId("rocks.earlyeffect.terret-card")
+            def contribute = Contribution(
+              List(
+                DeclaredTask(
+                  TaskName("card-bundle"),
+                  Seal.Hermetic,
+                  Set.empty,
+                  Nil,
+                  List(DeclaredOutput.File(OutputName("script"), RepoPath("generated/terret/session-card.js"))),
+                  List(
+                    TaskDep.EmitScoped(
+                      ProjectName("mcp"),
+                      SourceSet.Main,
+                      PlatformSelection.only(Jvm),
+                      EmittedContent.ResourceFile(ResourceName("terret/session-card.js")),
+                      OutputName("script"),
+                    )
+                  ),
+                )
+              ),
+              Nil,
+              Nil,
+            )
+            def run(request: RunRequest): ZIO[Scope & PluginScopes, PluginRunError, PluginOutput] =
+              ZIO.fail(PluginRunError.Failed(PluginDetail("sources must not run card-bundle")))
+          val built = Projects(mcp).map(
+            _.withPlugins(List(RegisteredPlugin(bundle.id, bundle.contribute)(bundle)))
+          )
+          compilerLock(built).flatMap { lock =>
+            open(repo, built, lock, plugins = Some(unbuilt)) { (bsp, _, _) =>
+              val desk   = repo.resolve("mcp/src/Desk.scala")
+              val script = repo.resolve("generated/terret/session-card.js")
+              for
+                _ <- write(desk, "object Desk\n")
+                _ <- Workspace.createDirectories(script.getParent)
+                _ <- ZIO
+                  .attemptBlocking(Files.createSymbolicLink(script, desk))
+                  .mapError(_ => IoFailure(script, IoFault.Write))
+                _       <- call(bsp, "build/initialize", Json.Obj(), 1)
+                sources <- call(bsp, "buildTarget/sources", targetsOf(mainOf(repo, "mcp")), 2)
+              yield
+                val items = parsed[Rpc.SourcesResult](sources).map(_.items.flatMap(_.sources.map(_.uri)))
+                assertTrue(
+                  items.exists(_.contains(Bsp.fileUri(desk))),
+                  !sources.contains("no committed products"),
+                  !sources.contains("session-card.js"),
                 )
             }
           }
@@ -602,6 +664,7 @@ object BspMetalsSpec extends HistosSpec:
       built: Either[BuildError, ProjectGraph],
       lock: DependencyLock,
       classpath: List[Path] = Nil,
+      plugins: Option[histos.load.PluginRuntime] = None,
   )(
       use: (Bsp.Session, Runtimes, Ref[Chunk[String]]) => ZIO[
         Scope & Resolve & ContentStore & CompileMemo & RemoteCache & Compilers & ResolutionService,
@@ -627,10 +690,40 @@ object BspMetalsSpec extends HistosSpec:
           _ => ZIO.succeed(BuildNotes(false, Nil)),
           gate => gate,
           None,
+          plugins,
         )
         result <- use(bsp, runtimes, notes).provideSome[Scope](services(repo, lock))
       yield result
     }
+
+  /** A runtime that has not retained any task products. */
+  private def unbuilt: histos.load.PluginRuntime =
+    new histos.load.PluginRuntime:
+      private[histos] def awaitResources: zio.UIO[Unit] = ZIO.unit
+      private[histos] def retire: zio.UIO[Unit]         = ZIO.unit
+      def launcher: histos.plugin.ApiDigest             =
+        histos.plugin.ApiDigest.trusted("e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855")
+      def generate(
+          request: histos.build.ExecutionRequest,
+          id: histos.plugin.PluginTaskId,
+          completed: histos.build.ExecutionProducts,
+          invocation: histos.load.TaskInvocation,
+      ) = ZIO.dieMessage("generate")
+      def run(
+          id: histos.plugin.PluginTaskId,
+          args: histos.plugin.PluginArgs,
+          caller: histos.plugin.InvocationContext,
+          events: histos.plugin.PluginEvents.Invocation,
+      )                                             = ZIO.dieMessage("run")
+      def bind                                      = ZIO.dieMessage("bind")
+      def links: List[histos.load.PluginLink]       = Nil
+      def committed(id: histos.plugin.PluginTaskId) =
+        ZIO.fail(histos.load.PluginFault.MissingProduct(id))
+      def generated(id: histos.plugin.PluginTaskId) =
+        ZIO.fail(histos.load.PluginFault.MissingProduct(id))
+      def previewDirectory(id: histos.plugin.PluginTaskId, name: histos.plugin.OutputName) =
+        ZIO.dieMessage("preview")
+      def cleanProducts(id: histos.plugin.PluginTaskId) = ZIO.dieMessage("clean")
 
   private def services(repo: Path, lock: DependencyLock) =
     val base =

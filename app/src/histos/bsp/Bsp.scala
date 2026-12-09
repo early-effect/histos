@@ -1423,32 +1423,30 @@ object Bsp:
       def selected(module: Module, version: ScalaVersion, platform: Platform, scope: histos.plugin.SourceSet) =
         request.get.flatMap { graph =>
           val stage = histos.CompilationStage(histos.Cell(module.name, version, platform), scope)
-          for
-            plan <- ZIO
-              .fromEither(histos.build.BuildDag.plan(graph, List(histos.build.BuildNode.Compile(stage))))
-              .mapError(error => BspError.Tests(ModuleTestError.Scoped(histos.testrun.TestFailures.graph(error))))
-            files <- ZIO.scoped {
-              for
-                views <- ZIO.foreach(plan.nodes.collect { case histos.build.BuildNode.Generate(id) => id }) { id =>
-                  ZIO
-                    .fromOption(plugins)
-                    .orElseFail(BspError.Tests(ModuleTestError.Plugin(histos.load.PluginFault.MissingProduct(id))))
-                    .flatMap(_.generated(id).mapError(error => BspError.Tests(ModuleTestError.Plugin(error))))
-                    .map(_.values.map { location =>
-                      histos.zinc.GeneratedLocation(
-                        histos.zinc.GeneratedRootId(id, location.output.name),
-                        location.output.kind,
-                        location.path,
-                      )
-                    })
-                }
-                files <- histos.zinc.StageRoots
-                  .of(graph)
-                  .read(repo, stage, histos.zinc.GeneratedRoots.Provided(views.flatten))
-                  .mapError(error => BspError.Tests(ModuleTestError.Scoped(histos.testrun.TestFailures.root(error))))
-              yield files
-            }
-          yield files.sources.map(_.path)
+          ZIO.scoped {
+            for
+              views <- ZIO.foreach(histos.zinc.Emitted.producers(graph, stage)) { task =>
+                plugins match
+                  case None          => ZIO.succeed(Nil)
+                  case Some(runtime) =>
+                    runtime
+                      .generated(task)
+                      .map(_.values.map { location =>
+                        histos.zinc.GeneratedLocation(
+                          histos.zinc.GeneratedRootId(task, location.output.name),
+                          location.output.kind,
+                          location.path,
+                        )
+                      })
+                      .catchSome { case histos.load.PluginFault.MissingProduct(_) => ZIO.succeed(Nil) }
+                      .mapError(error => BspError.Tests(ModuleTestError.Plugin(error)))
+              }
+              files <- histos.zinc.StageRoots
+                .of(graph)
+                .readSources(repo, stage, histos.zinc.GeneratedRoots.Listed(views.flatten))
+                .mapError(error => BspError.Tests(ModuleTestError.Scoped(histos.testrun.TestFailures.root(error))))
+            yield files.sources.map(_.path)
+          }
         }
       id match
         case Id.Build                           => request.get.flatMap(buildSources)

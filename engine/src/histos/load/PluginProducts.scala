@@ -7,12 +7,16 @@ import histos.schedule.Digest
 import histos.workspace.IoFault
 import java.nio.file.{Files, Path, StandardCopyOption}
 import java.util.Locale
+import scala.jdk.CollectionConverters.*
 import zio.*
 
-/** The hook runs before the non-interruptible pointer switch, never after publication. */
+/** The hook runs before declared outputs change, never after publication. */
 final case class ProductPublication(beforeSwitch: IO[ProductError, Unit])
 private enum PublicationState:
   case Prepared, Published
+
+private enum TargetState:
+  case Absent, Link, Real
 
 object ProductPublication:
   val live: ProductPublication = ProductPublication(ZIO.unit)
@@ -48,8 +52,8 @@ enum RestoreResult:
   case Hit(outputs: CommittedOutputs)
   case Miss
 
-/** All names switch through one task-wide pointer. Old generations remain until explicit clean so unleased preview
-  * requests that have already canonicalized a path can finish. Embedded links are never products.
+/** One pointer file names the current generation. The declared path holds the output. Old generations remain until
+  * explicit clean so a lease can finish. Embedded links are never products.
   */
 final class PluginProducts private (
     gates: Ref.Synchronized[Map[Path, Semaphore]],
@@ -173,7 +177,9 @@ final class PluginProducts private (
     val current = home.resolve("current")
     ZIO.scoped:
       for
+        prior      <- readPointer(home)
         created    <- Ref.make(List.empty[Path])
+        started    <- Ref.make(false)
         published  <- Ref.make(PublicationState.Prepared)
         generation <- ZIO.acquireRelease(io(home, IoFault.Temp):
           val generations = home.resolve("generations")
@@ -182,32 +188,22 @@ final class PluginProducts private (
           published.get.flatMap:
             case PublicationState.Published => ZIO.unit
             case PublicationState.Prepared  =>
-              created.get.flatMap(ZIO.foreachDiscard(_)(release(base(request), _))) *> release(
-                base(request),
-                generation,
-              )
+              started.get.flatMap:
+                case false => release(base(request), generation)
+                case true  =>
+                  rollback(request, prior, created) *> release(base(request), generation)
         )
         _ <- io(generation, IoFault.Write)(
           Files.move(staged.container.resolve("ready"), generation.resolve("outputs"), StandardCopyOption.ATOMIC_MOVE)
         ).uninterruptible
-        _ <- ZIO.foreachDiscard(request.task.outputs): output =>
-          val target   = base(request).resolve(output.path.value)
-          val expected = destination(current.resolve("outputs"), output)
-          io(target, IoFault.Stat)(Files.exists(target, NoLinks)).flatMap:
-            case true  => ZIO.unit
-            case false =>
-              (io(target, IoFault.Create):
-                Files.createDirectories(target.getParent)
-                Files.createSymbolicLink(target, expected)
-              .unit *> created.update(target :: _)).uninterruptible
-        temporary = staged.container.resolve("pointer")
-        _      <- io(temporary, IoFault.Create)(Files.createSymbolicLink(temporary, generation))
         _      <- validateTargets(request)
         _      <- publication.beforeSwitch
-        result <- (io(current, IoFault.Write)(
-          Files.move(temporary, current, StandardCopyOption.ATOMIC_MOVE, StandardCopyOption.REPLACE_EXISTING)
-        ) *>
-          published.set(PublicationState.Published)).as(committed(request, manifest, generation)).uninterruptible
+        result <- (started.set(true) *>
+          ZIO.foreachDiscard(request.task.outputs)(output => install(request, home, generation, output, created)) *>
+          writePointer(staged.container.resolve("pointer"), current, generation) *>
+          published.set(PublicationState.Published))
+          .as(committed(request, manifest, generation))
+          .uninterruptible
       yield result
 
   private def committed(request: ProductRequest, manifest: OutputManifest, generation: Path): CommittedOutputs =
@@ -237,50 +233,263 @@ final class PluginProducts private (
     )
 
   private def existing(request: ProductRequest, manifest: OutputManifest): IO[ProductError, Option[CommittedOutputs]] =
-    val current = anchor(request).resolve("current")
+    val home = anchor(request)
     for
       _       <- validateTargets(request)
-      present <- io(current, IoFault.Stat)(
-        Files.exists(current, NoLinks) && request.task.outputs.forall(output =>
-          Files.exists(base(request).resolve(output.path.value), NoLinks)
-        )
-      )
-      result <-
-        if !present then ZIO.none
-        else
-          for
-            generation <- io(current, IoFault.Read)(Files.readSymbolicLink(current))
-            actual     <- scanAll(request, generation.resolve("outputs"))
-              .map(Some(_))
-              .catchSome:
-                case ProductError.Missing(_) => ZIO.none
-          yield actual.filter(_ == manifest.products).map(_ => committed(request, manifest, generation))
+      pointer <- readPointer(home)
+      present <- pointer match
+        case None    => ZIO.succeed(false)
+        case Some(_) =>
+          io(home, IoFault.Stat)(
+            request.task.outputs.forall(output => Files.exists(base(request).resolve(output.path.value), NoLinks))
+          )
+      result <- pointer match
+        case Some(generation) if present =>
+          scanAll(request, generation.resolve("outputs"))
+            .flatMap: products =>
+              if products != manifest.products then ZIO.none
+              else align(request, generation, manifest).as(Some(committed(request, manifest, generation)))
+            .catchSome { case ProductError.Missing(_) => ZIO.none }
+        case _ => ZIO.none
     yield result
 
+  /** The declared tree is owned. A hit keeps the generation and rewrites that tree when it has drifted. */
+  private def align(
+      request: ProductRequest,
+      generation: Path,
+      manifest: OutputManifest,
+  ): IO[ProductError, Unit] =
+    publicProducts(request).either.flatMap:
+      case Right(products) if products == manifest.products => ZIO.unit
+      case _                                                =>
+        ZIO.foreachDiscard(request.task.outputs)(output => restoreOutput(request, generation, output))
+
+  private def publicProducts(request: ProductRequest): IO[ProductError, List[NamedProduct]] =
+    ZIO.foreach(request.task.outputs.sortBy(_.name.value)): output =>
+      scan(base(request), output, base(request).resolve(output.path.value))
+
   private def validateTargets(request: ProductRequest): IO[ProductError, Unit] =
-    val home    = anchor(request)
-    val current = home.resolve("current")
+    val home = anchor(request)
     for
       _       <- ancestors(base(request), home.resolve("generations"))
-      pointer <- io(current, IoFault.Stat):
-        if Files.notExists(current, NoLinks) then Right(())
-        else if !Files.isSymbolicLink(current) then Left(ProductError.UnsafePath(current))
-        else
-          val target = Files.readSymbolicLink(current)
-          if target.isAbsolute && target.getParent == home.resolve("generations") &&
-            (Files.isDirectory(target, NoLinks) || Files.notExists(target, NoLinks))
-          then Right(())
-          else Left(ProductError.UnsafePath(current))
-      _ <- ZIO.fromEither(pointer)
-      _ <- ZIO.foreachDiscard(request.task.outputs): output =>
-        val target   = base(request).resolve(output.path.value)
-        val expected = destination(current.resolve("outputs"), output)
-        ancestors(base(request), target.getParent) *> io(target, IoFault.Stat):
-          if Files.notExists(target, NoLinks) then Right(())
-          else if Files.isSymbolicLink(target) && Files.readSymbolicLink(target) == expected then Right(())
-          else Left(ProductError.Unmanaged(target))
-        .flatMap(ZIO.fromEither(_))
+      pointer <- readPointer(home)
+      _       <- rejectCaseAliases(request)
+      _       <- ZIO.foreachDiscard(request.task.outputs)(output => admit(request, home, pointer, output))
     yield ()
+
+  private def admit(
+      request: ProductRequest,
+      home: Path,
+      pointer: Option[Path],
+      output: DeclaredOutput,
+  ): IO[ProductError, Unit] =
+    val target   = base(request).resolve(output.path.value)
+    val expected = destination(home.resolve("current").resolve("outputs"), output)
+    ancestors(base(request), target.getParent) *>
+      io(target, IoFault.Stat):
+        if Files.notExists(target, NoLinks) then Right(())
+        else if Files.isSymbolicLink(target) && Files.readSymbolicLink(target) == expected then Right(())
+        else if pointer.isEmpty then Left(ProductError.Unmanaged(target))
+        else if ownedKind(target, output.kind) then Right(())
+        else Left(ProductError.Unmanaged(target))
+      .flatMap(ZIO.fromEither(_))
+
+  private def ownedKind(path: Path, kind: OutputKind): Boolean =
+    kind match
+      case OutputKind.File      => Files.isRegularFile(path, NoLinks)
+      case OutputKind.Directory => Files.isDirectory(path, NoLinks)
+
+  private def rejectCaseAliases(request: ProductRequest): IO[ProductError, Unit] =
+    val home = anchor(request)
+    val root = base(request)
+    ZIO.scoped:
+      ZIO
+        .acquireRelease(io(home, IoFault.Temp)(Files.createTempDirectory(home, ".case-")))(path => release(root, path))
+        .flatMap: probe =>
+          ZIO.foreachDiscard(request.task.outputs): output =>
+            val target = probe.resolve(output.path.value)
+            io(target, IoFault.Stat)(Files.exists(target, NoLinks)).flatMap:
+              case true  => ZIO.fail(ProductError.Unmanaged(root.resolve(output.path.value)))
+              case false =>
+                io(target, IoFault.Create):
+                  Option(target.getParent).foreach(Files.createDirectories(_))
+                  output.kind match
+                    case OutputKind.File =>
+                      Files.write(target, Array.empty[Byte])
+                      ()
+                    case OutputKind.Directory =>
+                      Files.createDirectories(target)
+                      ()
+
+  private def install(
+      request: ProductRequest,
+      scratch: Path,
+      generation: Path,
+      output: DeclaredOutput,
+      created: Ref[List[Path]],
+  ): IO[ProductError, Unit] =
+    val source = destination(generation.resolve("outputs"), output)
+    val target = base(request).resolve(output.path.value)
+    for
+      _     <- ancestors(base(request), target.getParent)
+      state <- targetState(target)
+      _     <- output.kind match
+        case OutputKind.File      => placeFile(scratch, source, target)
+        case OutputKind.Directory =>
+          state match
+            case TargetState.Real                      => replaceTree(base(request), scratch, source, target)
+            case TargetState.Absent | TargetState.Link => placeTree(base(request), scratch, source, target)
+      _ <- ZIO.whenDiscard(state == TargetState.Absent)(created.update(target :: _))
+    yield ()
+
+  private def rollback(
+      request: ProductRequest,
+      prior: Option[Path],
+      created: Ref[List[Path]],
+  ): UIO[Unit] =
+    val restore = prior match
+      case Some(generation) =>
+        ZIO.foreachDiscard(request.task.outputs): output =>
+          restoreOutput(request, generation, output).catchAll(error => ZIO.logWarning(error.message))
+      case None => created.get.flatMap(paths => ZIO.foreachDiscard(paths)(release(base(request), _)))
+    restore
+
+  private def restoreOutput(
+      request: ProductRequest,
+      generation: Path,
+      output: DeclaredOutput,
+  ): IO[ProductError, Unit] =
+    val source = destination(generation.resolve("outputs"), output)
+    val target = base(request).resolve(output.path.value)
+    io(source, IoFault.Stat)(Files.exists(source, NoLinks)).flatMap:
+      case false => ZIO.unit
+      case true  =>
+        val scratch = anchor(request)
+        output.kind match
+          case OutputKind.File      => placeFile(scratch, source, target)
+          case OutputKind.Directory =>
+            targetState(target).flatMap:
+              case TargetState.Real                      => replaceTree(base(request), scratch, source, target)
+              case TargetState.Absent | TargetState.Link => placeTree(base(request), scratch, source, target)
+
+  private def placeFile(scratch: Path, source: Path, target: Path): IO[ProductError, Unit] =
+    val parent = Option(target.getParent)
+      .fold[IO[ProductError, Unit]](ZIO.fail(ProductError.UnsafePath(target))): parent =>
+        io(parent, IoFault.Create)(Files.createDirectories(parent)).unit
+    parent *> ZIO.scoped:
+      for
+        temporary <- ZIO.acquireRelease(
+          io(scratch, IoFault.Temp)(Files.createTempFile(scratch, ".part-", ".tmp"))
+        )(path => discard(path))
+        _ <- io(temporary, IoFault.Write)(Files.copy(source, temporary, StandardCopyOption.REPLACE_EXISTING)).unit
+        _ <- removeRealDirectory(target)
+        _ <- io(target, IoFault.Write)(
+          Files.move(temporary, target, StandardCopyOption.ATOMIC_MOVE, StandardCopyOption.REPLACE_EXISTING)
+        ).unit
+      yield ()
+
+  /** macOS rename refuses to replace a directory symlink, so that link is removed before the tree moves into place. */
+  private def placeTree(base: Path, scratch: Path, source: Path, target: Path): IO[ProductError, Unit] =
+    ZIO.scoped:
+      for
+        temporary <- ZIO.acquireRelease(
+          io(scratch, IoFault.Temp)(Files.createTempDirectory(scratch, ".tree-"))
+        )(path => discardTree(base, path))
+        _ <- copyPhysical(base, source, temporary)
+        _ <- io(target, IoFault.Write):
+          if Files.isSymbolicLink(target) then Files.deleteIfExists(target)
+          Files.move(temporary, target, StandardCopyOption.ATOMIC_MOVE)
+          ()
+      yield ()
+
+  private def replaceTree(base: Path, scratch: Path, source: Path, target: Path): IO[ProductError, Unit] =
+    for
+      entries <- paths(base, source)
+      keep = entries.map(relativeName(source, _)).filter(_.nonEmpty).toSet
+      _ <- ZIO.foreachDiscard(entries.sortBy(relativeName(source, _))): entry =>
+        val name = relativeName(source, entry)
+        val dest = if name.isEmpty then target else target.resolve(name)
+        io(entry, IoFault.Stat)(Files.isDirectory(entry, NoLinks)).flatMap:
+          case true  => ensureDirectory(dest)
+          case false => placeFile(scratch, entry, dest)
+      _ <- retire(target, keep)
+    yield ()
+
+  private def copyPhysical(base: Path, from: Path, to: Path): IO[ProductError, Unit] =
+    for
+      entries <- paths(base, from)
+      _       <- ZIO.foreachDiscard(entries.sortBy(relativeName(from, _))): entry =>
+        val name = relativeName(from, entry)
+        val dest = if name.isEmpty then to else to.resolve(name)
+        io(entry, IoFault.Stat)(Files.isDirectory(entry, NoLinks)).flatMap:
+          case true  => io(dest, IoFault.Create)(Files.createDirectories(dest)).unit
+          case false =>
+            io(dest, IoFault.Write):
+              Option(dest.getParent).foreach(Files.createDirectories(_))
+              Files.copy(entry, dest)
+              ()
+    yield ()
+
+  private def ensureDirectory(path: Path): IO[ProductError, Unit] =
+    io(path, IoFault.Create):
+      if Files.isSymbolicLink(path) || (Files.exists(path, NoLinks) && !Files.isDirectory(path, NoLinks)) then
+        Files.deleteIfExists(path)
+      if !Files.isDirectory(path, NoLinks) then Files.createDirectories(path)
+      ()
+
+  private def retire(directory: Path, keep: Set[String]): IO[ProductError, Unit] =
+    def loop(dir: Path, prefix: String): IO[ProductError, Unit] =
+      listChildren(dir).flatMap: children =>
+        ZIO.foreachDiscard(children): child =>
+          val name     = child.getFileName.toString
+          val relative = if prefix.isEmpty then name else s"$prefix/$name"
+          if !keep.contains(relative) then removeTree(child)
+          else
+            io(child, IoFault.Stat)(Files.isDirectory(child, NoLinks)).flatMap:
+              case true  => loop(child, relative)
+              case false => ZIO.unit
+    loop(directory, "")
+
+  private def removeRealDirectory(path: Path): IO[ProductError, Unit] =
+    io(path, IoFault.Stat)(Files.isDirectory(path, NoLinks)).flatMap:
+      case false => ZIO.unit
+      case true  => removeTree(path)
+
+  private def removeTree(path: Path): IO[ProductError, Unit] =
+    io(path, IoFault.Stat)(
+      Files.notExists(path, NoLinks) || Files.isSymbolicLink(path) || !Files.isDirectory(path, NoLinks)
+    ).flatMap:
+      case true  => io(path, IoFault.Delete)(Files.deleteIfExists(path)).unit
+      case false =>
+        listChildren(path).flatMap(children => ZIO.foreachDiscard(children)(removeTree)) *>
+          io(path, IoFault.Delete)(Files.deleteIfExists(path)).unit
+
+  private def listChildren(path: Path): IO[ProductError, List[Path]] =
+    io(path, IoFault.List):
+      val stream = Files.newDirectoryStream(path)
+      try stream.iterator.asScala.toList
+      finally stream.close()
+
+  private def discard(path: Path): UIO[Unit] =
+    io(path, IoFault.Delete)(if Files.notExists(path, NoLinks) then false else Files.deleteIfExists(path)).ignore
+
+  private def discardTree(base: Path, path: Path): UIO[Unit] =
+    io(path, IoFault.Stat)(Files.notExists(path, NoLinks))
+      .flatMap:
+        case true  => ZIO.unit
+        case false => delete(base, path)
+      .ignore
+
+  private def targetState(path: Path): IO[ProductError, TargetState] =
+    io(path, IoFault.Stat):
+      if Files.notExists(path, NoLinks) then TargetState.Absent
+      else if Files.isSymbolicLink(path) then TargetState.Link
+      else TargetState.Real
+
+  private def relativeName(root: Path, path: Path): String =
+    val relative = root.relativize(path)
+    if relative.toString.isEmpty then ""
+    else relative.iterator.asScala.map(_.toString).mkString("/")
 
   private def validateRequest(request: ProductRequest): IO[ProductError, Unit] =
     val outputs = request.task.outputs
