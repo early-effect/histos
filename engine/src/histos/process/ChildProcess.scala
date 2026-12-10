@@ -340,7 +340,8 @@ object ChildProcess:
         .directoryIO(ManagedRoots.Origin.Temporary, work)
         .flatMap(_.list)
         .mapError(ChildError.Io(_))
-      _ <- ZIO.fail(ChildError.Work(work)).when(entries.nonEmpty)
+      extra = entries.filterNot(entry => Option(entry.path.getFileName).exists(_.toString == "bootstrap"))
+      _ <- ZIO.fail(ChildError.Work(work)).when(extra.nonEmpty)
     yield ()
 
   private def javac(java: Path): Either[ChildError, Path] =
@@ -351,6 +352,17 @@ object ChildProcess:
   /** `javac` is a child like the test itself, so an interrupt kills it instead of waiting out the compile.
     */
   private def bootstrap(work: Path, javac: Path): IO[ChildError, Path] =
+    val classes = work.resolve("bootstrap").resolve("classes")
+    val mark    = classes.resolve("subprocess").resolve("Entry.class")
+    ZIO
+      .attemptBlocking(Files.isRegularFile(mark))
+      .mapError(_ => ChildError.Io(IoFailure(mark, IoFault.Stat)))
+      .flatMap:
+        case true  => ZIO.succeed(classes)
+        case false =>
+          compileBootstrap(work, javac)
+
+  private def compileBootstrap(work: Path, javac: Path): IO[ChildError, Path] =
     for
       written <- ZIO
         .attemptBlocking {

@@ -1,7 +1,7 @@
 package histos.js
 
 import histos.cache.{ContentStore, LinkerStarts}
-import histos.jdk.{JdkRuntime, Machine, Toolchain, ToolchainError}
+import histos.jdk.{JdkRuntime, Machine, Sha256, Toolchain, ToolchainError}
 import histos.pack.MainClass
 import histos.process.{ChildError, ChildProcess, ChildRequest}
 import histos.resolve.{DependencyLock, LockedTools, Repositories, ResolutionService, Resolve, ResolveError}
@@ -12,6 +12,7 @@ import histos.zinc.{CellPlatform, CompileError, CompileRequest, CompileToolchain
 import histos.{JsOptimize, Platform, Resolution, ScalaVersion, ToolCatalog}
 
 import java.nio.file.{Files, Path, StandardCopyOption}
+import java.nio.file.attribute.PosixFilePermissions
 import java.util.zip.{ZipEntry, ZipOutputStream}
 
 import scala.jdk.CollectionConverters.*
@@ -40,6 +41,46 @@ object JsProductsSpec extends HistosSpec:
 
   def spec =
     val tests = suite("JS link products")(
+      test("a recorded cell fingerprint does not read the classpath") {
+        fixture: (root, jdk, starts) =>
+          val classes = root.resolve(".histos").resolve("classes").resolve("demo").resolve(version.value).resolve("js")
+          val product = root
+            .resolve(".histos")
+            .resolve("analysis")
+            .resolve("demo")
+            .resolve(version.value)
+            .resolve("js")
+            .resolve("product.sha256")
+          val jar    = root.resolve("lib.jar")
+          val work   = root.resolve("work")
+          val key    = Sha256.trusted("cd" * 32)
+          val script = work.resolve(s"fast-${key.value}")
+          val hidden = PosixFilePermissions.fromString("---------")
+          for
+            view <- ZIO.service[LockedTools]
+            selected = view.catalog.js.revision
+            request  = JsLinkRequest(version, main, List(classes, jar), work, jdk, revision = Some(selected))
+            _ <- ZIO.attemptBlocking {
+              Files.createDirectories(classes)
+              Files.createDirectories(product.getParent)
+              Files.writeString(product, "ab" * 32 + "\n")
+              Files.write(classes.resolve("Demo.class"), Array[Byte](1, 2, 3))
+              Files.write(jar, Array[Byte](0x50, 0x4b, 3, 4))
+              Files.createDirectories(work)
+              Files.writeString(script, "script")
+            }.orDie
+            generation <- JsProducts.session.mapError(Failure.Link(_))
+            libraries  <- ScalaJs.libraries(version, Some(selected)).mapError(Failure.Compile(_))
+            identities = JsInputs.textDigest(histos.toolchain.Runtimes.identityToken(jdk.identity)) ::
+              generation.tools.map(_.digest)
+            _ <- LinkFreshness
+              .record(request, selected, libraries, identities, script, key)
+              .mapError(Failure.Link(_))
+            _     <- ZIO.attemptBlocking(Files.setPosixFilePermissions(classes.resolve("Demo.class"), hidden)).orDie
+            hit   <- JsProducts.inSession(request, generation.tools, None).mapError(Failure.Link(_))
+            count <- starts.get
+          yield assertTrue(hit.script == script, hit.key == key, count == 0)
+      },
       test("unchanged own classes relink when dependency IR jar bytes change at the same path") {
         fixture: (root, jdk, starts) =>
           val own        = root.resolve("own")

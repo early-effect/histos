@@ -72,6 +72,28 @@ object RunPipeSpec extends HistosSpec:
           !leaked,
         )
     },
+    test("a second run keeps the bootstrap classes and does not compile them again") {
+      prepared: fixture =>
+        val Fixture(java, classes, scratch, launch) = fixture
+        val mark = scratch.resolve("bootstrap").resolve("classes").resolve("subprocess").resolve("Entry.class")
+        for
+          main <- echo
+          request = ChildRequest(
+            Platform.Jvm,
+            java,
+            ChildClasspath(classes, Nil),
+            main,
+            scratch,
+            directory = Some(launch),
+          )
+          _       <- ChildProcess.events(request).runDrain
+          first   <- ZIO.attemptBlocking(Files.getLastModifiedTime(mark).toMillis).orDie
+          _       <- ZIO.attemptBlocking(Files.deleteIfExists(scratch.resolve("group"))).orDie
+          _       <- ChildProcess.events(request).runDrain
+          second  <- ZIO.attemptBlocking(Files.getLastModifiedTime(mark).toMillis).orDie
+          present <- ZIO.attemptBlocking(Files.isRegularFile(mark)).orDie
+        yield assertTrue(present, first == second)
+    },
     test("stdin bytes come back and end of input is the end of the pipe") {
       prepared: fixture =>
         val Fixture(java, classes, scratch, launch) = fixture

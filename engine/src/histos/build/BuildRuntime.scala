@@ -9,7 +9,7 @@ import histos.schedule.{ActionCache, Histos, Parallelism, RemoteCache}
 import histos.testrun.{ModuleTest, ModuleTestError, SessionFeed, TestCompile, TestFailures, TestRun}
 import histos.zinc.{CompileMemo, CompilerStarts, Compilers, GraphCompile}
 import histos.{CompilationStage, Module}
-import zio.{Scope, ZEnvironment, ZIO, ZLayer}
+import zio.{Scope, Tag, ZEnvironment, ZIO, ZLayer}
 import zio.stream.ZStream
 
 /** One command's compiler services and injectable leaves. Caller scope owns all generated read leases. */
@@ -97,6 +97,28 @@ object BuildRuntime:
       }
     }
 
+  /** The daemon's pool and memo, when this command is already inside them. A hit does not open another pool. */
+  private def resident(ambient: ZEnvironment[Any], parallelism: Parallelism)(using
+      Tag[Compilers],
+      Tag[CompileMemo],
+      Tag[CompilerStarts],
+      Tag[LinkerStarts],
+  ): ZLayer[Scope, Nothing, Compilers & CompileMemo & CompilerStarts & LinkerStarts] =
+    val pool      = ambient.getDynamic[Compilers]
+    val memo      = ambient.getDynamic[CompileMemo]
+    val starts    = ambient.getDynamic[CompilerStarts]
+    val linker    = ambient.getDynamic[LinkerStarts]
+    val compilers = (pool, memo) match
+      case (Some(found), Some(remembered)) => ZLayer.succeed(found) ++ ZLayer.succeed(remembered)
+      case _                               => Compilers.live(parallelism.cpu) ++ CompileMemo.live
+    val counted = starts match
+      case Some(found) => ZLayer.succeed(found)
+      case None        => CompilerStarts.live
+    val linked = linker match
+      case Some(found) => ZLayer.succeed(found)
+      case None        => LinkerStarts.live
+    compilers ++ counted ++ linked
+
   def open(
       plugins: Option[PluginRuntime],
       invocation: Option[TaskInvocation] = None,
@@ -108,10 +130,9 @@ object BuildRuntime:
       store      <- ZIO.service[ContentStore]
       resolution <- ZIO.service[ResolutionService]
       remote     <- ZIO.service[RemoteCache]
-      compilers  <- (Compilers.live(
-        parallelism.cpu
-      ) ++ CompileMemo.live ++ CompilerStarts.live ++ LinkerStarts.live).build
-      scheduler <- (ZLayer.succeed(parallelism) >>> Histos.live).build
+      ambient    <- ZIO.environment[Any]
+      compilers  <- resident(ambient, parallelism).build
+      scheduler  <- (ZLayer.succeed(parallelism) >>> Histos.live).build
       services = ZEnvironment(
         resolve,
         store,

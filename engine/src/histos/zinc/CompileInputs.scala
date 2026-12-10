@@ -16,8 +16,8 @@ import zio.{Chunk, IO, ZIO}
 
 final case class CompileRow(input: CompileInput, value: String)
 
-/** The named inputs of a compile key, stored under the analysis path. The path survives `clean`. The key does not: it
-  * changes on a miss, so it cannot address the previous map.
+/** The named inputs of a compile key, stored under that key. A new analysis directory with the same key finds the
+  * previous map. A changed key has no previous map.
   */
 object CompileInputs:
   def declared(request: CompileRequest, sources: Sha256): List[CompileRow] =
@@ -50,11 +50,11 @@ object CompileInputs:
 
   def explain(
       store: ContentStore,
-      analysis: Path,
+      key: Sha256,
       rows: List[CompileRow],
   ): IO[CompileError, KeyMiss] =
     store
-      .read(slot(analysis))
+      .read(slot(key))
       .mapError(CompileError.Stored(_))
       .map:
         case None        => KeyMiss.NoPrior
@@ -65,12 +65,12 @@ object CompileInputs:
 
   def remember(
       store: ContentStore,
-      analysis: Path,
+      key: Sha256,
       rows: List[CompileRow],
   ): IO[CompileError, Unit] =
     for
       now <- ZIO.clockWith(_.instant)
-      _   <- store.put(slot(analysis), encode(rows), now).mapError(CompileError.Stored(_))
+      _   <- store.put(slot(key), encode(rows), now).mapError(CompileError.Stored(_))
     yield ()
 
   /** SHA-256 of each substituted jar, in the order the compile places them. */
@@ -80,9 +80,10 @@ object CompileInputs:
         .attemptBlocking(histos.jdk.Sha256Digest.of(Chunk.fromArray(Files.readAllBytes(path))))
         .mapError(_ => CompileError.Io(histos.workspace.IoFailure(path, histos.workspace.IoFault.Read)))
 
-  /** Analysis directory, not the compile key. */
-  def slot(analysis: Path): Digest =
-    val text = "compile-inputs\n" + analysis.toAbsolutePath.normalize.toString
+  /** The compile key, not the analysis directory. A new temporary directory with the same key finds the previous map.
+    */
+  def slot(key: Sha256): Digest =
+    val text = "compile-inputs\n" + key.value
     ActionDigest.ofBytes(Chunk.fromArray(text.getBytes(StandardCharsets.UTF_8)))
 
   private[histos] def encode(rows: List[CompileRow]): Chunk[Byte] =

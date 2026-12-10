@@ -202,7 +202,7 @@ object PluginBootstrapSpec extends HistosSpec:
       }
     },
     test("helper drift rebuilds when the publication carries sources") {
-      hosted { (root, _) =>
+      hosted { (root, starts) =>
         for
           api    <- apiJar(root.resolve("api.jar"))
           digest <- digestOf(api)
@@ -221,15 +221,18 @@ object PluginBootstrapSpec extends HistosSpec:
           _      <- write(root.resolve("histos.plugins.scala"), oneShip("drifted"))
           _      <- write(root.resolve("histos.scala"), plainMain)
           loaded <- prepare(root, api, shipJars("drifted", direct, helper))
+          filled <- starts.get
+          _      <- prepare(root, api, shipJars("drifted", direct, helper))
+          warm   <- starts.get
           text   <- token(loaded.build, "demo.Rebuilt$")
-        yield (text, urls(loaded.build).exists(_ == helper))
+        yield (text, urls(loaded.build).exists(_ == helper), filled, warm)
       }.map { ran =>
-        val (text, helperKept) = ran.value
-        assertTrue(text == "rebuilt", !helperKept)
+        val (text, helperKept, filled, warm) = ran.value
+        assertTrue(text == "rebuilt", !helperKept, filled == 3, warm == filled)
       }
     },
     test("a host compiler rebuilds a drifted publication from its recipe") {
-      hosted { (root, _) =>
+      hosted { (root, starts) =>
         for
           api    <- apiJar(root.resolve("api.jar"))
           digest <- digestOf(api)
@@ -243,6 +246,8 @@ object PluginBootstrapSpec extends HistosSpec:
             List(
               "META-INF/histos/plugin.json" -> """{"mode":"rebuildable"}""".getBytes(StandardCharsets.UTF_8),
               "META-INF/histos/rebuild/demo/Rebuilt.scala" -> rebuiltSource.getBytes(StandardCharsets.UTF_8),
+              "META-INF/histos/rebuild/demo/Note.java"     ->
+                "package demo;\npublic class Note {}\n".getBytes(StandardCharsets.UTF_8),
             ),
           )
           payload <- PluginCompileSupport
@@ -251,11 +256,48 @@ object PluginBootstrapSpec extends HistosSpec:
           _      <- write(root.resolve("histos.plugins.scala"), oneShip("drifted"))
           _      <- write(root.resolve("histos.scala"), plainMain)
           loaded <- prepare(root, api, shipJars("drifted", direct, helper), payload = Some(payload))
-          text   <- token(loaded.build, "demo.Rebuilt$")
-        yield (text, urls(loaded.build).exists(_ == helper))
+          filled <- starts.get
+          again  <- prepare(root, api, shipJars("drifted", direct, helper), payload = Some(payload))
+          warm   <- starts.get
+          text   <- token(again.build, "demo.Rebuilt$")
+          record = root.resolve(".histos").resolve("plugins").resolve("helper.jar").resolve("record")
+          prior <- ZIO.attemptBlocking(Files.readString(record)).orDie
+          _     <- pluginJar(
+            helper,
+            other,
+            List(
+              "META-INF/histos/plugin.json" -> """{"mode":"rebuildable"}""".getBytes(StandardCharsets.UTF_8),
+              "META-INF/histos/rebuild/demo/Rebuilt.scala" ->
+                rebuiltSource.replace("rebuilt", "again").getBytes(StandardCharsets.UTF_8),
+              "META-INF/histos/rebuild/demo/Note.java" ->
+                "package demo;\npublic class Note {}\n".getBytes(StandardCharsets.UTF_8),
+            ),
+          )
+          rebuilt <- prepare(root, api, shipJars("drifted", direct, helper), payload = Some(payload))
+          later   <- token(rebuilt.build, "demo.Rebuilt$")
+          drifted <- starts.get
+        yield (
+          text,
+          urls(loaded.build).exists(_ == helper),
+          urls(again.build).exists(_.toString.contains(".histos/plugins")),
+          prior.contains(s"api\t$digest"),
+          filled,
+          warm,
+          later,
+          drifted,
+        )
       }.map { ran =>
-        val (text, helperKept) = ran.value
-        assertTrue(text == "rebuilt", !helperKept)
+        val (text, helperKept, stored, bound, filled, warm, later, drifted) = ran.value
+        assertTrue(
+          text == "rebuilt",
+          !helperKept,
+          stored,
+          bound,
+          filled == 3,
+          warm == filled,
+          later == "again",
+          drifted == warm + 2,
+        )
       }
     },
     test("binary-only helper drift is refused") {

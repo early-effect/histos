@@ -251,8 +251,18 @@ object CompileReplay:
         List("bridge", show(bridge))
     lines.mkString("\n") + "\n"
 
+  private def placed(text: String): Boolean =
+    text.nonEmpty && !text.startsWith("sha256:")
+
   private def show(path: Path): String =
-    path.toAbsolutePath.normalize.toString
+    val text = path.toAbsolutePath.normalize.toString
+    if text.contains("histos-host-compiler") then digestOf(path) else text
+
+  /** A toolchain lease is a new directory every load. The record stores the jar digest so a later classpath hash of a
+    * rebuilt directory does not move with that path.
+    */
+  private def digestOf(path: Path): String =
+    "sha256:" + histos.jdk.Sha256Digest.of(Chunk.fromArray(Files.readAllBytes(path))).value
 
   private def parseToolchain(text: String): Option[RecordedToolchain] =
     val lines = text.split("\n", -1).toList.map(_.trim).filter(_.nonEmpty)
@@ -263,7 +273,9 @@ object CompileReplay:
             case "compiler" :: more =>
               section(more).flatMap: (compiler, afterCompiler) =>
                 afterCompiler match
-                  case "bridge" :: path :: Nil if path.nonEmpty =>
+                  case "bridge" :: path :: Nil
+                      if path.nonEmpty && !path.startsWith("sha256:") &&
+                        runtime.forall(placed) && compiler.forall(placed) =>
                     Some(RecordedToolchain(runtime.map(Path.of(_)), compiler.map(Path.of(_)), Path.of(path)))
                   case _ => None
             case _ => None

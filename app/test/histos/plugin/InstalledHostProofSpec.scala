@@ -4,7 +4,7 @@ import histos.cache.ContentStore
 import histos.central.{Artifact, Layout, Published, Publisher, Revision}
 import histos.cli.ConsentDecision
 import histos.client.CallerFacts
-import histos.jdk.{Jdk, JdkError, Sha256Digest}
+import histos.jdk.{Jdk, JdkError, Sha256, Sha256Digest}
 import histos.load.{BootstrapLoad, BuildCache, BuildClasspath, Loader, PluginFault, PluginRuntime}
 import histos.mcp.McpConsent
 import histos.publish.{EntryBytes, PluginBundle, PluginPublishFault, PluginPublishRequest, SourceBytes, StagedPlugin}
@@ -93,13 +93,13 @@ object InstalledHostProofSpec extends HistosSpec:
           _    <- ZIO.attemptBlocking(Files.createDirectories(root.resolve("cas"))).orDie
           store = ContentStore.in(root.resolve("cas"))
           _ <- TestClock.setTime(when)
-          analysis = root.resolve("analysis")
+          key = Sha256.trusted("ab" * 32)
           remembered <- CompileInputs
-            .remember(store, analysis, List(CompileRow(CompileInput.Sources, "abc")))
+            .remember(store, key, List(CompileRow(CompileInput.Sources, "abc")))
             .either
           listed <- store.list.either
         yield
-          val slot    = CompileInputs.slot(analysis)
+          val slot    = CompileInputs.slot(key)
           val stamped = listed match
             case Right(entries) =>
               entries.exists(entry => entry.digest == slot && entry.lastUsed == when)

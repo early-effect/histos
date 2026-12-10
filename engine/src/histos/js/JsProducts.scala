@@ -61,14 +61,29 @@ object JsProducts:
       tools: List[JsInput],
       observer: Option[JsReady => IO[JsLinkError, Unit]],
   ): ZIO[LockedTools & ContentStore & LinkerStarts & RemoteCache, JsLinkError, JsLinked] =
+    for
+      view <- ZIO.service[LockedTools]
+      selected = request.revision.getOrElse(view.catalog.js.revision)
+      libraries  <- ScalaJs.libraries(request.version, Some(selected)).mapError(JsLinkError.Library(_))
+      identities <- toolIdentity(request, tools)
+      known      <- LinkFreshness.matches(request, selected, libraries, identities)
+      linked     <- known match
+        case Some(hit) => ZIO.succeed(JsLinked(hit.script, hit.key))
+        case None      => linkFresh(request, tools, observer, selected, libraries, identities)
+    yield linked
+
+  private def linkFresh(
+      request: JsLinkRequest,
+      tools: List[JsInput],
+      observer: Option[JsReady => IO[JsLinkError, Unit]],
+      selected: histos.JsVersion,
+      libraries: List[Path],
+      identities: List[Sha256],
+  ): ZIO[ContentStore & LinkerStarts & RemoteCache, JsLinkError, JsLinked] =
     ZIO.scoped:
       for
         scratch <- Workspace.work("histos-js-link").mapError(JsLinkError.Io(_))
-        view    <- ZIO.service[LockedTools]
-        selected = request.revision.getOrElse(view.catalog.js.revision)
-        libraries  <- ScalaJs.libraries(request.version, Some(selected)).mapError(JsLinkError.Library(_))
-        inputs     <- JsInputs.capture(request.classpath ++ libraries, scratch.resolve("inputs"))
-        identities <- toolIdentity(request, tools)
+        inputs  <- JsInputs.capture(request.classpath ++ libraries, scratch.resolve("inputs"))
         key = JsKey.of(
           request.version,
           selected,
@@ -102,6 +117,7 @@ object JsProducts:
               placed <- LinkReplay.load(store, key, destination).mapError(stored).someOrFail(JsLinkError.Bridge)
               _      <- ProductCache.publish(remote, store, key).mapError(carried)
             yield placed
+        _ <- LinkFreshness.record(request, selected, libraries, identities, script, key)
       yield JsLinked(script, key)
 
   private def produce(

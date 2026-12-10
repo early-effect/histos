@@ -96,9 +96,13 @@ object GraphCompile:
           session.repo.resolve(module.baseDirectory).resolve("src"),
           done,
         )
-        _      <- request.report(CompileFeed.Began(module.name, stage.cell.version, stage.cell.platform))
-        result <- reported(work, files, request.report).mapError(ExecutionError.Compile(_))
-        _      <- request.report(
+        result <- reported(
+          work,
+          files,
+          request.report,
+          request.report(CompileFeed.Began(module.name, stage.cell.version, stage.cell.platform)),
+        ).mapError(ExecutionError.Compile(_))
+        _ <- request.report(
           CompileFeed.Cache(module.name, stage.cell.version, stage.cell.platform, result.note)
         )
         recorded = analysisRoot(plan, module.name, stage.cell.version, stage.cell.platform)
@@ -109,14 +113,8 @@ object GraphCompile:
               GraphCompileError.Failed(module.name, stage.cell.version, stage.cell.platform, error)
             )
           )
-        implementation <- CellCapture
-          .implementation(result.cell.classes)
-          .mapError(error =>
-            ExecutionError.Compile(
-              GraphCompileError.Failed(module.name, stage.cell.version, stage.cell.platform, error)
-            )
-          )
-        _ <- request.report(CompileFeed.Done(result.cell))
+        implementation <- remembered(result)
+        _              <- request.report(CompileFeed.Done(result.cell))
       yield StageProduct(
         stage,
         result.cell,
@@ -641,35 +639,36 @@ object GraphCompile:
     val work  =
       CellWork(plan, module, version, platform, plan.repo.resolve(module.baseDirectory).resolve("src"), upstreams)
     hold(module.name) *>
-      (tell(CompileFeed.Began(module.name, version, platform)) *>
-        plan.roots
-          .read(plan.repo, CompilationStage(Cell(module.name, version, platform), SourceSet.Main), plan.generated)
-          .mapError(rootFailure(work, _))
-          .flatMap(files => compileOf(work, files, hear, pulse))).foldZIO(
-        error =>
-          kept(error) match
-            case Some(cellError) =>
-              tell(CompileFeed.Failed(cellError))
-                .as(ScheduleCells.render(upstreams))
-            case None => ZIO.fail(error)
-        ,
-        result =>
-          val paths = upstreams.updated(
-            (module.name, version, platform),
-            result.cell.classes,
-          )
-          val noted = result.miss match
-            case Some(change) =>
-              tell(CompileFeed.Miss(module.name, version, platform, change))
-            case None => ZIO.unit
-          tell(CompileFeed.Cache(module.name, version, platform, result.note)) *> noted *>
-            tell(CompileFeed.Done(result.cell)) *> released.as(ScheduleCells.render(paths)),
-      )
+      plan.roots
+        .read(plan.repo, CompilationStage(Cell(module.name, version, platform), SourceSet.Main), plan.generated)
+        .mapError(rootFailure(work, _))
+        .flatMap(files => compileOf(work, files, hear, pulse, tell(CompileFeed.Began(module.name, version, platform))))
+        .foldZIO(
+          error =>
+            kept(error) match
+              case Some(cellError) =>
+                tell(CompileFeed.Failed(cellError))
+                  .as(ScheduleCells.render(upstreams))
+              case None => ZIO.fail(error)
+          ,
+          result =>
+            val paths = upstreams.updated(
+              (module.name, version, platform),
+              result.cell.classes,
+            )
+            val noted = result.miss match
+              case Some(change) =>
+                tell(CompileFeed.Miss(module.name, version, platform, change))
+              case None => ZIO.unit
+            tell(CompileFeed.Cache(module.name, version, platform, result.note)) *> noted *>
+              tell(CompileFeed.Done(result.cell)) *> released.as(ScheduleCells.render(paths)),
+        )
 
   private def reported(
       work: CellWork,
       files: StageFiles,
       report: CompileFeed => UIO[Unit],
+      admit: UIO[Unit],
   ): ZIO[Fed, GraphCompileError, CellResult] =
     val module   = work.module.name
     val version  = work.version
@@ -684,6 +683,7 @@ object GraphCompile:
             files,
             problem => offer(CompileFeed.Diagnostic(module, version, platform, problem)),
             pulse => offer(CompileFeed.Pulse(module, version, platform, pulse)),
+            admit,
           ).foldCauseZIO(
             cause =>
               result.failCause(cause) *> ZIO
@@ -736,6 +736,7 @@ object GraphCompile:
       toolchain: Option[CapturedToolchain],
       classpath: List[Path],
       note: CacheNote,
+      remembered: Option[Sha256] = None,
   )
 
   /** Classpath checksums and source bytes. `hashes` is the classpath just resolved, so a lock copied before that solve
@@ -815,10 +816,155 @@ object GraphCompile:
       files: StageFiles,
       hear: CompileProblem => Unit,
       onPulse: CompilePulse => Unit,
+      admit: UIO[Unit],
   ): ZIO[Fed, GraphCompileError, CellResult] =
     val CellWork(plan, module, version, platform, _, done) = work
     val failed = (error: CompileError) => GraphCompileError.Failed(module.name, version, platform, error)
     val chain  = Module.chain(module, plan.modules, platform)
+    probe(work, files).flatMap { found =>
+      found.hit match
+        case Some(hit) => remembered(work, hit)
+        case None      =>
+          admit *> compileSlow(work, files, hear, onPulse, failed, chain).flatMap { result =>
+            found.draft match
+              case None        => ZIO.succeed(result)
+              case Some(draft) =>
+                CellCapture
+                  .implementation(result.cell.classes)
+                  .mapError(failed)
+                  .flatMap { sha =>
+                    CellFreshness
+                      .record(draft, result.cell, sha)
+                      .mapError(failed)
+                      .as(result.copy(remembered = Some(sha)))
+                  }
+          }
+    }
+
+  private final case class Probe(draft: Option[CellFreshness.Draft], hit: Option[CellFreshness.Hit])
+
+  /** Stat the freshness record before any jar, class file, or analysis read. */
+  private def probe(work: CellWork, files: StageFiles): ZIO[Fed, GraphCompileError, Probe] =
+    val CellWork(plan, module, version, platform, _, done) = work
+    val chain                                              = Module.chain(module, plan.modules, platform)
+    for
+      sourceInputs <- ZIO.fromEither(files.compileInputs(plan.repo)).mapError(rootFailure(work, _))
+      cells        <- UpstreamCells
+        .read(module, chain, version, platform, done)
+        .provide(ZLayer.succeed(plan.tools))
+      jars = provedJars(plan, module, cells, version, platform)
+      host <- ScalacClasspath.substituted(plan.repo, module, plan.plugins)
+      draft = CellFreshness.Draft(
+        analysisRoot(plan, module.name, version, platform),
+        classRoot(plan, module.name, version, platform),
+        plan.repo,
+        CellFreshness.Header(
+          plan.stamp.token,
+          version.value,
+          platform.token,
+          plan.jdk.version.value,
+          module.flags.canonical,
+        ),
+        jars.getOrElse(Nil),
+        cells.map { cell =>
+          CellFreshness.UpstreamPin(
+            cell.module.name.value,
+            cell.version.value,
+            platform.token,
+            analysis(plan.repo, cell.module.name, cell.version, platform),
+          )
+        },
+        freshnessInputs(files, sourceInputs),
+        host,
+      )
+      hit <- jars match
+        case None    => ZIO.none
+        case Some(_) => CellFreshness.matches(draft)
+    yield Probe(jars.map(_ => draft), hit)
+
+  /** Lock checksums, or nothing when this cone declares no libraries. An unlocked library cell is not guessed. */
+  private def provedJars(
+      plan: CompilePlan,
+      module: Module,
+      cells: List[UpstreamCell],
+      version: ScalaVersion,
+      platform: Platform,
+  ): Option[List[Sha256]] =
+    ScalacClasspath.lockHashes(
+      plan.lock,
+      module,
+      cells,
+      version,
+      platform,
+      ClasspathScope.Compile,
+      plan.plugins,
+    ) match
+      case Some(found) => Some(found)
+      case None        =>
+        val asked = cells.map(_.module) :+ module
+        if asked.forall(_.dependencies.isEmpty) then Some(Nil) else None
+
+  private def freshnessInputs(
+      files: StageFiles,
+      sources: List[CompileSource],
+  ): List[CellFreshness.Input] =
+    val code      = sources.map(source => CellFreshness.Input.File("s", source.identity.id, source.path))
+    val resources = files.resources.map { (name, path) =>
+      CellFreshness.Input.File("r", name.value, path)
+    }
+    val assets = files.assets.map(asset => CellFreshness.Input.Text(asset.name.value, asset.text))
+    code ++ resources ++ assets
+
+  private def remembered(work: CellWork, hit: CellFreshness.Hit): ZIO[Fed, GraphCompileError, CellResult] =
+    val CellWork(plan, module, version, platform, _, done) = work
+    val chain                                              = Module.chain(module, plan.modules, platform)
+    val classes                                            = classRoot(plan, module.name, version, platform)
+    for
+      cells <- UpstreamCells
+        .read(module, chain, version, platform, done)
+        .provide(ZLayer.succeed(plan.tools))
+      assembled <- classpathOf(plan, module, cells, version, platform)
+      paths = CellCapture.classpath(assembled, cells)
+    yield CellResult(
+      CompiledCell(
+        module.name,
+        version,
+        platform,
+        classes,
+        hit.classFiles,
+        hit.key,
+        changed = false,
+        Some(hit.sources),
+        Some(0),
+      ),
+      None,
+      None,
+      None,
+      (classes :: paths).distinct,
+      CacheNote.Disk,
+      remembered = Some(hit.implementation),
+    )
+
+  private def remembered(result: CellResult): ZIO[Any, ExecutionError, Sha256] =
+    val stage = result.cell
+    result.remembered match
+      case Some(sha) => ZIO.succeed(sha)
+      case None      =>
+        CellCapture
+          .implementation(stage.classes)
+          .mapError(error =>
+            ExecutionError.Compile(GraphCompileError.Failed(stage.module, stage.version, stage.platform, error))
+          )
+
+  private def compileSlow(
+      work: CellWork,
+      files: StageFiles,
+      hear: CompileProblem => Unit,
+      onPulse: CompilePulse => Unit,
+      failed: CompileError => GraphCompileError,
+      chain: List[Module],
+  ): ZIO[Fed, GraphCompileError, CellResult] =
+    val CellWork(plan, module, version, platform, _, done) = work
     for
       read <- upstreams(module, chain, version, platform, done, plan)
       cells = read.map(_._1)

@@ -349,7 +349,7 @@ private[histos] object BootstrapLoad:
           plan <- strategy
             .plan(loadContext(request, publication, binding, recipe))
             .mapError(error => LoadError.Plugin(PluginLoadError.Loading(error)))
-          paths <- follow(plan, stamped, session, classpath, path)
+          paths <- follow(plan, stamped, session, classpath, path, request)
         yield paths
 
   private def described(stamped: PluginShips.Stamped): Option[Path] =
@@ -366,6 +366,7 @@ private[histos] object BootstrapLoad:
       session: Option[histos.toolchain.HostCompilerSession],
       classpath: List[Path],
       path: Path,
+      request: Prepare,
   ): ZIO[Scope & BuildCache.Env, LoadError, List[Path]] =
     plan match
       case histos.plugin.PluginLoadPlan.UseExactBinary =>
@@ -377,35 +378,50 @@ private[histos] object BootstrapLoad:
           case None =>
             runtime(classpath, stamped.paths)
           case Some(drift) =>
-            extract(drift.path).flatMap: extracted =>
-              if extracted.sources.isEmpty then ZIO.fail(LoadError.Plugin(drift))
-              else
-                for
-                  classes <- BuildFile.tempDir("histos-rebuild")
-                  _       <- session match
-                    case None =>
-                      BuildCache.compile(extracted.sources, classpath, classes, drift.path.toString)
-                    case Some(hosted) =>
-                      PluginCompiler
-                        .compile(
-                          PluginCompileJob(
-                            ProjectName.trusted("rebuilt"),
-                            hosted,
-                            extracted.root,
-                            extracted.root,
-                            extracted.sources,
-                            classpath,
-                            classes = classes,
-                            analysis = classes.resolve("analysis"),
-                            flags = BuildScalac.bootstrapFlags,
-                          )
-                        )
-                        .mapError:
-                          case PluginCompileError.Host(error) => LoadError.HostCompiler(error)
-                          case other                          =>
-                            LoadError.CompileFailed(List(CompilerMessage.fromCompiler(other.message)))
-                  kept <- runtime(classpath, stamped.paths.filterNot(_ == drift.path))
-                yield kept :+ classes
+            val header = PluginRebuild.Header(
+              Option(drift.path.getFileName).map(_.toString).getOrElse("plugin"),
+              drift.launcher.value,
+              session.map(_.manifest.scalaVersion.value).getOrElse(""),
+              session.map(_.jdk.value).getOrElse(""),
+            )
+            PluginRebuild.matches(request.repo, drift.path, header).flatMap {
+              case Some(classes) =>
+                runtime(classpath, stamped.paths.filterNot(_ == drift.path)).map(_ :+ classes)
+              case None =>
+                extract(drift.path).flatMap: extracted =>
+                  if extracted.sources.isEmpty then ZIO.fail(LoadError.Plugin(drift))
+                  else
+                    val classes  = PluginRebuild.classes(request.repo, drift.path)
+                    val analysis = PluginRebuild.analysis(request.repo, drift.path)
+                    for
+                      _ <- histos.workspace.Workspace.recreate(classes).mapError(LoadError.Io(_))
+                      _ <- histos.workspace.Workspace.recreate(analysis).mapError(LoadError.Io(_))
+                      _ <- session match
+                        case None =>
+                          BuildCache.compile(extracted.sources, classpath, classes, "")
+                        case Some(hosted) =>
+                          PluginCompiler
+                            .compile(
+                              PluginCompileJob(
+                                ProjectName.trusted("rebuilt"),
+                                hosted,
+                                extracted.root,
+                                extracted.root,
+                                extracted.sources,
+                                classpath,
+                                classes = classes,
+                                analysis = analysis,
+                                flags = BuildScalac.bootstrapFlags,
+                              )
+                            )
+                            .mapError:
+                              case PluginCompileError.Host(error) => LoadError.HostCompiler(error)
+                              case other                          =>
+                                LoadError.CompileFailed(List(CompilerMessage.fromCompiler(other.message)))
+                      kept <- runtime(classpath, stamped.paths.filterNot(_ == drift.path))
+                      _    <- PluginRebuild.record(request.repo, drift.path, header)
+                    yield kept :+ classes
+            }
 
   /** Drop a plugin jar that defines a class the running toolchain already loaded. The toolchain copy is the one that
     * runs. This covers the Scala library inside the toolchain jar and every other jar `Boundary.jars` found.

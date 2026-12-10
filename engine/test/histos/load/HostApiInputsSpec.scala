@@ -34,13 +34,13 @@ object HostApiInputsSpec extends HistosSpec:
           _    <- ZIO.attemptBlocking(Files.createDirectories(root.resolve("cas"))).orDie
           store = ContentStore.in(root.resolve("cas"))
           _ <- TestClock.setTime(when)
-          analysis = root.resolve("analysis")
+          key = Sha256.trusted("ab" * 32)
           remembered <- CompileInputs
-            .remember(store, analysis, List(CompileRow(CompileInput.Sources, "abc")))
+            .remember(store, key, List(CompileRow(CompileInput.Sources, "abc")))
             .either
           listed <- store.list.either
         yield
-          val slot = CompileInputs.slot(analysis)
+          val slot = CompileInputs.slot(key)
           assertTrue(
             remembered.isRight,
             listed.exists(

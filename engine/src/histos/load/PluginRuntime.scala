@@ -317,25 +317,6 @@ object PluginRuntime:
             .fromEither(completed.require(cell, link.optimize))
             .map(product => histos.plugin.LinkedScript(cell.module, cell.version, product.script, link.optimize))
         }
-        generated <- ZIO.foreach(
-          completed.nodes.toList.collect { case histos.build.BuildNode.Generate(task) => task }.sortBy(_.render)
-        ) { task =>
-          ZIO
-            .fromEither(completed.require(task))
-            .flatMap(product =>
-              ZIO.foreach(product.locations)(location =>
-                histos.zinc.CellCapture
-                  .implementation(location.path)
-                  .mapError(error =>
-                    ExecutionError.Plugin(
-                      PluginFault
-                        .Tested(histos.testrun.ModuleTestError.Scoped(histos.testrun.ScopedTestFailure.Source(error)))
-                    )
-                  )
-              )
-            )
-            .map(hashes => s"${task.render}:${hashes.map(_.value).mkString(",")}")
-        }
         linkKeys <- ZIO.foreach(links)(link =>
           ZIO
             .fromEither(
@@ -344,6 +325,42 @@ object PluginRuntime:
             )
             .map(_.key.value)
         )
+        basis =
+          completed.stages.toList
+            .sortBy(_._1.toString)
+            .map { (stage, value) =>
+              s"$stage:${value.implementation.value}"
+            }
+            .mkString("\n") + "\n" + linkKeys.mkString("\n") + "\n" + invocation.args.toString
+        taskDir =
+          request.session.repo.resolve(".histos").resolve("tasks").resolve(id.plugin.value).resolve(id.name.value)
+        cachedLines <- TaskFreshness.matches(taskDir, basis)
+        generated   <- cachedLines match
+          case Some(lines) => ZIO.succeed(lines)
+          case None        =>
+            ZIO
+              .foreach(
+                completed.nodes.toList.collect { case histos.build.BuildNode.Generate(task) => task }.sortBy(_.render)
+              ) { task =>
+                ZIO
+                  .fromEither(completed.require(task))
+                  .flatMap(product =>
+                    ZIO.foreach(product.locations)(location =>
+                      histos.zinc.CellCapture
+                        .implementation(location.path)
+                        .mapError(error =>
+                          ExecutionError.Plugin(
+                            PluginFault
+                              .Tested(
+                                histos.testrun.ModuleTestError.Scoped(histos.testrun.ScopedTestFailure.Source(error))
+                              )
+                          )
+                        )
+                    )
+                  )
+                  .map(hashes => s"${task.render}:${hashes.map(_.value).mkString(",")}")
+              }
+              .tap(lines => TaskFreshness.record(taskDir, basis, lines))
         upstream = (completed.stages.toList.sortBy(_._1.toString).map { (stage, value) =>
           s"$stage:${value.api.value}:${value.implementation.value}"
         } ++ generated ++ linkKeys).mkString("\n")

@@ -497,10 +497,10 @@ object JvmCompile:
       )
       output <- found match
         case Right(hit) =>
-          CompileInputs.remember(store, request.analysis, rows).as(hit)
+          CompileInputs.remember(store, key, rows).as(hit)
         case Left(lookup) =>
           for
-            change   <- CompileInputs.explain(store, request.analysis, rows)
+            change   <- CompileInputs.explain(store, key, rows)
             _        <- ZIO.fromEither(TastyProducts.prune(request.classes))
             written  <- compileOnce
             keep     <- stable(request, rows)
@@ -521,7 +521,7 @@ object JvmCompile:
                 produced.bridge,
               ) *>
                 ProductCache.publish(remote, store, produced.key).mapError(carried) *>
-                CompileInputs.remember(store, request.analysis, rows)
+                CompileInputs.remember(store, key, rows)
             )
           yield produced.copy(miss = Some(change), note = CacheNote.Miss(lookup, change, saved))
     yield output
@@ -644,7 +644,10 @@ object JvmCompile:
               if resolved.startsWith(root) then resolved else other.toPath(ref)
 
     def toVirtualFile(path: Path): xsbti.VirtualFile =
-      byPath.getOrElse(path.toAbsolutePath.normalize, other.toVirtualFile(path))
+      val absolute = path.toAbsolutePath.normalize
+      byPath.get(absolute) match
+        case Some(file) => file
+        case None       => SourceRef.file(root, absolute)
   end CheckoutFiles
 
   private def carried(error: RemoteError | CacheError): CompileError =
