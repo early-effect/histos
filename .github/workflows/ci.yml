@@ -91,8 +91,8 @@ jobs:
           chmod +x "$dir/scala-cli"
           "$dir/scala-cli" fmt --check .
       - run: git remote set-head origin --auto
-      - uses: early-effect/histos/.github/actions/setup@da14bde46b51a8ae73bbeba83d654aef6be6f5fb # da14bde46b51a8ae73bbeba83d654aef6be6f5fb
-      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+      - uses: early-effect/histos/.github/actions/setup@8ac5fdbfc02a5035f934a5488a3b2fb43c9236b4 # 8ac5fdbfc02a5035f934a5488a3b2fb43c9236b4
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
           node-version: "25"
       - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
@@ -203,7 +203,7 @@ jobs:
           restore-keys: histos-osv-
       - id: app
         continue-on-error: true
-        uses: actions/create-github-app-token@64ab729a6294000f5aa4a4bc0b73d1f32bc45510 # v3.3.0
+        uses: actions/create-github-app-token@f418cff399f7aef4c2f0ad47e25ca7a6abbdd6fc # v3.4.0
         with:
           client-id: ${{ secrets.HISTOS_APP_ID }}
           private-key: ${{ secrets.HISTOS_APP_PRIVATE_KEY }}
@@ -250,7 +250,7 @@ jobs:
       actions: write
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-      - uses: early-effect/histos/.github/actions/setup@da14bde46b51a8ae73bbeba83d654aef6be6f5fb # da14bde46b51a8ae73bbeba83d654aef6be6f5fb
+      - uses: early-effect/histos/.github/actions/setup@8ac5fdbfc02a5035f934a5488a3b2fb43c9236b4 # 8ac5fdbfc02a5035f934a5488a3b2fb43c9236b4
       - uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         id: store
         with:
@@ -287,7 +287,7 @@ jobs:
       contents: write
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-      - uses: early-effect/histos/.github/actions/setup@da14bde46b51a8ae73bbeba83d654aef6be6f5fb # da14bde46b51a8ae73bbeba83d654aef6be6f5fb
+      - uses: early-effect/histos/.github/actions/setup@8ac5fdbfc02a5035f934a5488a3b2fb43c9236b4 # 8ac5fdbfc02a5035f934a5488a3b2fb43c9236b4
       - run: ./histos deps snapshot --submit
         env:
           GH_TOKEN: ${{ github.token }}
