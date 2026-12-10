@@ -288,6 +288,70 @@ object ScopedRootsSpec extends HistosSpec:
         )
       }
     },
+    test("a listed generation omits an unbuilt file and keeps a leased one") {
+      ZIO.scoped {
+        for
+          repo  <- Workspace.work("histos-listed-generation")
+          graph <- ZIO.fromEither(Projects(module("app", Jvm)(version)))
+          linked = graph.withPlugins(List(RegisteredPlugin(emitted.id, emitted.contribute)(emitted)))
+          roots  = StageRoots.of(linked)
+          source = repo.resolve("app/src/App.scala")
+          task   = PluginTaskId(emitted.id, TaskName("files"))
+          _       <- Workspace.writeString(source, "object App\n")
+          listed  <- roots.read(repo, stage(Platform.Jvm, SourceSet.Main), GeneratedRoots.Listed(Nil))
+          tests   <- roots.read(repo, stage(Platform.Jvm, SourceSet.Test), GeneratedRoots.Listed(Nil))
+          missing <- roots.read(repo, stage(Platform.Jvm, SourceSet.Main), GeneratedRoots.Provided(Nil)).either
+          leased = repo.resolve(".histos/views/Arbitrary.scala")
+          script = repo.resolve(".histos/views/session.js")
+          _     <- Workspace.writeString(leased, "package demo\nobject Generated\n")
+          _     <- Workspace.writeString(script, "view")
+          shown <- roots.read(
+            repo,
+            stage(Platform.Jvm, SourceSet.Main),
+            GeneratedRoots.Listed(
+              List(GeneratedLocation(GeneratedRootId(task, OutputName("source")), OutputKind.File, leased))
+            ),
+          )
+          copied <- roots.read(
+            repo,
+            stage(Platform.Jvm, SourceSet.Test),
+            GeneratedRoots.Listed(
+              List(GeneratedLocation(GeneratedRootId(task, OutputName("resource")), OutputKind.File, script))
+            ),
+          )
+        yield assertTrue(
+          listed.sources == List(PackagedSource("App.scala", source)),
+          tests.sources.isEmpty,
+          tests.resources.isEmpty,
+          missing == Left(StageRootError.MissingGenerated(GeneratedRootId(task, OutputName("source")))),
+          shown.sources.map(_.path).toSet == Set(source, leased),
+          copied.resources == List(ResourceName("apps-browser/counter-view.js") -> script),
+        )
+      }
+    },
+    test("a source listing does not open a symlinked resource") {
+      ZIO.scoped {
+        for
+          repo  <- Workspace.work("histos-resource-symlink")
+          graph <- ZIO.fromEither(Projects(module("app", Jvm)(version)))
+          linked = graph.withPlugins(List(RegisteredPlugin(emitted.id, emitted.contribute)(emitted)))
+          roots  = StageRoots.of(linked)
+          source = repo.resolve("app/src/App.scala")
+          script = repo.resolve("target/mixed/arbitrary.js")
+          _ <- Workspace.writeString(source, "object App\n")
+          _ <- Workspace.createDirectories(script.getParent)
+          _ <- ZIO
+            .attemptBlocking(Files.createSymbolicLink(script, source))
+            .mapError(_ => histos.workspace.IoFailure(script, histos.workspace.IoFault.Write))
+          opened <- roots.read(repo, stage(Platform.Jvm, SourceSet.Test), GeneratedRoots.Listed(Nil)).either
+          listed <- roots.readSources(repo, stage(Platform.Jvm, SourceSet.Test), GeneratedRoots.Listed(Nil))
+        yield assertTrue(
+          opened.left.exists { case StageRootError.Link(_) => true; case _ => false },
+          listed.sources.isEmpty,
+          listed.resources.isEmpty,
+        )
+      }
+    },
     test("conventional resource selection validates only resource entries and refuses reserved plugin metadata") {
       ZIO.scoped {
         for

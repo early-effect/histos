@@ -9,7 +9,7 @@ import histos.suite.HistosSpec
 import histos.workspace.Workspace
 import histos.zinc.GraphCompile
 
-import java.nio.file.{Files, Path}
+import java.nio.file.{Files, LinkOption, Path}
 
 import zio.{Ref, Scope, UIO, ZIO, ZLayer, durationInt}
 import zio.test.*
@@ -231,7 +231,7 @@ object PluginScopedCompileSpec extends HistosSpec:
           effect.provideSomeLayer[histos.testrun.TestExecutionFixtures.Env & Scope](PluginProducts.live)
       yield result
     },
-    test("Scaladoc executes the scoped Main producer without compiling Test sources or using declared output paths") {
+    test("Scaladoc runs the scoped Main producer, publishes an ordinary source, and does not compile Test") {
       for
         calls    <- Ref.make(0)
         observed <- Ref.make(List.empty[CellClasspath])
@@ -274,11 +274,15 @@ object PluginScopedCompileSpec extends HistosSpec:
               count   <- calls.get
               facts   <- observed.get
               files   <- ZIO.attemptBlocking {
-                val classes = GraphCompile.classesDir(fixture.repo, name, version, Jvm)
+                val classes   = GraphCompile.classesDir(fixture.repo, name, version, Jvm)
+                val generated = fixture.repo.resolve("generated/Generated.scala")
+                val published = Files.isRegularFile(generated, LinkOption.NOFOLLOW_LINKS) &&
+                  !Files.isSymbolicLink(generated) &&
+                  Files.readString(generated).contains("def value: Int = 42")
                 (
                   Files.isRegularFile(classes.resolve("demo/Generated.class")),
                   Files.isRegularFile(fixture.repo.resolve(".histos/doc/app/3.10.1/jvm/index.html")),
-                  Files.isSymbolicLink(fixture.repo.resolve("generated/Generated.scala")),
+                  published,
                   !Files.exists(histos.testrun.TestCompile.testClasses(fixture.repo, name, version, Jvm)),
                   Files.isRegularFile(fixture.repo.resolve(".histos/doc/app/3.10.1/js/index.html")),
                   !Files.exists(histos.testrun.TestCompile.testClasses(fixture.repo, name, version, Js)),

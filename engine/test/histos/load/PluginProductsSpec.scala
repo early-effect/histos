@@ -5,7 +5,7 @@ import histos.plugin.*
 import histos.schedule.PluginManifest
 import histos.suite.HistosSpec
 import histos.workspace.IoFault
-import java.nio.file.{Files, Path}
+import java.nio.file.{Files, LinkOption, Path}
 import zio.*
 import zio.test.*
 
@@ -237,6 +237,73 @@ object PluginProductsSpec extends HistosSpec:
         PluginProducts.validateReport(outputs, duplicate) == Left(PluginRunError.ExtraOutput("page.txt")),
         PluginProducts.validateReport(outputs, PluginOutput("", Nil, Nil)).isLeft,
       )
+    },
+    test("declared outputs and the generation pointer are ordinary files") {
+      ProductFixture.use: fixture =>
+        val home                     = PluginProductFiles.anchor(fixture.root, ProductFixture.task)
+        def ordinaryFile(path: Path) =
+          fixture.io(Files.isRegularFile(path, LinkOption.NOFOLLOW_LINKS) && !Files.isSymbolicLink(path))
+        def ordinaryDirectory(path: Path) =
+          fixture.io(Files.isDirectory(path, LinkOption.NOFOLLOW_LINKS) && !Files.isSymbolicLink(path))
+        for
+          _          <- fixture.produce("first")
+          page       <- ordinaryFile(fixture.root.resolve("page.txt"))
+          site       <- ordinaryDirectory(fixture.root.resolve("site"))
+          pointer    <- ordinaryFile(home.resolve("current"))
+          generation <- PluginProductFiles.readPointer(home)
+          real       <- generation match
+            case Some(path) => ordinaryDirectory(path)
+            case None       => ZIO.succeed(false)
+          text <- fixture.io(Files.readString(home.resolve("current")).trim)
+          _    <- fixture.produce("second")
+          next <- PluginProductFiles.readPointer(home)
+          body <- fixture.read("page.txt")
+        yield assertTrue(
+          page,
+          site,
+          pointer,
+          real,
+          generation.exists(path => text == path.toString),
+          next != generation,
+          body == "second",
+        )
+    },
+    test("the next commit replaces a legacy symlink publication with ordinary files") {
+      ProductFixture.use: fixture =>
+        val home    = PluginProductFiles.anchor(fixture.root, ProductFixture.task)
+        val current = home.resolve("current")
+        for
+          _          <- fixture.produce("old")
+          generation <- PluginProductFiles
+            .readPointer(home)
+            .flatMap:
+              case Some(path) => ZIO.succeed(path)
+              case None       => ZIO.fail(ProductError.Missing(current))
+          _ <- fixture.io:
+            Files.delete(current)
+            Files.createSymbolicLink(current, generation)
+          _ <- ZIO.foreachDiscard(ProductFixture.task.outputs): output =>
+            val target   = fixture.root.resolve(output.path.value)
+            val expected = PluginProductFiles.destination(current.resolve("outputs"), output)
+            val replace  = output.kind match
+              case OutputKind.File      => PluginProductFiles.unlinkFile(target)
+              case OutputKind.Directory => PluginProductFiles.delete(fixture.root, target)
+            replace *> fixture.io(Files.createSymbolicLink(target, expected))
+          _           <- fixture.produce("new")
+          page        <- fixture.read("page.txt")
+          index       <- fixture.read("site/index.html")
+          pageLink    <- fixture.io(Files.isSymbolicLink(fixture.root.resolve("page.txt")))
+          siteLink    <- fixture.io(Files.isSymbolicLink(fixture.root.resolve("site")))
+          currentLink <- fixture.io(Files.isSymbolicLink(current))
+          currentFile <- fixture.io(Files.isRegularFile(current, LinkOption.NOFOLLOW_LINKS))
+        yield assertTrue(
+          page == "new",
+          index == "new",
+          !pageLink,
+          !siteLink,
+          !currentLink,
+          currentFile,
+        )
     },
     test("a lease pins one complete generation and prevents clean until its scope closes") {
       ProductFixture.use: fixture =>

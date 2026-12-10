@@ -43,6 +43,10 @@ enum GeneratedRoots:
   case Existing
   case Provided(locations: List[GeneratedLocation])
 
+  /** An editor listing. A root with no location uses the declared path, and a missing file is absent. */
+  case Listed(locations: List[GeneratedLocation])
+end GeneratedRoots
+
 final case class StageFiles(
     sources: List[PackagedSource],
     resources: List[(ResourceName, Path)],
@@ -130,14 +134,34 @@ final class StageRoots private (graph: ProjectGraph):
   def read(repo: Path, stage: CompilationStage): IO[StageRootError, StageFiles] =
     read(repo, stage, GeneratedRoots.Existing)
 
-  /** Provided locations are validated committed generations, acquired through the producer's read lease. */
+  /** `Provided` locations are committed generations under the producer's read lease. `Listed` keeps a missing
+    * generation out of the inventory.
+    */
   def read(repo: Path, stage: CompilationStage, generated: GeneratedRoots): IO[StageRootError, StageFiles] =
+    ZIO.fromEither(inventory(stage)).flatMap(collect(repo, stage, generated, _))
+
+  /** Source roots only. A resource path is not part of an editor source list. */
+  def readSources(
+      repo: Path,
+      stage: CompilationStage,
+      generated: GeneratedRoots,
+  ): IO[StageRootError, StageFiles] =
+    ZIO
+      .fromEither(inventory(stage))
+      .flatMap: found =>
+        collect(repo, stage, generated, found.filter(_.kind == RootKind.Sources))
+
+  private def collect(
+      repo: Path,
+      stage: CompilationStage,
+      generated: GeneratedRoots,
+      roots: List[StageRoot],
+  ): IO[StageRootError, StageFiles] =
     for
-      roots    <- ZIO.fromEither(inventory(stage))
       resolved <- ZIO.foreach(roots)(resolve(repo, _, generated))
       (files, directories) = roots.zip(resolved).partition(_._1.extent == OutputKind.File)
       managed  <- ManagedRoots.project(repo, files.map(_._2).toSet, directories.map(_._2).toSet).mapError(managedError)
-      selected <- ZIO.foreach(roots.zip(resolved))((root, path) => readRoot(stage, root, path, managed))
+      selected <- ZIO.foreach(roots.zip(resolved))((root, path) => readRoot(stage, root, path, managed, generated))
       replacements = roots
         .zip(selected)
         .collect { case (root, files) if root.origin == StageOrigin.Unmanaged => files.sources }
@@ -208,15 +232,29 @@ final class StageRoots private (graph: ProjectGraph):
       case StageOrigin.Generated(task, output) =>
         generated match
           case GeneratedRoots.Existing            => ZIO.succeed(repo.resolve(root.path.value))
-          case GeneratedRoots.Provided(locations) =>
-            val id = GeneratedRootId(task, output)
-            locations.filter(_.id == id) match
-              case Nil             => ZIO.fail(StageRootError.MissingGenerated(id))
-              case location :: Nil =>
-                if location.kind == root.extent then ZIO.succeed(location.path)
-                else ZIO.fail(StageRootError.OutputKindMismatch(id, root.extent, location.kind))
-              case _ :: _ :: _ => ZIO.fail(StageRootError.DuplicateGenerated(id))
+          case GeneratedRoots.Provided(locations) => located(repo, root, task, output, locations, generated)
+          case GeneratedRoots.Listed(locations)   => located(repo, root, task, output, locations, generated)
       case StageOrigin.Conventional(_) | StageOrigin.Declared | StageOrigin.Unmanaged => ordinary(repo, root)
+
+  private def located(
+      repo: Path,
+      root: StageRoot,
+      task: histos.plugin.PluginTaskId,
+      output: histos.plugin.OutputName,
+      locations: List[GeneratedLocation],
+      mode: GeneratedRoots,
+  ): IO[StageRootError, Path] =
+    val id = GeneratedRootId(task, output)
+    locations.filter(_.id == id) match
+      case Nil =>
+        mode match
+          case GeneratedRoots.Listed(_)                             => ZIO.succeed(repo.resolve(root.path.value))
+          case GeneratedRoots.Existing | GeneratedRoots.Provided(_) =>
+            ZIO.fail(StageRootError.MissingGenerated(id))
+      case location :: Nil =>
+        if location.kind == root.extent then ZIO.succeed(location.path)
+        else ZIO.fail(StageRootError.OutputKindMismatch(id, root.extent, location.kind))
+      case _ :: _ :: _ => ZIO.fail(StageRootError.DuplicateGenerated(id))
 
   private def ordinary(repo: Path, root: StageRoot): IO[StageRootError, Path] =
     val primary = repo.resolve(root.path.value)
@@ -232,7 +270,12 @@ final class StageRoots private (graph: ProjectGraph):
           StageOrigin.Generated(_, _) =>
         ZIO.succeed(primary)
 
-  private def readEntries(root: StageRoot, resolved: Path, managed: ManagedRoots): IO[StageRootError, List[Path]] =
+  private def readEntries(
+      root: StageRoot,
+      resolved: Path,
+      managed: ManagedRoots,
+      generated: GeneratedRoots,
+  ): IO[StageRootError, List[Path]] =
     (for
       path    <- ZIO.fromEither(managed.at(resolved))
       entries <- root.extent match
@@ -266,7 +309,10 @@ final class StageRoots private (graph: ProjectGraph):
                 root match
                   case StageRoot.Sources(_, StageLayout.Main | StageLayout.Test, _) => absent
                   case _                                                            => missing
-              case StageOrigin.Generated(_, _) => missing
+              case StageOrigin.Generated(_, _) =>
+                generated match
+                  case GeneratedRoots.Listed(_)                             => absent
+                  case GeneratedRoots.Existing | GeneratedRoots.Provided(_) => missing
 
   private def managedError(failure: IoFailure): StageRootError = failure.fault match
     case IoFault.Link    => StageRootError.Link(failure.path)
@@ -278,17 +324,22 @@ final class StageRoots private (graph: ProjectGraph):
       root: StageRoot,
       resolved: Path,
       managed: ManagedRoots,
+      generated: GeneratedRoots,
   ): IO[StageRootError, StageFiles] =
     for
-      entries <- readEntries(root, resolved, managed)
+      entries <- readEntries(root, resolved, managed, generated)
       files   <- root match
         case StageRoot.SourceFile(_, entry, _) =>
-          ZIO.succeed(StageFiles(List(PackagedSource(entry.value, resolved)), Nil, Nil))
+          val packaged =
+            if entries.isEmpty then Nil else List(PackagedSource(entry.value, resolved))
+          ZIO.succeed(StageFiles(packaged, Nil, Nil))
         case StageRoot.ResourceFile(_, name, _) =>
-          ZIO
-            .fromEither(Resources.validate(name, resolved))
-            .mapError(StageRootError.Resource(_))
-            .map(valid => StageFiles(Nil, List(valid -> resolved), Nil))
+          if entries.isEmpty then ZIO.succeed(StageFiles(Nil, Nil, Nil))
+          else
+            ZIO
+              .fromEither(Resources.validate(name, resolved))
+              .mapError(StageRootError.Resource(_))
+              .map(valid => StageFiles(Nil, List(valid -> resolved), Nil))
         case StageRoot.Sources(_, layout, _) =>
           val sources = Sources.declared(resolved, entries, layout, stage.cell.version, stage.cell.platform)
           ZIO.succeed(StageFiles(sources, Nil, Nil))

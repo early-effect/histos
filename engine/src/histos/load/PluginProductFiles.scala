@@ -3,7 +3,7 @@ package histos.load
 import histos.jdk.Sha256Digest
 import histos.plugin.*
 import histos.workspace.{IoFailure, IoFault, ManagedRoots}
-import java.nio.file.{Files, LinkOption, Path}
+import java.nio.file.{Files, LinkOption, Path, StandardCopyOption}
 import java.nio.charset.StandardCharsets.UTF_8
 import scala.jdk.CollectionConverters.*
 import zio.*
@@ -100,23 +100,58 @@ private[load] object PluginProductFiles:
     val key = Sha256Digest.of(Chunk.fromArray(identity.getBytes(UTF_8))).value
     repo.toAbsolutePath.normalize.resolve(".histos/products").resolve(key)
 
-  /** Resolve only the two publication links that Histos wrote for this declared output. */
-  def published(repo: Path, task: DeclaredTask, output: DeclaredOutput): IO[ProductError, Path] =
-    val base        = repo.toAbsolutePath.normalize
-    val home        = anchor(base, task)
-    val logical     = base.resolve(output.path.value)
+  /** The current generation is one absolute path in `current`. A leftover symlink is still read so the next commit can
+    * replace it.
+    */
+  def readPointer(home: Path): IO[ProductError, Option[Path]] =
     val current     = home.resolve("current")
     val generations = home.resolve("generations")
+    io(current, IoFault.Stat):
+      if Files.notExists(current, NoLinks) then Right(Option.empty[Path])
+      else if Files.isSymbolicLink(current) then Right(Some(Files.readSymbolicLink(current)))
+      else if Files.isRegularFile(current, NoLinks) then
+        val text = new String(Files.readAllBytes(current), UTF_8).trim
+        if text.isEmpty then Left(ProductError.UnsafePath(current))
+        else Right(Some(Path.of(text)))
+      else Left(ProductError.UnsafePath(current))
+    .flatMap(ZIO.fromEither(_))
+      .flatMap:
+        case None      => ZIO.succeed(None)
+        case Some(raw) =>
+          val root       = generations.toAbsolutePath.normalize
+          val generation = if raw.isAbsolute then raw.normalize else raw
+          io(current, IoFault.Stat):
+            val parent = Option(generation.getParent)
+            if raw.isAbsolute && parent.contains(root) &&
+              (Files.isDirectory(generation, NoLinks) || Files.notExists(generation, NoLinks))
+            then Right(generation)
+            else Left(ProductError.UnsafePath(current))
+          .flatMap(parsed => ZIO.fromEither(parsed).map(Some(_)))
+
+  def writePointer(temporary: Path, current: Path, generation: Path): IO[ProductError, Unit] =
+    io(temporary, IoFault.Write)(
+      Files.write(temporary, (generation.toAbsolutePath.normalize.toString + "\n").getBytes(UTF_8))
+    ) *>
+      io(current, IoFault.Write)(
+        Files.move(temporary, current, StandardCopyOption.ATOMIC_MOVE, StandardCopyOption.REPLACE_EXISTING)
+      ).unit
+
+  /** The real generation file for an output. A declared symlink is accepted only when it is the legacy pointer. */
+  def published(repo: Path, task: DeclaredTask, output: DeclaredOutput): IO[ProductError, Path] =
+    val base    = repo.toAbsolutePath.normalize
+    val home    = anchor(base, task)
+    val logical = base.resolve(output.path.value)
+    val current = home.resolve("current")
     for
-      _     <- ancestors(base, logical.getParent) *> ancestors(base, generations)
-      alias <- io(logical, IoFault.Read)(Files.readSymbolicLink(logical))
-      _ <- ZIO.fail(ProductError.Unmanaged(logical)).unless(alias == destination(current.resolve("outputs"), output))
-      generation <- io(current, IoFault.Read)(Files.readSymbolicLink(current))
-      _          <- ZIO
-        .fail(ProductError.UnsafePath(current))
-        .unless(
-          generation.isAbsolute && generation == generation.normalize && generation.getParent == generations
-        )
+      _    <- ancestors(base, logical.getParent) *> ancestors(base, home.resolve("generations"))
+      link <- io(logical, IoFault.Stat)(Files.isSymbolicLink(logical))
+      _    <- ZIO.whenDiscard(link):
+        io(logical, IoFault.Read)(Files.readSymbolicLink(logical)).flatMap: alias =>
+          if alias == destination(current.resolve("outputs"), output) then ZIO.unit
+          else ZIO.fail(ProductError.Unmanaged(logical))
+      generation <- readPointer(home).flatMap:
+        case Some(path) => ZIO.succeed(path)
+        case None       => ZIO.fail(ProductError.Missing(current))
     yield destination(generation.resolve("outputs"), output)
 
   /** Preserve declared File names for suffix-sensitive tools. */
