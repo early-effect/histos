@@ -208,10 +208,10 @@ object CompileReplay:
       recordedToolchain(request.analysis) match
         case None        => None
         case Some(tools) =>
-          Some(
+          countProducts(request.classes).toOption.map: count =>
             CompileOutput(
               request.classes,
-              0,
+              count,
               key,
               changed = false,
               sources = Some(SourceCount(0, request.sources.size)),
@@ -222,9 +222,10 @@ object CompileReplay:
               tools.bridge,
               CacheNote.Disk,
             )
-          )
 
-  /** One directory entry is enough. A full walk is the data a hit does not use. */
+  /** One directory entry proves the cell is occupied. The product count is a separate walk: a hit that reports zero
+    * class files is an empty cell, and a test run treats that as no suite.
+    */
   private def occupied(classes: Path): Boolean =
     ManagedRoots.directory(Origin.BuildProducts, classes).flatMap(_.nonEmptyDirectory).getOrElse(false)
 
