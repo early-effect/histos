@@ -10,6 +10,7 @@ import histos.{
   ProjectTaskPlan,
   Resolution,
   TaskHandoff,
+  VerifyClean,
   TaskTransfer,
   VerifyCheck,
   VerifyRun,
@@ -72,8 +73,10 @@ private[histos] object Verify:
           ZIO.fromOption(plan.jobs.find(_.name.key == name.key)).orElseFail(s"unknown verify job ${name.value}")
         )
         tasks = selected.fold(plan.tasks)(_.tasks)
-        result <-
-          if tasks.isEmpty && !plan.foldsSuite(loaded.graph) then ZIO.succeed(CallResult.reported())
+        prepared <- cleaned(repo, loaded, job, say)
+        result   <-
+          if CliExit.from(prepared) != CliExit.Success then ZIO.succeed(prepared)
+          else if tasks.isEmpty && !plan.foldsSuite(loaded.graph) then ZIO.succeed(prepared)
           else
             for
               initial <- imports(repo, plan, selected)
@@ -128,6 +131,26 @@ private[histos] object Verify:
       message => say(Message.Done(CallResult.reported(message))),
       result => say(Message.Done(result)),
     )
+
+  /** A full verify honors [[ProjectGraph.verifyClean]]. A `--job` slice leaves products and the store. */
+  private def cleaned(
+      repo: Path,
+      loaded: LoadedBuild,
+      job: Option[JobName],
+      say: Say,
+  ): ZIO[Ran, String, CallResult] =
+    if job.isDefined then ZIO.succeed(CallResult.reported())
+    else
+      loaded.graph.verifyClean match
+        case VerifyClean.Off      => ZIO.succeed(CallResult.reported())
+        case VerifyClean.Products =>
+          AliasCalls
+            .relay(say)(nested => Calls.clean(repo, loaded.graph, Nil, nested, loaded.plugins))
+            .mapError(_.message)
+        case VerifyClean.Full =>
+          AliasCalls
+            .relay(say)(nested => Calls.cleanFull(repo, nested, Some(loaded)))
+            .mapError(_.message)
 
   private[cli] enum Outcome:
     case Passed(product: Option[StageProduct])

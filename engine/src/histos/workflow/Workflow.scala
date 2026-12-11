@@ -33,6 +33,7 @@ import histos.{
   Resolution,
   RunnerTools,
   ToolRevision,
+  VerifyClean,
   VerifyRun,
   VerifyTask,
 }
@@ -1623,7 +1624,14 @@ object Workflow:
                else if semver then List(SupplyYaml.jobTokenEnv)
                else Nil) ++
       (if semver then List(prBaseEnv) else Nil) ++ cacheEnv ++ HandoffYaml.environment(imports)
-    val cli    = if plan.together then "./histos verify" else s"./histos verify --job ${job.name.value}"
+    val cli   = if plan.together then "./histos verify" else s"./histos verify --job ${job.name.value}"
+    val clean =
+      if plan.together then
+        graph.verifyClean match
+          case VerifyClean.Off      => Nil
+          case VerifyClean.Products => List("      - run: ./histos clean")
+          case VerifyClean.Full     => List("      - run: ./histos clean --full")
+      else Nil
     val needs  = if folded then Nil else "affected" :: (compileGate(graph) ++ job.needs.map(_.value)).distinct
     val format = if folded && formatJobName(graph).isDefined then script(scalaCliCheck(graph)) else Nil
     val deps   = if folded then coursierStep(graph.resolution) else Nil
@@ -1637,7 +1645,7 @@ object Workflow:
         .steps(graph) ++ verifyTools(graph, job, testStages, lock) ++ deps ++ store ++ prepare ++ imports.flatMap(
         HandoffYaml.download
       ) ++
-      List(s"      - run: $cli") ++ HandoffYaml.step(exports) ++
+      clean ++ List(s"      - run: $cli") ++ HandoffYaml.step(exports) ++
       (if env.nonEmpty then "        env:" :: env else Nil) ++ proof ++ exports.flatMap(HandoffYaml.upload) ++ save)
       .mkString("\n")
 

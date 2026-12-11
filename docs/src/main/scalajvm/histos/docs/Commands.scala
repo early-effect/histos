@@ -438,6 +438,11 @@ the client attaches to the daemon, and the daemon runs the checks as the command
 themselves. A test cell uses the same cache as a main cell. A fresh compile happens
 only when that cell has no stored result.
 
+A build can ask that full verify clean first. `verifyClean(VerifyClean.Products)` is
+`histos clean`. `verifyClean(VerifyClean.Full)` is `histos clean --full`: products go,
+and this repository is forgotten in the content store, so the compile cannot restore
+a previous result. `verify --job` does not clean.
+
 A full run with no prerequisites is one composition. It compiles, then runs
 supply-chain, workflow, and versions together. Semver runs after that group, then
 Scaladoc, because those two compile the same cells. One member's failure does not

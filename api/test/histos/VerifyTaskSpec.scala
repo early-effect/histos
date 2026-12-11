@@ -230,6 +230,14 @@ object VerifyTaskSpec extends HistosSpec:
         blocked.left.toOption.contains(BuildError.PluginGraph(PluginGraphFault.ReservedJob(reserved))),
       )
     },
+    test("verify cleans only when the build asks") {
+      val off  = Projects.verify(VerifyTask.InProcess(JobName("test"), VerifyRun.Tests(TestSelection())))(api)
+      val full = Projects.verifyClean(VerifyClean.Full)(api)
+      assertTrue(
+        off.map(_.verifyClean) == Right(VerifyClean.Off),
+        full.map(_.verifyClean) == Right(VerifyClean.Full),
+      )
+    },
     test("a plugin job cannot reuse a verify task's job name") {
       val job   = registered(TaskJob(JobName("client"), TaskName("pack")))
       val graph = ProjectGraph.trusted(

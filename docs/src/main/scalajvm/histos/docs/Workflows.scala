@@ -56,9 +56,10 @@ the next job. There is no generated `publish` job, and Histos does not generate 
 `client` job.
 
 The `verify` job runs a single `./histos verify` step. It restores the compile store
-once and prepares tools selected by the checks. The command loads the build once
-and reports each check by name as it finishes. With separate jobs, `compile` saves
-the compile store key.
+once and prepares tools selected by the checks. A build that sets
+`verifyClean(VerifyClean.Full)` forgets that restored store before it compiles.
+The command loads the build once and reports each check by name as it finishes.
+With separate jobs, `compile` saves the compile store key.
 
 The default checks are `supply-chain` and `workflow`; a catalog with ships adds
 `versions` and `semver-check`, and `docCheck` adds `scaladoc`. `SupplyChain.checkName`
