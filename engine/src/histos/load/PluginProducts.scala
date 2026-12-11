@@ -388,9 +388,14 @@ final class PluginProducts private (
         ).unit
       yield ()
 
-  /** macOS rename refuses to replace a directory symlink, so that link is removed before the tree moves into place. */
+  /** macOS rename refuses to replace a directory symlink, so that link is removed before the tree moves into place. The
+    * parent is created first: a fresh checkout has no `target` directory, and the move then fails on `target/site`.
+    */
   private def placeTree(base: Path, scratch: Path, source: Path, target: Path): IO[ProductError, Unit] =
-    ZIO.scoped:
+    val parent = Option(target.getParent)
+      .fold[IO[ProductError, Unit]](ZIO.fail(ProductError.UnsafePath(target))): parent =>
+        io(parent, IoFault.Create)(Files.createDirectories(parent)).unit
+    parent *> ZIO.scoped:
       for
         temporary <- ZIO.acquireRelease(
           io(scratch, IoFault.Temp)(Files.createTempDirectory(scratch, ".tree-"))

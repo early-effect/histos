@@ -238,6 +238,29 @@ object PluginProductsSpec extends HistosSpec:
         PluginProducts.validateReport(outputs, PluginOutput("", Nil, Nil)).isLeft,
       )
     },
+    test("a Directory is published when its parent directory does not exist") {
+      ProductFixture.use: fixture =>
+        val task = DeclaredTask(
+          TaskName("site"),
+          Seal.Hermetic,
+          Set.empty,
+          Nil,
+          List(DeclaredOutput.Directory(OutputName("site"), RepoPath("target/site"))),
+          Nil,
+        )
+        val request = ProductRequest(fixture.root, task, InvocationId.derive("nested-site"))
+        val report  = PluginOutput("site", Nil, List(WrittenDirectory(OutputName("site"), RepoPath("target/site"))))
+        ZIO.scoped:
+          for
+            absent <- fixture.io(!Files.exists(fixture.root.resolve("target")))
+            staged <- fixture.products.stage(request)
+            site   <- ZIO.fromEither(staged.destinations.directory(OutputName("site"))).mapError(ProductError.Report(_))
+            _      <- fixture.write(site.resolve("index.html"), "nested")
+            manifest <- fixture.products.seal(staged, report)
+            _        <- fixture.products.commit(staged, manifest)
+            text     <- fixture.read("target/site/index.html")
+          yield assertTrue(absent, text == "nested")
+    },
     test("declared outputs and the generation pointer are ordinary files") {
       ProductFixture.use: fixture =>
         val home                     = PluginProductFiles.anchor(fixture.root, ProductFixture.task)
