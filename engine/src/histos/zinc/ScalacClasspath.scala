@@ -32,7 +32,7 @@ object ScalacClasspath:
   /** Checksums already in the lock, in the order [[of]] would fetch them. Nothing is opened. None when a cell is
     * absent, so the caller fetches instead of inventing a key.
     */
-  private[zinc] def lockHashes(
+  private[histos] def lockHashes(
       lock: DependencyLock,
       module: Module,
       upstream: List[UpstreamCell],

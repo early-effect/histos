@@ -56,9 +56,10 @@ the next job. There is no generated `publish` job, and Histos does not generate 
 `client` job.
 
 The `verify` job runs a single `./histos verify` step. It restores the compile store
-once and prepares tools selected by the checks. The command loads the build once
-and reports each check by name as it finishes. With separate jobs, `compile` saves
-the compile store key.
+once and prepares tools selected by the checks. A build that sets
+`verifyClean(VerifyClean.Full)` forgets that restored store before it compiles.
+The command loads the build once and reports each check by name as it finishes.
+With separate jobs, `compile` saves the compile store key.
 
 The default checks are `supply-chain` and `workflow`; a catalog with ships adds
 `versions` and `semver-check`, and `docCheck` adds `scaladoc`. `SupplyChain.checkName`
@@ -119,8 +120,9 @@ cancelled, or is skipped. Require `verify` and, when emitted, `test`.
 An explicit `Together` projection whose final task is `VerifyRun.Tests(TestSelection())`
 can cover both stock jobs. It does so when every module uses the ordinary suite lane,
 there are no matrix splits, and cache promotion uses the default `Rebuild` strategy.
-`verify` compiles main and test classes once before running project tasks. The
-semver check, Scaladoc and suite use those products in the same invocation. The
+`verify` runs `compile --tests` and then the project tasks in one JVM. Supply-chain,
+workflow, and versions run together. Semver, Scaladoc, and the suite are the ordinary
+commands after that, and they read the compile cache. The
 suite runs in full on pull requests. CI runs the format check and saves the compile
 store in `verify`; it emits `affected` only for a contributed job that needs it.
 

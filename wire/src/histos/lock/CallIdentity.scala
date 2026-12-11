@@ -48,6 +48,8 @@ object CallIdentity:
       case Call.CacheVerify(_)                            => CommandIdentity.Other(CommandToken("cache-verify"))
       case Call.Bsp                                       => CommandIdentity.Other(CommandToken("bsp"))
       case Call.Catalog(_)                                => CommandIdentity.Other(CommandToken("complete"))
+      case Call.Verify(_)                                 => CommandIdentity.Other(CommandToken("verify"))
+      case Call.Alias(name)                               => other(name.value, name.value)
 
   def words(call: Call): List[String] =
     call match
@@ -109,6 +111,8 @@ object CallIdentity:
           case CatalogQuery.Modules        => List("complete", "modules")
           case CatalogQuery.Plugins        => List("complete", "plugins")
           case CatalogQuery.Flags(command) => List("complete", "flags", command)
+      case Call.Verify(job) => "verify" :: job.toList.map(_.value)
+      case Call.Alias(name) => List(name.value)
 
   def rerun(call: Call, mode: LockMode): String =
     val (command, arguments) = words(call).span(_ != "--")

@@ -114,129 +114,376 @@ private[histos] object TestCompile:
           basePaths,
         )
           .mapError(ExecutionError.Test(_))
-        identities <- ZIO.foreach(paths)(CellCapture.implementation(_).mapError(failed))
-        jars       <- ZIO.filter(paths)(path =>
-          ZIO
-            .attemptBlocking(Files.isRegularFile(path))
-            .mapError(_ => failed(CompileError.Io(IoFailure(path, IoFault.Stat))))
-        )
-        hashes     <- CompileInputs.jarBytes(jars).mapError(failed)
-        signatures <- ZIO.foreach((main :: selected).distinct): product =>
-          ZIO
-            .attemptBlocking(histos.zinc.UpstreamApis.readAnalysis(product.analysis))
-            .mapError(_ => failed(CompileError.Io(IoFailure(product.analysis, IoFault.Read))))
-            .flatMap:
-              case Some(found)                              => ZIO.succeed(found)
-              case None if product.compiled.classFiles == 0 => ZIO.succeed(Nil)
-              case None => ZIO.fail(failed(CompileError.Io(IoFailure(product.analysis, IoFault.Read))))
-        classes  = testClasses(session.repo, cell.module, cell.version, cell.platform)
-        analysis = testAnalysis(session.repo, cell.module, cell.version, cell.platform)
-        _      <- execution.report(histos.zinc.CompileFeed.Began(cell.module, cell.version, cell.platform))
-        _      <- CellCapture.refreshCompileTime(analysis, classes, identities).mapError(failed)
-        result <-
-          if files.sources.isEmpty then
-            for
-              _ <- Workspace.recreate(classes).mapError(error => failed(CompileError.Io(error)))
-              _ <- Workspace.recreate(analysis).mapError(error => failed(CompileError.Io(error)))
-              _ <- ZIO.fromEither(ApiDigest.writeEmpty(analysis)).mapError(failed)
-              _ <- ZIO.fromEither(ProductDigest.write(analysis, classes, session.repo)).mapError(failed)
-            yield (
-              CompiledCell(
-                cell.module,
-                cell.version,
-                cell.platform,
-                classes,
-                0,
-                None,
-                false,
-                Some(histos.zinc.SourceCount(0, 0)),
-                Some(0),
-              ),
-              Option.empty[histos.zinc.CompileOutput],
-            )
-          else
-            val compile = CompileRequest(
-              CompileToolchain(cell.version, cell.platform, session.jdk, module.flags),
-              sourceInputs.map(_.path),
-              paths,
-              classes,
-              analysis,
-              hashes,
-              (main :: selected).map(_.api) ++ identities,
-              permitted = host,
-              checkout = session.repo,
-              upstream = signatures.flatten,
-              sourceInputs = sourceInputs,
-            )
-            for
-              problems <- ZIO.succeed(new java.util.concurrent.ConcurrentLinkedQueue[CompileProblem]())
-              output   <- scopedOutput(
-                module,
-                compile,
-                session.native,
-                SemanticDb.argv(session.repo, cell.version),
-                problem =>
-                  val _ = problems.add(problem)
-                  (),
-              )
-                .tapBoth(
-                  _ =>
-                    ZIO.foreachDiscard(problems.iterator.asScala.toList)(problem =>
-                      execution.report(
-                        histos.zinc.CompileFeed.Diagnostic(cell.module, cell.version, cell.platform, problem)
-                      )
-                    ),
-                  _ =>
-                    ZIO.foreachDiscard(problems.iterator.asScala.toList)(problem =>
-                      execution.report(
-                        histos.zinc.CompileFeed.Diagnostic(cell.module, cell.version, cell.platform, problem)
-                      )
-                    ),
-                )
+        product <- compileCell(
+          execution,
+          session,
+          stage,
+          completed,
+          module,
+          cell,
+          files,
+          sourceInputs,
+          lock,
+          main,
+          selected,
+          host,
+          paths,
+          failed,
+        ).provideSomeLayer(zio.ZLayer.succeed(tools))
+      yield product
+
+  /** Disk freshness, then the on-disk marker, then a compile. A hit does not wipe analysis or open scalac. */
+  private def compileCell(
+      execution: histos.build.ExecutionRequest,
+      session: histos.zinc.CompileSession,
+      stage: histos.CompilationStage,
+      completed: histos.build.ExecutionProducts,
+      module: Module,
+      cell: histos.Cell,
+      files: histos.zinc.StageFiles,
+      sourceInputs: List[histos.zinc.CompileSource],
+      lock: histos.resolve.DependencyLock,
+      main: histos.build.StageProduct,
+      selected: List[histos.build.StageProduct],
+      host: List[Path],
+      paths: List[Path],
+      failed: histos.zinc.CompileError => histos.build.ExecutionError,
+  ): ZIO[GraphCompile.Fed & histos.resolve.LockedTools, histos.build.ExecutionError, histos.build.StageProduct] =
+    import histos.zinc.CellFreshness
+    val classes  = testClasses(session.repo, cell.module, cell.version, cell.platform)
+    val analysis = testAnalysis(session.repo, cell.module, cell.version, cell.platform)
+    for
+      draft <- freshness(
+        session,
+        completed,
+        module,
+        cell,
+        files,
+        sourceInputs,
+        lock,
+        main,
+        selected,
+        host,
+        classes,
+        analysis,
+      )
+      hit <- draft match
+        case None        => ZIO.none
+        case Some(found) => CellFreshness.matches(found)
+      product <- hit match
+        case Some(found) =>
+          diskHit(execution, stage, cell, classes, analysis, paths, found, failed)
+        case None =>
+          slow(
+            execution,
+            session,
+            stage,
+            module,
+            cell,
+            files,
+            sourceInputs,
+            main,
+            selected,
+            host,
+            paths,
+            classes,
+            analysis,
+            failed,
+          ).tap(product =>
+            ZIO.foreachDiscard(draft)(found =>
+              CellFreshness
+                .record(found, product.compiled, product.implementation)
                 .mapError(failed)
-                .provideSomeLayer(zio.ZLayer.succeed(tools))
-            yield (
-              CompiledCell(
-                cell.module,
-                cell.version,
-                cell.platform,
-                classes,
-                output.classFiles,
-                Some(output.key),
-                output.changed,
-                output.sources,
-                output.classesWritten,
-              ),
-              Some(output),
             )
-        _ <- CellCapture.recordCompileTime(analysis, identities).mapError(failed)
-        _ <- AssetSync
-          .sync(classes, Some(analysis.resolve(AssetSync.Manifest)), files.resources, files.assets, session.repo)
-          .mapError(error => ExecutionError.Roots(StageRootError.Resource(error)))
-        (cellProduct, output) = result
-        compiled <- output match
-          case None         => ZIO.succeed(cellProduct)
-          case Some(output) =>
-            CellCapture
-              .record(
-                CaptureRequest(
-                  session.repo,
-                  stage,
-                  files,
-                  CaptureProduct(classes, paths),
-                  CaptureTools(session.jdk.version, output.runtime, output.compiler, output.bridge),
-                )
+          )
+    yield product
+
+  private def diskHit(
+      execution: histos.build.ExecutionRequest,
+      stage: histos.CompilationStage,
+      cell: histos.Cell,
+      classes: Path,
+      analysis: Path,
+      paths: List[Path],
+      hit: histos.zinc.CellFreshness.Hit,
+      failed: histos.zinc.CompileError => histos.build.ExecutionError,
+  ): ZIO[Any, histos.build.ExecutionError, histos.build.StageProduct] =
+    import histos.build.StageProduct
+    import histos.zinc.{ApiDigest, CacheNote, CompiledCell}
+    for
+      api <- ZIO.fromEither(ApiDigest.read(analysis)).mapError(failed)
+      compiled = CompiledCell(
+        cell.module,
+        cell.version,
+        cell.platform,
+        classes,
+        hit.classFiles,
+        hit.key,
+        false,
+        Some(hit.sources),
+        Some(0),
+      )
+      _ <- execution.report(histos.zinc.CompileFeed.Cache(cell.module, cell.version, cell.platform, CacheNote.Disk))
+      _ <- execution.report(histos.zinc.CompileFeed.Done(compiled))
+    yield StageProduct(stage, compiled, analysis, api, hit.implementation, (classes :: paths).distinct)
+
+  private def slow(
+      execution: histos.build.ExecutionRequest,
+      session: histos.zinc.CompileSession,
+      stage: histos.CompilationStage,
+      module: Module,
+      cell: histos.Cell,
+      files: histos.zinc.StageFiles,
+      sourceInputs: List[histos.zinc.CompileSource],
+      main: histos.build.StageProduct,
+      selected: List[histos.build.StageProduct],
+      host: List[Path],
+      paths: List[Path],
+      classes: Path,
+      analysis: Path,
+      failed: histos.zinc.CompileError => histos.build.ExecutionError,
+  ): ZIO[GraphCompile.Fed & histos.resolve.LockedTools, histos.build.ExecutionError, histos.build.StageProduct] =
+    import histos.build.{ExecutionError, StageProduct}
+    import histos.zinc.{
+      ApiDigest,
+      CaptureProduct,
+      CaptureRequest,
+      CaptureTools,
+      CellCapture,
+      CellPlatform,
+      CellTools,
+      CompileError,
+      CompileProblem,
+      CompileReplay,
+      CompileRequest,
+      CompileToolchain,
+      CompiledCell,
+      JvmCompile,
+      ProductDigest,
+      StageRootError,
+    }
+    for
+      tools      <- ZIO.service[histos.resolve.LockedTools]
+      identities <- ZIO.foreach(paths)(CellCapture.implementation(_).mapError(failed))
+      upstream   <- ZIO.foreach((main :: selected).distinct)(product =>
+        CellCapture.implementation(product.classes).mapError(failed)
+      )
+      jars <- ZIO.filter(paths)(path =>
+        ZIO
+          .attemptBlocking(Files.isRegularFile(path))
+          .mapError(_ => failed(CompileError.Io(IoFailure(path, IoFault.Stat))))
+      )
+      hashes     <- CompileInputs.jarBytes(jars).mapError(failed)
+      signatures <- ZIO.foreach((main :: selected).distinct): product =>
+        ZIO
+          .attemptBlocking(histos.zinc.UpstreamApis.readAnalysis(product.analysis))
+          .mapError(_ => failed(CompileError.Io(IoFailure(product.analysis, IoFault.Read))))
+          .flatMap:
+            case Some(found)                              => ZIO.succeed(found)
+            case None if product.compiled.classFiles == 0 => ZIO.succeed(Nil)
+            case None => ZIO.fail(failed(CompileError.Io(IoFailure(product.analysis, IoFault.Read))))
+      _      <- execution.report(histos.zinc.CompileFeed.Began(cell.module, cell.version, cell.platform))
+      result <-
+        if files.sources.isEmpty then
+          for
+            _ <- CellCapture.refreshCompileTime(analysis, classes, upstream).mapError(failed)
+            _ <- Workspace.recreate(classes).mapError(error => failed(CompileError.Io(error)))
+            _ <- Workspace.recreate(analysis).mapError(error => failed(CompileError.Io(error)))
+            _ <- ZIO.fromEither(ApiDigest.writeEmpty(analysis)).mapError(failed)
+            _ <- ZIO.fromEither(ProductDigest.write(analysis, classes, session.repo)).mapError(failed)
+          yield (
+            CompiledCell(
+              cell.module,
+              cell.version,
+              cell.platform,
+              classes,
+              0,
+              None,
+              false,
+              Some(histos.zinc.SourceCount(0, 0)),
+              Some(0),
+            ),
+            Option.empty[histos.zinc.CompileOutput],
+          )
+        else
+          val compile = CompileRequest(
+            CompileToolchain(cell.version, cell.platform, session.jdk, module.flags),
+            sourceInputs.map(_.path),
+            paths,
+            classes,
+            analysis,
+            hashes,
+            (main :: selected).map(_.api) ++ identities,
+            permitted = host,
+            checkout = session.repo,
+            upstream = signatures.flatten,
+            sourceInputs = sourceInputs,
+          )
+          for
+            known  <- remembered(session, module, compile, tools, failed)
+            output <- known match
+              case Some(output) => ZIO.succeed(output)
+              case None         =>
+                val problems = new java.util.concurrent.ConcurrentLinkedQueue[CompileProblem]()
+                CellCapture.refreshCompileTime(analysis, classes, upstream).mapError(failed) *>
+                  scopedOutput(
+                    module,
+                    compile,
+                    session.native,
+                    SemanticDb.argv(session.repo, cell.version),
+                    problem =>
+                      val _ = problems.add(problem)
+                      (),
+                  )
+                    .tapBoth(
+                      _ =>
+                        ZIO.foreachDiscard(problems.iterator.asScala.toList)(problem =>
+                          execution.report(
+                            histos.zinc.CompileFeed.Diagnostic(cell.module, cell.version, cell.platform, problem)
+                          )
+                        ),
+                      _ =>
+                        ZIO.foreachDiscard(problems.iterator.asScala.toList)(problem =>
+                          execution.report(
+                            histos.zinc.CompileFeed.Diagnostic(cell.module, cell.version, cell.platform, problem)
+                          )
+                        ),
+                    )
+                    .mapError(failed)
+                    .provideSomeLayer(zio.ZLayer.succeed(tools))
+          yield (
+            CompiledCell(
+              cell.module,
+              cell.version,
+              cell.platform,
+              classes,
+              output.classFiles,
+              Some(output.key),
+              output.changed,
+              output.sources,
+              output.classesWritten,
+            ),
+            Some(output),
+          )
+      _ <- CellCapture.recordCompileTime(analysis, upstream).mapError(failed)
+      _ <- AssetSync
+        .sync(classes, Some(analysis.resolve(AssetSync.Manifest)), files.resources, files.assets, session.repo)
+        .mapError(error => ExecutionError.Roots(StageRootError.Resource(error)))
+      split = result
+      compiled <- split match
+        case (cellProduct, None)           => ZIO.succeed(cellProduct)
+        case (cellProduct, Some(produced)) =>
+          CellCapture
+            .record(
+              CaptureRequest(
+                session.repo,
+                stage,
+                files,
+                CaptureProduct(classes, paths),
+                CaptureTools(session.jdk.version, produced.runtime, produced.compiler, produced.bridge),
               )
-              .mapError(ExecutionError.Compile(_))
-              .map(capture => cellProduct.copy(capture = capture))
-        api            <- ZIO.fromEither(ApiDigest.read(analysis)).mapError(failed)
-        implementation <- CellCapture.implementation(classes).mapError(failed)
-        note = output.fold(histos.zinc.CacheNote.Vacant)(_.note)
-        _ <- execution.report(
-          histos.zinc.CompileFeed.Cache(cell.module, cell.version, cell.platform, note)
-        )
-        _ <- execution.report(histos.zinc.CompileFeed.Done(compiled))
-      yield StageProduct(stage, compiled, analysis, api, implementation, (classes :: paths).distinct)
+            )
+            .mapError(ExecutionError.Compile(_))
+            .map(capture => cellProduct.copy(capture = capture))
+      api            <- ZIO.fromEither(ApiDigest.read(analysis)).mapError(failed)
+      implementation <- CellCapture.implementation(classes).mapError(failed)
+      note = split._2.fold(histos.zinc.CacheNote.Vacant)(_.note)
+      _ <- execution.report(
+        histos.zinc.CompileFeed.Cache(cell.module, cell.version, cell.platform, note)
+      )
+      _ <- execution.report(histos.zinc.CompileFeed.Done(compiled))
+    yield StageProduct(stage, compiled, analysis, api, implementation, (classes :: paths).distinct)
+
+  /** The marker and `inc.zip` for this request. A hit does not open a compiler and does not wipe the cell. */
+  private def remembered(
+      session: histos.zinc.CompileSession,
+      module: Module,
+      compile: histos.zinc.CompileRequest,
+      tools: histos.resolve.LockedTools,
+      failed: histos.zinc.CompileError => histos.build.ExecutionError,
+  ): ZIO[Any, histos.build.ExecutionError, Option[histos.zinc.CompileOutput]] =
+    import histos.zinc.{CellPlatform, CellTools, CompileReplay, JvmCompile}
+    CellPlatform.of(module, compile.toolchain.platform, tools.catalog, session.native) match
+      case Left(_)       => ZIO.none
+      case Right(placed) =>
+        for
+          digest <- JvmCompile.sourceDigest(compile).mapError(failed)
+          keyed  <- CellTools.recall(tools, placed, compile, digest)
+          found  <- keyed match
+            case Some(ready) => CompileReplay.recall(ready.request, ready.key).mapError(failed)
+            case None        => ZIO.none
+        yield found
+
+  /** Stat the freshness record before hashing class directories. `None` means the record cannot be trusted. */
+  private def freshness(
+      session: histos.zinc.CompileSession,
+      completed: histos.build.ExecutionProducts,
+      module: Module,
+      cell: histos.Cell,
+      files: histos.zinc.StageFiles,
+      sourceInputs: List[histos.zinc.CompileSource],
+      lock: histos.resolve.DependencyLock,
+      main: histos.build.StageProduct,
+      selected: List[histos.build.StageProduct],
+      host: List[Path],
+      classes: Path,
+      analysis: Path,
+  ): ZIO[GraphCompile.Fed & histos.resolve.LockedTools, Nothing, Option[histos.zinc.CellFreshness.Draft]] =
+    import histos.plugin.SourceSet
+    import histos.zinc.{CellFreshness, CompileMemo, ScalacClasspath, UpstreamCells}
+    val modules = session.graph.projects.collect { case item: Module => item }
+    val chain   = Module.chain(module, modules, cell.platform)
+    val done    = completed.stages.collect {
+      case (upstream, product) if upstream.scope == SourceSet.Main =>
+        (upstream.cell.module, upstream.cell.version, upstream.cell.platform) -> product.classes
+    }
+    val pins = (main :: selected).distinct.map: product =>
+      CellFreshness.UpstreamPin(
+        product.stage.cell.module.value,
+        product.stage.cell.version.value,
+        product.stage.cell.platform.token,
+        product.analysis,
+      )
+    val inputs =
+      sourceInputs.map(source => CellFreshness.Input.File("s", source.identity.id, source.path)) ++
+        files.resources.map((name, path) => CellFreshness.Input.File("r", name.value, path)) ++
+        files.assets.map(asset => CellFreshness.Input.Text(asset.name.value, asset.text))
+    UpstreamCells
+      .read(module, chain, cell.version, cell.platform, done)
+      .either
+      .flatMap:
+        case Left(_)      => ZIO.none
+        case Right(cells) =>
+          val plugins = histos.load.ApiDep.modules(session.graph)
+          val jars    = ScalacClasspath
+            .lockHashes(lock, module, cells, cell.version, cell.platform, ClasspathScope.Test, plugins)
+            .orElse {
+              val asked = cells.map(_.module) :+ module
+              if asked.forall(_.dependencies.isEmpty) then Some(Nil) else None
+            }
+          jars match
+            case None            => ZIO.none
+            case Some(checksums) =>
+              ZIO.serviceWithZIO[CompileMemo](_.note(lock)).map { stamped =>
+                Some(
+                  CellFreshness.Draft(
+                    analysis,
+                    classes,
+                    session.repo,
+                    CellFreshness.Header(
+                      stamped.stamp.token,
+                      cell.version.value,
+                      cell.platform.token,
+                      session.jdk.version.value,
+                      module.flags.canonical,
+                    ),
+                    checksums,
+                    pins,
+                    inputs,
+                    host,
+                  )
+                )
+              }
 
   private def scopedUpstream(
       graph: ProjectGraph,

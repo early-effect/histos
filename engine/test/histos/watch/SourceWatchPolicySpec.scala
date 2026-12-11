@@ -4,7 +4,7 @@ import histos.{Cell, CompilationStage, Module, Platform, ProjectGraph, ProjectNa
 import histos.build.BuildNode
 import histos.plugin.{OutputKind, RepoPath, SourceSet}
 import histos.suite.HistosSpec
-import histos.workspace.{IoFailure, ManagedRoots}
+import histos.workspace.Workspace
 
 import java.nio.file.{Files, Path}
 
@@ -79,15 +79,11 @@ object SourceWatchPolicySpec extends HistosSpec:
     },
   )
 
-  private def work: ZIO[Scope, IoFailure, Path] =
-    ZIO
-      .acquireRelease(ManagedRoots.temporaryDirectory("histos-watch-policy"))(dir =>
-        dir
-          .walk()
-          .flatMap(entries => ZIO.attemptBlocking(entries.reverse.foreach(entry => Files.delete(entry.path))))
-          .ignore
-      )
-      .map(_.path)
+  /** The JDK temp directory keeps the `/var` spelling on macOS. The real path is `/private/var`. */
+  private def work: ZIO[Scope, Nothing, Path] =
+    ZIO.acquireRelease(ZIO.attemptBlocking(Files.createTempDirectory("histos-watch-policy")).orDie)(root =>
+      Workspace.delete(root).ignore
+    )
 
   private def write(path: Path): ZIO[Any, Nothing, Unit] =
     ZIO

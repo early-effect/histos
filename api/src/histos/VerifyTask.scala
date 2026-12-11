@@ -18,6 +18,18 @@ object VerifyTask:
   /** A check that shares the `histos verify` process and the `verify` CI job. */
   final case class InProcess(name: JobName, run: VerifyRun.Local) extends Verification
 
+/** What a full `histos verify` deletes before it compiles. Off unless the build asks. `verify --job` does not clean. */
+enum VerifyClean:
+  /** Leave products and the content store. */
+  case Off
+
+  /** `histos clean`: delete `.histos` products. The content store stays. */
+  case Products
+
+  /** `histos clean --full`: delete products and forget this repository in the content store. */
+  case Full
+end VerifyClean
+
 enum VerifyCheck:
   case SupplyChain, Versions, Workflow, SemverCheck, Scaladoc
 

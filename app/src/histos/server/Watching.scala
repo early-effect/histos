@@ -279,7 +279,7 @@ object Watching:
           Call.Assembly(_) | Call.Clean(_, _) | Call.PreviewClean(_, _) | Call.Format(_, _) | Call.Resolve(_) |
           Call.Workflow(_) | Call.Graph | Call.Cancel(_) | Call.Reload | Call.Reboot(_) | Call.Stop | Call.Version |
           Call.CachePath | Call.CacheList | Call.CacheClean(_) | Call.CachePromote(_, _) | Call.CacheForget(_) |
-          Call.CacheVerify(_) | Call.Bsp | Call.Catalog(_)) =>
+          Call.CacheVerify(_) | Call.Bsp | Call.Catalog(_) | Call.Verify(_) | Call.Alias(_)) =>
         projects(graph, other) match
           case WatchNames.Every       => compile(Nil, histos.PlatformSelection.All)
           case WatchNames.Only(names) => compile(names, histos.PlatformSelection.All)

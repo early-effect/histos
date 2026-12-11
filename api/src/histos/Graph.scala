@@ -174,6 +174,8 @@ final case class ProjectGraph private (
     parallelism: Option[ParallelismMax] = None,
     projectTasks: List[ProjectTask] = Nil,
     taskProjection: Option[TaskProjection] = None,
+    aliases: List[BuildAlias] = Nil,
+    verifyClean: VerifyClean = VerifyClean.Off,
 ):
   private[histos] def verifyJobs: List[VerifyTask] = verify.collect { case job: VerifyTask => job }
 
@@ -194,6 +196,10 @@ final case class ProjectGraph private (
 
   def get(name: ProjectName): Option[Project] =
     projects.find(_.name == name)
+
+  /** The alias `histos <name>` runs, when this build declares one. */
+  def alias(name: histos.plugin.CommandName): Option[BuildAlias] =
+    aliases.find(_.name == name)
 
   /** Floors from an opt-in coverage job. Off means the command has no build floor. */
   def coverageFloors: CoverageFloors = coverage match
@@ -261,6 +267,8 @@ object ProjectGraph:
       parallelism: Option[ParallelismMax] = None,
       projectTasks: List[ProjectTask] = Nil,
       taskProjection: Option[TaskProjection] = None,
+      aliases: List[BuildAlias] = Nil,
+      verifyClean: VerifyClean = VerifyClean.Off,
   ): ProjectGraph =
     new ProjectGraph(
       projects,
@@ -290,6 +298,8 @@ object ProjectGraph:
       parallelism,
       projectTasks,
       taskProjection,
+      aliases,
+      verifyClean,
     )
 end ProjectGraph
 
@@ -328,6 +338,13 @@ object Projects:
 
   /** Appends one task the verify section runs. A second call appends. */
   def verify(task: Verification): Organized = Organized.empty.verify(task)
+
+  /** A full `histos verify` cleans before it compiles. [[VerifyClean.Off]] unless a build asks. */
+  def verifyClean(clean: VerifyClean): Organized = Organized.empty.verifyClean(clean)
+
+  /** Appends one alias. A second call appends. `histos <name>` runs the steps in order in one JVM. */
+  def alias(name: histos.plugin.CommandName)(steps: AliasStep*): Organized =
+    Organized.empty.alias(name)(steps*)
 
   def projectTask(task: ProjectTask): Organized = Organized.empty.projectTask(task)
 
@@ -493,6 +510,8 @@ object Projects:
             ceiling,
             settings.projectTasks,
             settings.taskProjection,
+            settings.aliases,
+            settings.verifyClean,
           )
         )
       _ <- GraphContracts.verify(builtGraph)
@@ -1127,6 +1146,14 @@ final class Organized private (settings: Organized.Settings):
   def verify(task: Verification): Organized =
     Organized(settings.copy(verify = settings.verify :+ task))
 
+  /** A full `histos verify` cleans before it compiles. [[VerifyClean.Off]] unless a build asks. */
+  def verifyClean(clean: VerifyClean): Organized =
+    Organized(settings.copy(verifyClean = clean))
+
+  /** Appends one alias. A second call appends. `histos <name>` runs the steps in order in one JVM. */
+  def alias(name: histos.plugin.CommandName)(steps: AliasStep*): Organized =
+    Organized(settings.copy(aliases = settings.aliases :+ BuildAlias(name, steps.toList)))
+
   def projectTask(task: ProjectTask): Organized =
     Organized(settings.copy(projectTasks = settings.projectTasks :+ task))
 
@@ -1288,6 +1315,8 @@ object Organized:
       parallelism: Option[Int] = None,
       projectTasks: List[ProjectTask] = Nil,
       taskProjection: Option[TaskProjection] = None,
+      aliases: List[BuildAlias] = Nil,
+      verifyClean: VerifyClean = VerifyClean.Off,
   )
 
   private[histos] val empty: Organized = new Organized(Settings())

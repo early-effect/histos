@@ -16,6 +16,11 @@ private[histos] object GraphContracts:
     yield ()
 
   def verify(graph: ProjectGraph): Either[BuildError, Unit] =
+    aliases(graph) match
+      case left @ Left(_) => left
+      case Right(_)       => selections(graph)
+
+  private def selections(graph: ProjectGraph): Either[BuildError, Unit] =
     val modules = graph.projects.collect { case module: Module => module }
     val checks  = graph.verify.map(_.run) ++ graph.projectTasks.collect {
       case ProjectTask(_, ProjectAction.Check(run), _, _) => run
@@ -178,4 +183,54 @@ private[histos] object GraphContracts:
       case ((None, checked), node)     => walk(node, Nil, checked)
     cycle.map(ContractFault.Cycle(_)).toLeft(()).left.map(BuildError.Contract(_))
   end acyclic
+
+  /** A declared alias is a command name this build owns. `verify` stays the built-in alias. */
+  private def aliases(graph: ProjectGraph): Either[BuildError, Unit] =
+    val declared  = graph.aliases
+    val commands  = graph.plugins.flatMap(_.contribution.commands.map(_.name)).toSet
+    val named     = declared.map(_.name)
+    val duplicate = named.groupBy(identity).collectFirst { case (name, found) if found.sizeIs > 1 => name }
+    val problem   = duplicate
+      .map(ContractFault.DuplicateAlias(_))
+      .orElse(named.collectFirst { case name if name.isReserved => ContractFault.ReservedAlias(name) })
+      .orElse(declared.collectFirst { case alias if alias.steps.isEmpty => ContractFault.EmptyAlias(alias.name) })
+      .orElse(declared.collectFirst { case alias if emptyGroup(alias.steps) => ContractFault.EmptyGroup(alias.name) })
+      .orElse(named.collectFirst { case name if commands.contains(name) => ContractFault.PluginAlias(name) })
+      .orElse(missing(declared))
+      .orElse(cycle(declared))
+    problem.toLeft(()).left.map(BuildError.Contract(_))
+
+  private def referenced(step: AliasStep): List[CommandName] = step match
+    case AliasStep.Alias(name) if name.value != "verify" => List(name)
+    case AliasStep.Group(steps)                          => steps.flatMap(referenced)
+    case _                                               => Nil
+
+  private def emptyGroup(steps: List[AliasStep]): Boolean =
+    steps.exists:
+      case AliasStep.Group(Nil)   => true
+      case AliasStep.Group(inner) => emptyGroup(inner)
+      case _                      => false
+
+  private def missing(aliases: List[BuildAlias]): Option[ContractFault] =
+    val known = aliases.map(_.name).toSet
+    aliases.iterator
+      .flatMap(alias => alias.steps.iterator.flatMap(referenced).filterNot(known.contains).map(alias.name -> _))
+      .nextOption()
+      .map((name, step) => ContractFault.UnknownAlias(name, step))
+
+  private def cycle(aliases: List[BuildAlias]): Option[ContractFault] =
+    val byName = aliases.map(alias => alias.name -> alias).toMap
+    def walk(name: CommandName, path: List[CommandName]): Option[List[CommandName]] =
+      if path.contains(name) then Some((name :: path).reverse)
+      else
+        byName
+          .get(name)
+          .flatMap: alias =>
+            alias.steps.iterator.flatMap(referenced).map(next => walk(next, name :: path)).collectFirst {
+              case Some(found) => found
+            }
+    aliases.iterator
+      .map(alias => walk(alias.name, Nil))
+      .collectFirst { case Some(path) => path }
+      .map(ContractFault.AliasCycle(_))
 end GraphContracts

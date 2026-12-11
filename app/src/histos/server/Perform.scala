@@ -11,7 +11,7 @@ import histos.zinc.{GraphCompile, GraphCompileError}
 
 import java.nio.file.Path
 
-import zio.{Fiber, Ref, UIO, ZIO}
+import zio.{Fiber, Ref, UIO, ZIO, ZLayer}
 
 /** One execution of a [[histos.server.Call]]. Reload, reboot, bsp, and watch stay on [[Perform.Edges]] because they own
   * the process, the socket, or the session. A missing graph is a fault. A fault is [[histos.report.CallResult.Fault]],
@@ -34,11 +34,11 @@ object Perform:
   def needsGraph(call: Call): Boolean =
     call match
       case Call.Compile(_, _, _, _) | Call.Test(_, _, _, _) | Call.PublishCheck(_, _) | Call.PublishLocal(_, _) |
-          Call.PublishWithdraw | Call.PublishSnapshots(_) | Call.PublishRelease(_, _) | Call.PublishAssets(_) |
-          Call.PublishDrop(_) | Call.Graph | Call.Run(_, _, _, _, _, _) | Call.Task(_, _) | Call.Workflow(_) |
-          Call.Format(_, _) | Call.Assembly(_) | Call.PreviewCompile(_, _, _) | Call.PreviewTest(_, _, _, _) |
-          Call.PreviewPublishLocal(_) | Call.PreviewPublishSnapshots(_) | Call.PreviewRun(_, _, _, _) |
-          Call.CacheVerify(_) | Call.Catalog(_) =>
+          Call.Verify(_) | Call.Alias(_) | Call.PublishWithdraw | Call.PublishSnapshots(_) | Call.PublishRelease(_, _) |
+          Call.PublishAssets(_) | Call.PublishDrop(_) | Call.Graph | Call.Run(_, _, _, _, _, _) | Call.Task(_, _) |
+          Call.Workflow(_) | Call.Format(_, _) | Call.Assembly(_) | Call.PreviewCompile(_, _, _) |
+          Call.PreviewTest(_, _, _, _) | Call.PreviewPublishLocal(_) | Call.PreviewPublishSnapshots(_) |
+          Call.PreviewRun(_, _, _, _) | Call.CacheVerify(_) | Call.Catalog(_) =>
         true
       case Call.Clean(Nil, _) =>
         true
@@ -322,4 +322,48 @@ object Perform:
                 edges.bsp
               case Call.Catalog(query) =>
                 held(build => Calls.catalog(build.graph, query, say))
+              case Call.Verify(job) =>
+                held(build =>
+                  follow(
+                    withJdk(jdk =>
+                      ZIO.scoped {
+                        given histos.cli.Appearance = histos.cli.Appearance.plain
+                        histos.cli.Verify
+                          .perform(repo, build, machine, jdk, job, say, caller, events)
+                          .provideSomeLayer(
+                            ZLayer.succeed(machine) ++ ZLayer.succeed(histos.cli.Stdio.redirected)
+                          )
+                      }
+                    )
+                  )
+                )
+              case Call.Alias(name) =>
+                held(build =>
+                  follow(
+                    AliasCalls.load(build.graph, name) match
+                      case Left(message) => Calls.finish(say, CallResult.reported(message))
+                      case Right(steps)  =>
+                        AliasCalls
+                          .run(build.graph, steps, say)((step, nested) =>
+                            run(
+                              repo,
+                              apiJar,
+                              loaded,
+                              machine,
+                              runs,
+                              track = false,
+                              version,
+                              step,
+                              nested,
+                              edges,
+                              desk,
+                              relay,
+                              caller,
+                              events,
+                              lock = None,
+                            )
+                          )
+                          .flatMap(result => Calls.finish(say, result))
+                  )
+                )
 end Perform

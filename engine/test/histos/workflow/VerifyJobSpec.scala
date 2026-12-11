@@ -41,6 +41,9 @@ import histos.{
   Ship,
   Splits,
   ToolRevision,
+  TaskProjection,
+  TestSelection,
+  VerifyClean,
   VerifyRun,
   VerifyTask,
   module,
@@ -64,6 +67,17 @@ object VerifyJobSpec extends HistosSpec:
     RunnerTools(Some(NodeFloor(25)), None, Some(ToolRevision("1.62.1")))
 
   def spec = suite("verify jobs")(
+    test("a together verify that cleans forgets the store before the checks") {
+      val graph = Projects
+        .verify(VerifyTask.InProcess(JobName("test"), VerifyRun.Tests(TestSelection())))
+        .projectTasksIn(TaskProjection.Together)
+        .verifyClean(VerifyClean.Full)(api)
+      assertTrue(render(graph, NpmLock.Absent).exists { body =>
+        val verify = slice(body, "verify")
+        val at     = verify.indexOf("      - run: ./histos clean --full")
+        at >= 0 && verify.indexOf("      - run: ./histos verify", at) > at
+      })
+    },
     test("merge-tree runs only on a default-branch push with three read grants") {
       val rendered = render(Projects(api), NpmLock.Absent)
       assertTrue(rendered.exists: body =>

@@ -2,7 +2,9 @@ package histos.workspace
 
 import histos.suite.HistosSpec
 
-import java.nio.file.{Files, Path}
+import java.nio.file.{Files, LinkOption, Path}
+
+import scala.jdk.CollectionConverters.*
 
 import zio.{Scope, ZIO}
 import zio.test.*
@@ -91,15 +93,19 @@ object PathPolicySpec extends HistosSpec:
     },
   )
 
-  private def work: ZIO[Scope, IoFailure, Path] =
-    ZIO
-      .acquireRelease(ManagedRoots.temporaryDirectory("histos-path-policy"))(dir =>
-        dir
-          .walk()
-          .flatMap(entries => ZIO.attemptBlocking(entries.reverse.foreach(entry => Files.delete(entry.path))))
-          .ignore
-      )
-      .map(_.path)
+  /** The JDK temp directory keeps the `/var` spelling on macOS. The real path is `/private/var`. */
+  private def work: ZIO[Scope, Nothing, Path] =
+    ZIO.acquireRelease(ZIO.attemptBlocking(Files.createTempDirectory("histos-path-policy")).orDie)(root =>
+      ZIO.attemptBlocking(remove(root)).orDie
+    )
+
+  private def remove(root: Path): Unit =
+    if Files.exists(root, LinkOption.NOFOLLOW_LINKS) then
+      val walk  = ManagedRoots.walkDirectory(ManagedRoots.Origin.Fixture, root)
+      val paths =
+        try walk.iterator.asScala.toList
+        finally walk.close()
+      paths.sortBy(_.getNameCount).reverse.foreach(path => Files.deleteIfExists(path))
 
   private def write(path: Path): ZIO[Any, Nothing, Unit] =
     ZIO

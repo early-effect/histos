@@ -21,7 +21,7 @@ import histos.resolve.{
 import histos.process.{ChildClasspath, ChildEvent, ChildProcess, ChildRequest, RunRelay}
 import histos.server.RunLaunch
 import histos.toolchain.Runtimes
-import histos.workspace.Workspace
+import histos.workspace.{ManagedRoots, Workspace}
 import histos.zinc.{CompileFeed, GraphCompile, GraphCompileError, JvmCompile, UpstreamCells}
 import histos.schedule.{Histos, Outcome, Parallelism, RemoteCache, StepFailure}
 import histos.step.{Input, InputName, InputValue, Need, Phase, Step, StepId, StepInfo}
@@ -89,7 +89,7 @@ object Program:
             case (stage, product)
                 if stage.scope == histos.plugin.SourceSet.Main && stage.cell.module == module.name &&
                   stage.cell.platform == platform && stage.cell.version == version =>
-              product.compiled
+              (product.compiled, product.classpath)
           }
         _ <- ZIO.when(cells.isEmpty)(
           ZIO.fail(ProgramError.Process(module.name, version, "compile produced no classes"))
@@ -98,7 +98,7 @@ object Program:
         store    <- ZIO.service[ContentStore]
       yield ZStream
         .fromIterable(cells)
-        .flatMap: cell =>
+        .flatMap: (cell, classpath) =>
           ZStream.unwrap:
             continue.get.map: keep =>
               if keep then
@@ -121,6 +121,7 @@ object Program:
                             module,
                             binary,
                             cell,
+                            classpath,
                             lock,
                             jdk,
                             runtimes,
@@ -476,6 +477,7 @@ object Program:
       module: Module,
       binary: Binary,
       cell: histos.zinc.CompiledCell,
+      classpath: List[Path],
       lock: DependencyLock,
       jdk: JdkRuntime,
       runtimes: Runtimes,
@@ -489,11 +491,10 @@ object Program:
   private def one(
       run: CellRun
   ): ZStream[Resolve & LockedTools & RemoteCache, ProgramError, ProgramFeed] =
-    val CellRun(repo, graph, module, binary, cell, lock, jdk, runtimes, store, launch, args, relay, resources) = run
-    val serverEnv    = runtimes.env
-    val programEnv   = launch.programEnv(serverEnv)
-    val modules      = graph.projects.collect { case item: Module => item }
-    val repositories = BuildResolvers(graph.resolvers)
+    val CellRun(repo, _, module, binary, cell, classpath, _, jdk, runtimes, store, launch, args, relay, resources) =
+      run
+    val serverEnv  = runtimes.env
+    val programEnv = launch.programEnv(serverEnv)
     ZStream.unwrap:
       launchDirectory(repo, launch).map: cwd =>
         val began = ZStream.succeed(
@@ -503,23 +504,14 @@ object Program:
           cell.platform match
             case Platform.Jvm =>
               ZStream.unwrap:
-                for
-                  paths <- classpath(
-                    repo,
-                    modules,
-                    module,
-                    cell,
-                    lock,
-                    repositories,
-                  )
-                  work <- fresh(workDir(repo, cell))
+                for work <- fresh(workDir(repo, cell))
                 yield feeds(
                   cell,
                   ChildProcess.events(
                     ChildRequest(
                       Platform.Jvm,
                       jdk.home.resolve("bin").resolve("java"),
-                      ChildClasspath(cell.classes, paths.drop(1)),
+                      ChildClasspath(cell.classes, classpath.drop(1)),
                       binary,
                       work,
                       programEnv,
@@ -537,23 +529,15 @@ object Program:
                   view <- ZIO.service[LockedTools]
                   mode    = histos.JsOptimize.effective(view.catalog.js.optimize, module.jsOptimize, None)
                   linkDir = workDir(repo, cell).resolve(mode.token)
-                  node  <- runtimes.node.mapError(miss => ProgramError.NoNode(cell.module, cell.version, miss))
-                  paths <- classpath(
-                    repo,
-                    modules,
-                    module,
-                    cell,
-                    lock,
-                    repositories,
-                  )
-                  _      <- fresh(linkDir)
+                  node <- runtimes.node.mapError(miss => ProgramError.NoNode(cell.module, cell.version, miss))
+                  _ <- histos.workspace.Workspace.createDirectories(linkDir).mapError(_ => ProgramError.Work(linkDir))
                   linked <- cachedLink(
                     store,
                     JsLink.link(
                       JsLinkRequest(
                         cell.version,
                         binary,
-                        paths,
+                        classpath,
                         linkDir,
                         jdk,
                         module.jsModule,
@@ -594,16 +578,8 @@ object Program:
               ZStream.unwrap:
                 val linkDir = workDir(repo, cell)
                 for
-                  view  <- ZIO.service[LockedTools]
-                  major <- nativeMajor(module, cell.version)
-                  paths <- classpath(
-                    repo,
-                    modules,
-                    module,
-                    cell,
-                    lock,
-                    repositories,
-                  )
+                  view      <- ZIO.service[LockedTools]
+                  major     <- nativeMajor(module, cell.version)
                   _         <- fresh(linkDir)
                   toolchain <- ZIO
                     .fromEither(
@@ -634,7 +610,7 @@ object Program:
                         libraries = module.libraries,
                         resources = resources,
                       ),
-                      paths,
+                      classpath,
                     ),
                   ).mapError(error =>
                     ProgramError.Tool(
@@ -766,7 +742,24 @@ object Program:
         case other                    => ProgramError.Lock(other)
 
   private def fresh(work: Path): IO[ProgramError, Path] =
-    Workspace.recreate(work).mapError(_ => ProgramError.Work(work))
+    val kept = work.resolve("bootstrap").resolve("classes").resolve("subprocess").resolve("Entry.class")
+    ZIO
+      .attemptBlocking(Files.isRegularFile(kept))
+      .orElseSucceed(false)
+      .flatMap:
+        case false => Workspace.recreate(work).mapError(_ => ProgramError.Work(work))
+        case true  => retainBootstrap(work).as(work)
+
+  /** Drop everything a previous run left, and keep the bootstrap classes. */
+  private def retainBootstrap(work: Path): IO[ProgramError, Unit] =
+    ManagedRoots
+      .directoryIO(ManagedRoots.Origin.BuildProducts, work)
+      .flatMap(_.list)
+      .mapError(_ => ProgramError.Work(work))
+      .flatMap: entries =>
+        ZIO.foreachDiscard(
+          entries.filterNot(entry => Option(entry.path.getFileName).exists(_.toString == "bootstrap"))
+        )(entry => Workspace.delete(entry.path).mapError(_ => ProgramError.Work(work)))
 
   private def workDir(repo: Path, cell: histos.zinc.CompiledCell): Path =
     workDir(repo, cell.module, cell.version, cell.platform)

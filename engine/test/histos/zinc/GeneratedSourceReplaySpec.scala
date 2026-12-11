@@ -20,9 +20,9 @@ import histos.resolve.{Resolve, ResolutionService}
 import histos.schedule.{ActionCache, Histos, Parallelism, RemoteCache}
 import histos.suite.HistosSpec
 import histos.toolchain.RuntimeIdentity
-import histos.workspace.{IoFailure, Workspace}
+import histos.workspace.{IoFailure, ManagedRoots, Workspace}
 
-import java.nio.file.Path
+import java.nio.file.{Files, Path}
 
 import zio.{Chunk, Ref, Scope, ZIO, ZLayer, durationInt}
 import zio.test.*
@@ -101,8 +101,45 @@ object GeneratedSourceReplaySpec extends HistosSpec:
             replay <- restored match
               case RestoreResult.Hit(outputs) => ZIO.succeed(outputs)
               case RestoreResult.Miss         => ZIO.fail(ProductError.InvalidManifest)
-            after          <- ZIO.scoped[BuildEnv](observe(session, replay, scheduler)).provideEnvironment(environment)
-            replayStarts   <- starts.get
+            after        <- ZIO.scoped[BuildEnv](observe(session, replay, scheduler)).provideEnvironment(environment)
+            replayStarts <- starts.get
+            began        <- Ref.make(false)
+            _            <- ZIO.attemptBlocking(Files.deleteIfExists(after.product.analysis.resolve("inc.zip"))).orDie
+            quiet        <- ZIO
+              .scoped[BuildEnv](
+                observe(
+                  session,
+                  replay,
+                  scheduler,
+                  feed =>
+                    feed match
+                      case CompileFeed.Began(_, _, _) => began.set(true)
+                      case _                          => ZIO.unit,
+                )
+              )
+              .provideEnvironment(environment)
+            quietStarts <- starts.get
+            quietBegan  <- began.get
+            classFile   <- ManagedRoots
+              .directoryIO(ManagedRoots.Origin.BuildProducts, after.product.classes)
+              .flatMap(_.walk())
+              .mapError(_ => ProductError.InvalidManifest)
+              .flatMap: entries =>
+                ZIO
+                  .fromOption(
+                    entries
+                      .map(_.path)
+                      .find(path => Option(path.getFileName).exists(_.toString.endsWith(".class")))
+                  )
+                  .orElseFail(ProductError.InvalidManifest)
+            _ <- ZIO.attemptBlocking {
+              val bytes = Files.readAllBytes(classFile)
+              Files.write(classFile, bytes :+ 0.toByte)
+            }.orDie
+            kept <- ZIO
+              .scoped[BuildEnv](observe(session, replay, scheduler, load = false))
+              .provideEnvironment(environment)
+            keptStarts     <- starts.get
             _              <- Workspace.delete(after.product.classes)
             _              <- Workspace.delete(after.product.analysis)
             loaded         <- ZIO.scoped[BuildEnv](observe(session, replay, scheduler)).provideEnvironment(environment)
@@ -122,6 +159,10 @@ object GeneratedSourceReplaySpec extends HistosSpec:
             after.text == "old",
             firstStarts == 1,
             replayStarts == 1,
+            quietStarts == 1,
+            !quietBegan,
+            keptStarts == 1,
+            kept.product.implementation == after.product.implementation,
             loaded.product.compiled.key == after.product.compiled.key,
             loaded.text == "old",
             loadedStarts == 1,
@@ -148,6 +189,8 @@ object GeneratedSourceReplaySpec extends HistosSpec:
       session: CompileSession,
       outputs: CommittedOutputs,
       scheduler: Histos,
+      report: CompileFeed => zio.UIO[Unit] = _ => ZIO.unit,
+      load: Boolean = true,
   ): ZIO[BuildEnv & Scope, ExecutionError | ProductError | CompileError | histos.load.PluginCompileError, Observed] =
     val leaves = ExecutionLeaves[BuildEnv, ProductError](
       GraphCompile.stage,
@@ -166,16 +209,20 @@ object GeneratedSourceReplaySpec extends HistosSpec:
       (_, cell, mode, _) => ZIO.fail(ExecutionError.MissingProduct(Node.Link(cell, mode))),
     )
     for
-      completed <- new BuildExecution(leaves, scheduler).ensure(ExecutionRequest(session, List(Node.Compile(stage))))
-      compiled  <- ZIO.fromEither(completed.require(stage))
-      files     <- StageRoots
+      completed <- new BuildExecution(leaves, scheduler).ensure(
+        ExecutionRequest(session, List(Node.Compile(stage)), report, (_, _) => ZIO.unit)
+      )
+      compiled <- ZIO.fromEither(completed.require(stage))
+      files    <- StageRoots
         .of(session.graph)
         .read(session.repo, stage, completed.generatedRoots)
         .mapError(ExecutionError.Roots(_))
       source  <- ZIO.fromOption(files.sources.headOption).orElseFail(ExecutionError.MissingProduct(Node.Compile(stage)))
       inputs  <- ZIO.fromEither(files.compileInputs(session.repo)).mapError(ExecutionError.Roots(_))
       logical <- CompileSources.digest(inputs)
-      text    <- PluginCompileSupport.invoke(compiled.classes, compiled.classpath, "demo.Generated$", "text")
+      text    <-
+        if load then PluginCompileSupport.invoke(compiled.classes, compiled.classpath, "demo.Generated$", "text")
+        else ZIO.succeed("")
     yield Observed(compiled, source.path, logical, text)
 
   private def fresh(
