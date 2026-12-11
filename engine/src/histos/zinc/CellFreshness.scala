@@ -56,13 +56,20 @@ private[zinc] object CellFreshness:
             case None      => None
             case Some(hit) => Some(hit)
 
+  /** Writes this cell's product digest. The freshness file is written only when every upstream digest can be read. An
+    * imported cell has classes and no digest, and that absence is not a failed compile.
+    */
   def record(draft: Draft, cell: CompiledCell, implementation: Sha256): IO[CompileError, Unit] =
     for
-      upstream <- pins(draft.upstream)
-      files    <- ZIO.foreach(draft.inputs)(measure)
-      host     <- ZIO.foreach(draft.host)(measureHost)
-      _        <- ZIO.fromEither(ProductDigest.write(draft.analysis, draft.classes, draft.checkout))
-      _        <- write(draft.analysis, render(draft.header, draft.jars, upstream, files, host, cell, implementation))
+      pinned <- pins(draft.upstream).map(Some(_)).orElseSucceed(None)
+      _      <- ZIO.fromEither(ProductDigest.write(draft.analysis, draft.classes, draft.checkout))
+      _      <- ZIO.foreachDiscard(pinned) { upstream =>
+        for
+          files <- ZIO.foreach(draft.inputs)(measure)
+          host  <- ZIO.foreach(draft.host)(measureHost)
+          _     <- write(draft.analysis, render(draft.header, draft.jars, upstream, files, host, cell, implementation))
+        yield ()
+      }
     yield ()
 
   private def agree(draft: Draft, stored: Stored): UIO[Option[Hit]] =

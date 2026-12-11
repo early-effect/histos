@@ -20,11 +20,9 @@ import histos.resolve.{Resolve, ResolutionService}
 import histos.schedule.{ActionCache, Histos, Parallelism, RemoteCache}
 import histos.suite.HistosSpec
 import histos.toolchain.RuntimeIdentity
-import histos.workspace.{IoFailure, Workspace}
+import histos.workspace.{IoFailure, ManagedRoots, Workspace}
 
 import java.nio.file.{Files, Path}
-
-import _root_.scala.jdk.OptionConverters.*
 
 import zio.{Chunk, Ref, Scope, ZIO, ZLayer, durationInt}
 import zio.test.*
@@ -122,18 +120,18 @@ object GeneratedSourceReplaySpec extends HistosSpec:
               .provideEnvironment(environment)
             quietStarts <- starts.get
             quietBegan  <- began.get
-            classFile   <- ZIO
-              .attemptBlocking {
-                val walk = Files.walk(after.product.classes)
-                try
-                  walk
-                    .filter(path => Option(path.getFileName).exists(_.toString.endsWith(".class")))
-                    .findFirst()
-                    .toScala
-                finally walk.close()
-              }
-              .orDie
-              .flatMap(found => ZIO.fromOption(found).orElseFail(ProductError.InvalidManifest))
+            classFile   <- ManagedRoots
+              .directoryIO(ManagedRoots.Origin.BuildProducts, after.product.classes)
+              .flatMap(_.walk())
+              .mapError(_ => ProductError.InvalidManifest)
+              .flatMap: entries =>
+                ZIO
+                  .fromOption(
+                    entries
+                      .map(_.path)
+                      .find(path => Option(path.getFileName).exists(_.toString.endsWith(".class")))
+                  )
+                  .orElseFail(ProductError.InvalidManifest)
             _ <- ZIO.attemptBlocking {
               val bytes = Files.readAllBytes(classFile)
               Files.write(classFile, bytes :+ 0.toByte)

@@ -21,7 +21,7 @@ import histos.resolve.{
 import histos.process.{ChildClasspath, ChildEvent, ChildProcess, ChildRequest, RunRelay}
 import histos.server.RunLaunch
 import histos.toolchain.Runtimes
-import histos.workspace.Workspace
+import histos.workspace.{ManagedRoots, Workspace}
 import histos.zinc.{CompileFeed, GraphCompile, GraphCompileError, JvmCompile, UpstreamCells}
 import histos.schedule.{Histos, Outcome, Parallelism, RemoteCache, StepFailure}
 import histos.step.{Input, InputName, InputValue, Need, Phase, Step, StepId, StepInfo}
@@ -748,21 +748,18 @@ object Program:
       .orElseSucceed(false)
       .flatMap:
         case false => Workspace.recreate(work).mapError(_ => ProgramError.Work(work))
-        case true  =>
-          ZIO
-            .attemptBlocking(retainBootstrap(work))
-            .mapError(_ => ProgramError.Work(work))
-            .as(work)
+        case true  => retainBootstrap(work).as(work)
 
   /** Drop everything a previous run left, and keep the bootstrap classes. */
-  private def retainBootstrap(work: Path): Unit =
-    if Files.isDirectory(work) then
-      val listed = Files.list(work)
-      try
-        listed.forEach { entry =>
-          if !Option(entry.getFileName).exists(_.toString == "bootstrap") then Workspace.deleteSync(entry)
-        }
-      finally listed.close()
+  private def retainBootstrap(work: Path): IO[ProgramError, Unit] =
+    ManagedRoots
+      .directoryIO(ManagedRoots.Origin.BuildProducts, work)
+      .flatMap(_.list)
+      .mapError(_ => ProgramError.Work(work))
+      .flatMap: entries =>
+        ZIO.foreachDiscard(
+          entries.filterNot(entry => Option(entry.path.getFileName).exists(_.toString == "bootstrap"))
+        )(entry => Workspace.delete(entry.path).mapError(_ => ProgramError.Work(work)))
 
   private def workDir(repo: Path, cell: histos.zinc.CompiledCell): Path =
     workDir(repo, cell.module, cell.version, cell.platform)
