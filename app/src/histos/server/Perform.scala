@@ -340,11 +340,11 @@ object Perform:
               case Call.Alias(name) =>
                 held(build =>
                   follow(
-                    AliasCalls.calls(build.graph, name) match
-                      case Left(message)   => Calls.finish(say, CallResult.reported(message))
-                      case Right(commands) =>
+                    AliasCalls.load(build.graph, name) match
+                      case Left(message) => Calls.finish(say, CallResult.reported(message))
+                      case Right(steps)  =>
                         AliasCalls
-                          .run(commands, say)((step, nested) =>
+                          .run(build.graph, steps, say)((step, nested) =>
                             run(
                               repo,
                               apiJar,

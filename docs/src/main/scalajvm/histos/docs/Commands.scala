@@ -434,13 +434,17 @@ what the build would generate.
     section("verify")(
       md"""
 `histos verify` is the built-in alias. It runs in the same JVM as `histos compile`:
-the client attaches to the daemon, and the daemon runs the checks one after another
-as the commands themselves. A test cell uses the same cache as a main cell. A fresh
-compile happens only when that cell has no stored result.
+the client attaches to the daemon, and the daemon runs the checks as the commands
+themselves. A test cell uses the same cache as a main cell. A fresh compile happens
+only when that cell has no stored result.
 
-Each check runs once, in prerequisite order. Histos reports `PASS`, `FAIL`, or
-`BLOCKED`, continues independent work after a failure, and exits unsuccessfully if
-anything fails or is blocked.
+A full run with no prerequisites is one composition. It compiles, then runs
+supply-chain, workflow, and versions together. Semver runs after that group, then
+Scaladoc, because those two compile the same cells. One member's failure does not
+cancel the others in the group. The suite runs only when every earlier command
+succeeded. A task that declares a prerequisite still waits for it. Histos reports
+`PASS`, `FAIL`, or `BLOCKED`, and exits unsuccessfully if anything fails or is
+blocked.
 
 The defaults are `supply-chain` (doctor, the lock check for locked builds, and the
 dependency audit) and `workflow` (`histos workflow --check`). A catalog with ships
@@ -457,13 +461,15 @@ slice of the same graph. Jobs with cross-job dependencies expect the artifacts a
 manifest digests supplied by the workflow. Omit `--job` for a full local run.
 
 A build declares more aliases with `.alias`. `histos <name>` runs that sequence in
-the same JVM, and stops at the first command that fails. `verify` is reserved.
+the same JVM. `AliasStep.group` runs its members together, and every member finishes.
+The next step runs only when the group succeeded. A step outside a group stops the
+alias when it fails. `verify` is reserved.
 
 ```scala
 .alias(CommandName("ci-checks"))(
   AliasStep.Compile(sources = CompileExtent.MainAndTest),
+  AliasStep.group(AliasStep.Format, AliasStep.Workflow),
   AliasStep.Test(),
-  AliasStep.Format,
 )
 ```
 """

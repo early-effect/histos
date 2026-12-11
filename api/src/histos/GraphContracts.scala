@@ -194,14 +194,22 @@ private[histos] object GraphContracts:
       .map(ContractFault.DuplicateAlias(_))
       .orElse(named.collectFirst { case name if name.isReserved => ContractFault.ReservedAlias(name) })
       .orElse(declared.collectFirst { case alias if alias.steps.isEmpty => ContractFault.EmptyAlias(alias.name) })
+      .orElse(declared.collectFirst { case alias if emptyGroup(alias.steps) => ContractFault.EmptyGroup(alias.name) })
       .orElse(named.collectFirst { case name if commands.contains(name) => ContractFault.PluginAlias(name) })
       .orElse(missing(declared))
       .orElse(cycle(declared))
     problem.toLeft(()).left.map(BuildError.Contract(_))
 
-  private def referenced(step: AliasStep): Option[CommandName] = step match
-    case AliasStep.Alias(name) if name.value != "verify" => Some(name)
-    case _                                               => None
+  private def referenced(step: AliasStep): List[CommandName] = step match
+    case AliasStep.Alias(name) if name.value != "verify" => List(name)
+    case AliasStep.Group(steps)                          => steps.flatMap(referenced)
+    case _                                               => Nil
+
+  private def emptyGroup(steps: List[AliasStep]): Boolean =
+    steps.exists:
+      case AliasStep.Group(Nil)   => true
+      case AliasStep.Group(inner) => emptyGroup(inner)
+      case _                      => false
 
   private def missing(aliases: List[BuildAlias]): Option[ContractFault] =
     val known = aliases.map(_.name).toSet

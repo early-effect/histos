@@ -119,9 +119,9 @@ cancelled, or is skipped. Require `verify` and, when emitted, `test`.
 An explicit `Together` projection whose final task is `VerifyRun.Tests(TestSelection())`
 can cover both stock jobs. It does so when every module uses the ordinary suite lane,
 there are no matrix splits, and cache promotion uses the default `Rebuild` strategy.
-`verify` runs `compile --tests` and then the project tasks in one JVM. The
-semver check, Scaladoc and suite are the ordinary commands, and they read the
-compile cache. The
+`verify` runs `compile --tests` and then the project tasks in one JVM. Supply-chain,
+workflow, and versions run together. Semver, Scaladoc, and the suite are the ordinary
+commands after that, and they read the compile cache. The
 suite runs in full on pull requests. CI runs the format check and saves the compile
 store in `verify`; it emits `affected` only for a contributed job that needs it.
 

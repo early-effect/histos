@@ -99,23 +99,29 @@ private[histos] object Verify:
                 else if tasks.isEmpty then ZIO.succeed(prefix)
                 else
                   val run = new Run(repo, loaded, machine, jdk, say, caller, events, lines)
-                  for
-                    compile  <- run.compiler.memoize
-                    outcomes <- schedule(tasks, initial, lines.out, lines.err)((task, products) =>
-                      run.execute(task, products, compile)
-                    )
-                    ok = outcomes.values.forall {
-                      case Outcome.Passed(_)                => true
-                      case Outcome.Failed | Outcome.Blocked => false
-                    }
-                    _ <- ZIO.whenDiscard(ok)(exports(repo, plan, selected, outcomes))
-                  yield
-                    if ok then CallResult.reported()
-                    else
-                      val failed = outcomes.collect { case (name, Outcome.Failed | Outcome.Blocked) =>
-                        name.value
+                  if compose(job, plan, tasks) then
+                    for
+                      compiler <- run.compiler.memoize
+                      result   <- pipeline(tasks, lines.out, lines.err)(task => run.execute(task, Nil, compiler))
+                    yield result
+                  else
+                    for
+                      compile  <- run.compiler.memoize
+                      outcomes <- schedule(tasks, initial, lines.out, lines.err)((task, products) =>
+                        run.execute(task, products, compile)
+                      )
+                      ok = outcomes.values.forall {
+                        case Outcome.Passed(_)                => true
+                        case Outcome.Failed | Outcome.Blocked => false
                       }
-                      CallResult.reported(failed.mkString("verify failed: ", ", ", ""))
+                      _ <- ZIO.whenDiscard(ok)(exports(repo, plan, selected, outcomes))
+                    yield
+                      if ok then CallResult.reported()
+                      else
+                        val failed = outcomes.collect { case (name, Outcome.Failed | Outcome.Blocked) =>
+                          name.value
+                        }
+                        CallResult.reported(failed.mkString("verify failed: ", ", ", ""))
             yield result
       yield result
     attempt.foldZIO(
@@ -128,6 +134,73 @@ private[histos] object Verify:
     case Failed, Blocked
 
   private[cli] type Outcomes = Map[JobName, Outcome]
+
+  /** A full run with no prerequisites. Compile has already finished. Supply-chain, workflow, and versions run together.
+    * Semver runs after them, then Scaladoc, because those two compile the same cells. The remaining tasks, including
+    * the suite, run only when every earlier command succeeded.
+    */
+  private def pipeline[R](
+      tasks: List[PlannedTask],
+      out: String => UIO[Unit],
+      err: String => UIO[Unit],
+  )(
+      execute: PlannedTask => URIO[R, (Completed, Option[StageProduct])]
+  ): URIO[R, CallResult] =
+    val (parallel, semver, docs, tail)           = arrange(tasks)
+    def runOne(task: PlannedTask): URIO[R, Mark] =
+      execute(task).flatMap: (done, _) =>
+        val ok     = done.exit == CliExit.Success
+        val status = if ok then "PASS" else "FAIL"
+        emit(out, err)(done) *> out(s"$status ${task.id.value}").as(Mark(task.id.value, done))
+    def together(group: List[PlannedTask]): URIO[R, List[Mark]] =
+      ZIO
+        .foreachPar(group.zipWithIndex)((task, index) => runOne(task).map(index -> _))
+        .map(_.sortBy(_._1).map(_._2))
+    def sequence(group: List[PlannedTask]): URIO[R, List[Mark]] =
+      ZIO.foldLeft(group)(List.empty[Mark]): (done, task) =>
+        if done.exists(_.failed) then ZIO.succeed(done)
+        else runOne(task).map(done :+ _)
+    def gate(prior: List[Mark])(next: URIO[R, List[Mark]]): URIO[R, List[Mark]] =
+      if prior.exists(_.failed) then ZIO.succeed(prior) else next.map(prior ++ _)
+    for
+      checks     <- together(parallel)
+      proved     <- gate(checks)(sequence(semver))
+      documented <- gate(proved)(sequence(docs))
+      rest       <- gate(documented)(sequence(tail))
+    yield summarize(rest)
+
+  private def compose(job: Option[JobName], plan: ProjectTaskPlan, tasks: List[PlannedTask]): Boolean =
+    job.isEmpty && plan.transfers.isEmpty && tasks.forall(_.needs.isEmpty)
+
+  private def arrange(
+      tasks: List[PlannedTask]
+  ): (List[PlannedTask], List[PlannedTask], List[PlannedTask], List[PlannedTask]) =
+    val buckets = tasks.foldLeft(
+      (List.empty[PlannedTask], List.empty[PlannedTask], List.empty[PlannedTask], List.empty[PlannedTask])
+    ):
+      case ((parallel, semver, docs, tail), task) =>
+        task.action match
+          case PlannedAction.Stock(VerifyCheck.SupplyChain) => (task :: parallel, semver, docs, tail)
+          case PlannedAction.Stock(VerifyCheck.Workflow)    => (task :: parallel, semver, docs, tail)
+          case PlannedAction.Stock(VerifyCheck.Versions)    => (task :: parallel, semver, docs, tail)
+          case PlannedAction.Stock(VerifyCheck.SemverCheck) => (parallel, task :: semver, docs, tail)
+          case PlannedAction.Stock(VerifyCheck.Scaladoc)    => (parallel, semver, task :: docs, tail)
+          case _                                            => (parallel, semver, docs, tail :+ task)
+    val order                        = List(VerifyCheck.SupplyChain, VerifyCheck.Workflow, VerifyCheck.Versions)
+    def rank(task: PlannedTask): Int = task.action match
+      case PlannedAction.Stock(check) =>
+        val found = order.indexOf(check)
+        if found < 0 then order.length else found
+      case _ => order.length
+    (buckets._1.sortBy(rank), buckets._2.reverse, buckets._3.reverse, buckets._4)
+
+  private final case class Mark(name: String, done: Completed):
+    def failed: Boolean = done.exit != CliExit.Success
+
+  private def summarize(marks: List[Mark]): CallResult =
+    val failed = marks.collect { case mark if mark.failed => mark.name }
+    if failed.isEmpty then CallResult.reported()
+    else CallResult.reported(failed.mkString("verify failed: ", ", ", ""))
 
   private[cli] def schedule[R](
       tasks: List[PlannedTask],

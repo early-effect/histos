@@ -23,6 +23,7 @@ enum ContractFault:
   case DuplicateAlias(name: histos.plugin.CommandName)
   case ReservedAlias(name: histos.plugin.CommandName)
   case EmptyAlias(name: histos.plugin.CommandName)
+  case EmptyGroup(name: histos.plugin.CommandName)
   case PluginAlias(name: histos.plugin.CommandName)
   case UnknownAlias(name: histos.plugin.CommandName, step: histos.plugin.CommandName)
   case AliasCycle(path: List[histos.plugin.CommandName])
@@ -46,6 +47,7 @@ enum ContractFault:
     case DuplicateAlias(name)           => s"alias ${name.value} is declared twice"
     case ReservedAlias(name)            => s"alias ${name.value} uses a built-in command name"
     case EmptyAlias(name)               => s"alias ${name.value} has no commands"
+    case EmptyGroup(name)               => s"alias ${name.value} has an empty group"
     case PluginAlias(name)              => s"alias ${name.value} uses a plugin command name"
     case UnknownAlias(name, step)       => s"alias ${name.value} calls ${step.value}, which is not an alias"
     case AliasCycle(path)               => s"alias cycle ${path.map(_.value).mkString(" -> ")}"
