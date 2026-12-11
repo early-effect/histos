@@ -80,8 +80,8 @@ object ShipChecks:
 
   def session(catalog: Catalog, env: Map[String, String]): Outcome =
     catalog match
-      case Catalog.Empty       => Outcome.Ok(sessionId, "no catalog")
-      case Catalog.Lines(rows) =>
+      case Catalog.Empty    => Outcome.Ok(sessionId, "no catalog")
+      case Catalog.Lines(_) =>
         val source = SessionSource(
           env.get(Session.Key),
           env.get(Session.ShaKey),
@@ -92,8 +92,7 @@ object ShipChecks:
           case Left(error) =>
             Outcome.Found(ShipDiagnostic.Session(ShipAdvice.incomplete(error)))
           case Right(Session.Development) =>
-            val shown = rows.map(row => s"${row.name.value} ${row.number.render}-ci").mkString(", ")
-            Outcome.Ok(sessionId, s"development compiles $shown")
+            Outcome.Ok(sessionId, "development")
           case Right(_) =>
             Outcome.Ok(sessionId, "the publish session is complete")
 

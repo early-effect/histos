@@ -24,7 +24,14 @@ final class ManagedRoots private (private val grants: Set[ManagedRoots.Grant]):
       .flatMap: grant =>
         List(grant.original, grant.canonical)
           .find(base => absolute == base || (grant.tree && absolute.startsWith(base)))
-          .map(base => new ManagedPath(grant.canonical.resolve(base.relativize(absolute)), grant.anchor, grant.tree))
+          .map(base =>
+            new ManagedPath(
+              grant.canonical.resolve(base.relativize(absolute)),
+              grant.anchor,
+              grant.tree,
+              Some(absolute),
+            )
+          )
       .nextOption()
       .toRight(IoFailure(path, IoFault.Refused))
 end ManagedRoots
@@ -156,8 +163,12 @@ object ManagedRoots:
   ):
     val path: Path = original.getOrElse(canonicalPath)
 
+    /** The caller's spelling of a path reached through the canonical anchor. */
+    private def shown(part: Path): Path =
+      if path == canonicalPath then part else path.resolve(canonicalPath.relativize(part))
+
     private def visible(entry: Entry): Entry =
-      if path == canonicalPath then entry else entry.copy(path = path.resolve(canonicalPath.relativize(entry.path)))
+      if path == canonicalPath then entry else entry.copy(path = shown(entry.path))
 
     def stat: IO[IoFailure, Option[Entry]] =
       blocking(path, IoFault.Stat)(checked.map(_.map(visible))).flatMap(ZIO.fromEither)
@@ -212,7 +223,7 @@ object ManagedRoots:
       parents.foldLeft[Either[IoFailure, Option[Entry]]](Right(None)): (previous, part) =>
         previous.flatMap: _ =>
           read(part) match
-            case Some(entry) if entry.attributes.isSymbolicLink => Left(IoFailure(part, IoFault.Link))
+            case Some(entry) if entry.attributes.isSymbolicLink => Left(IoFailure(shown(part), IoFault.Link))
             case entry                                          => Right(entry)
 
     private def children(directory: Path): List[Entry] = withChildren(directory)(_.flatMap(read).toList)
@@ -246,7 +257,10 @@ object ProjectRoot:
 
   def discover(cwd: Path): Either[Error, Path] =
     try
-      val start = cwd.toRealPath()
+      val requested                     = cwd.toAbsolutePath.normalize
+      val start                         = requested.toRealPath()
+      def asRequested(real: Path): Path =
+        if requested == start then real else requested.resolve(start.relativize(real))
       Iterator
         .iterate(Option(start))(_.flatMap(path => Option(path.getParent)))
         .takeWhile(_.nonEmpty)
@@ -255,6 +269,7 @@ object ProjectRoot:
           Files.isRegularFile(path.resolve(Marker), LinkOption.NOFOLLOW_LINKS) ||
             Files.isRegularFile(path.resolve(Pin), LinkOption.NOFOLLOW_LINKS)
         )
-        .toRight(Error.NotFound(start))
+        .map(asRequested)
+        .toRight(Error.NotFound(asRequested(start)))
     catch case _: IOException | _: SecurityException => Left(Error.Unreadable(cwd))
 end ProjectRoot

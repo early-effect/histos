@@ -1,6 +1,8 @@
 package histos.version
 
-/** `<ship>-ci` for one ship. The versions line names it. A publish does not write it. */
+/** The coordinate a development session names internally. A publish does not write it, and the versions report does not
+  * print it.
+  */
 final case class DevelopLine(ship: ShipName, compile: CiVersion)
 
 /** What a publish session does with one ship. A hold publishes nothing. */
@@ -53,9 +55,9 @@ object Decision:
   def rendered(line: PublishLine): String = publishText(line)
 
   def text(decision: Decision): String = decision match
-    case Decision.NoCatalog             => "no catalog"
-    case Decision.Develop(drift, lines) =>
-      (sessionText(Session.Development) :: driftText(drift) :: lines.map(developText).toList).mkString("\n")
+    case Decision.NoCatalog         => "no catalog"
+    case Decision.Develop(drift, _) =>
+      List(sessionText(Session.Development), driftText(drift)).mkString("\n")
     case Decision.Publish(kind, lines) =>
       (kindText(kind) :: lines.map(publishText).toList).mkString("\n")
     case Decision.Refused(refusals) =>
@@ -84,9 +86,6 @@ object Decision:
   private def driftText(drift: Drift): String = drift match
     case Drift.Clear     => "drift clear"
     case Drift.Unchecked => "drift unchecked"
-
-  private def developText(line: DevelopLine): String =
-    s"${line.ship.value} compile ${line.compile.render}"
 
   private def publishText(line: PublishLine): String =
     val body = line.action match

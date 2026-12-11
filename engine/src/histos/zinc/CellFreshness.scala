@@ -15,7 +15,7 @@ import zio.{Chunk, IO, UIO, ZIO}
   * A file that differs is hashed. The same bytes are still a match, and the record takes the new stamp so the next
   * check does not read them. Jars from the lock are the checksums the lock already stored.
   */
-private[zinc] object CellFreshness:
+private[histos] object CellFreshness:
   val FileName: String = "freshness"
 
   private val Format = "fresh/1"

@@ -950,9 +950,11 @@ object Cli:
       case Command.CacheVerify(projects) =>
         val call = Call.CacheVerify(projects)
         attach(repo, call, locally(repo, apiJar, call))
-      case Command.Resolve(action)    => resolve(repo, apiJar, action)
-      case Command.Workflow(action)   => workflowLocal(repo, apiJar, action)
-      case Command.Verify(job)        => Verify.run(repo, apiJar, job)
+      case Command.Resolve(action)  => resolve(repo, apiJar, action)
+      case Command.Workflow(action) => workflowLocal(repo, apiJar, action)
+      case Command.Verify(job)      =>
+        val call = Call.Verify(job)
+        compileAttached(repo, call, locally(repo, apiJar, call))
       case Command.Fmt(targets, mode) =>
         val call = Call.Format(targets, mode)
         attach(repo, call, locally(repo, apiJar, call))
@@ -2761,13 +2763,18 @@ object Cli:
             Completed(CliExit.Failed, "", err.message, Playback.Held)
           )
         case Right(loaded) =>
-          taskFrom(loaded, tokens) match
-            case TaskParsed.Usage(message) =>
-              ZIO.succeed(Completed(CliExit.Usage, "", message, Playback.Held))
-            case TaskParsed.Ready(task) =>
-              if watched then
-                attach(repo, Call.Watch(task, WatchPolicy.After), watchLocal(repo, apiJar, task, WatchPolicy.After))
-              else attach(repo, task, locally(repo, apiJar, task))
+          declared(loaded.graph, tokens) match
+            case Some(alias) =>
+              val call = if watched then Call.Watch(alias, WatchPolicy.After) else alias
+              compileAttached(repo, call, locally(repo, apiJar, call))
+            case None =>
+              taskFrom(loaded, tokens) match
+                case TaskParsed.Usage(message) =>
+                  ZIO.succeed(Completed(CliExit.Usage, "", message, Playback.Held))
+                case TaskParsed.Ready(task) =>
+                  if watched then
+                    attach(repo, Call.Watch(task, WatchPolicy.After), watchLocal(repo, apiJar, task, WatchPolicy.After))
+                  else attach(repo, task, locally(repo, apiJar, task))
 
   private[histos] def watchCall(
       tokens: List[String],
@@ -2785,9 +2792,12 @@ object Cli:
           for
             lifted <- Grammar.pluginLine(tokens).mapError(rejected)
             loaded <- ZIO.serviceWithZIO[Loader](_.load(repo, apiJar)).mapError(BuildFault.Load(_))
-            task   <- taskFrom(loaded, lifted._1) match
-              case TaskParsed.Usage(message) => ZIO.fail(BuildFault.Rejected(Rejection.Watch(message)))
-              case TaskParsed.Ready(call)    => ZIO.succeed(call)
+            task   <- declared(loaded.graph, lifted._1) match
+              case Some(alias) => ZIO.succeed(alias)
+              case None        =>
+                taskFrom(loaded, lifted._1) match
+                  case TaskParsed.Usage(message) => ZIO.fail(BuildFault.Rejected(Rejection.Watch(message)))
+                  case TaskParsed.Ready(call)    => ZIO.succeed(call)
           yield (Call.Watch(task, WatchPolicy.After), lifted._2)
         case Left(error)                                               => ZIO.fail(rejected(error))
         case Right(InvocationLine(Command.Watch(command, args), lock)) =>
@@ -2801,6 +2811,13 @@ object Cli:
               case Operation.Pending.Ready(call) =>
                 retarget(repo, apiJar, command, call).map(sealedCall => (Call.Watch(sealedCall, policyOf(args)), lock))
         case Right(_) => ZIO.fail(rejected(CliParseError.Rejected))
+
+  /** A single token that names an alias on this build. Plugin commands keep the remaining shapes. */
+  private def declared(graph: histos.ProjectGraph, tokens: List[String]): Option[Call] =
+    tokens match
+      case name :: Nil =>
+        histos.plugin.CommandName.from(name).toOption.flatMap(found => graph.alias(found).map(_ => Call.Alias(found)))
+      case _ => None
 
   private def taskFrom(
       loaded: histos.load.LoadedBuild,
@@ -2995,7 +3012,8 @@ object Cli:
           inProcessReady(repo)((api, machine) => withLocal(machine)(resolveLocal(repo, api, action))),
         )
       case Command.Verify(job) =>
-        inProcessReady(repo)((api, machine) => withLocal(machine)(Verify.run(repo, api, job)))
+        val call = Call.Verify(job)
+        compileAttached(repo, call, compileServices(repo, call))
       case Command.Workflow(action) =>
         inProcessReady(repo)((api, machine) => withLoader(machine)(workflowLocal(repo, api, action)))
       case Command.Reload =>

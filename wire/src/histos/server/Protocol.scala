@@ -4,7 +4,7 @@ import histos.build.BuildEvent
 import histos.cache.CacheCleanMode
 import histos.central.DeploymentId
 import histos.format.{FormatMode, FormatTargets}
-import histos.plugin.{FlagName, NamedText, ParamName, PluginArgs}
+import histos.plugin.{CommandName, FlagName, JobName, NamedText, ParamName, PluginArgs}
 import histos.publish.PublishToken
 import histos.report.{BuildFault, CallResult}
 import histos.schedule.CacheNamespace
@@ -26,6 +26,8 @@ import histos.report.WireJson.given JsonCodec[histos.ScalaSelection]
 import histos.report.WireJson.given JsonCodec[histos.CompileExtent]
 import histos.report.WireJson.given JsonCodec[histos.TestSelection]
 import histos.report.WireJson.given JsonCodec[ProjectName]
+import histos.report.WireJson.given JsonCodec[CommandName]
+import histos.report.WireJson.given JsonCodec[JobName]
 
 enum ServerError:
   case Toolchain(error: histos.jdk.ToolchainError)
@@ -311,6 +313,12 @@ enum Call derives JsonCodec:
 
   /** Project names, module names, plugin commands, or one plugin command's flags. Nothing here compiles. */
   case Catalog(query: CatalogQuery)
+
+  /** The built-in alias. `job` runs one generated slice. Omission runs the whole sequence. */
+  case Verify(job: Option[JobName])
+
+  /** A build-declared alias. The steps run in this JVM, in order. */
+  case Alias(name: CommandName)
 
   /** A nested watch is quiet. Only the program under one watch reads stdin. */
   def attendance: Attendance =

@@ -20,6 +20,12 @@ enum ContractFault:
   case TestPlatform(module: ProjectName, platform: Platform)
   case TestSelection(error: SelectionError)
   case Parallelism(max: Int)
+  case DuplicateAlias(name: histos.plugin.CommandName)
+  case ReservedAlias(name: histos.plugin.CommandName)
+  case EmptyAlias(name: histos.plugin.CommandName)
+  case PluginAlias(name: histos.plugin.CommandName)
+  case UnknownAlias(name: histos.plugin.CommandName, step: histos.plugin.CommandName)
+  case AliasCycle(path: List[histos.plugin.CommandName])
 
   def message: String = this match
     case RunDefault(module, platform)            => s"${module.value} does not build its default run platform $platform"
@@ -37,4 +43,10 @@ enum ContractFault:
     case TestPlatform(module, platform) => s"test selection ${module.value} does not build $platform"
     case TestSelection(error)           => error.message
     case Parallelism(max)               => s"a parallelism max is at least 1, not $max"
+    case DuplicateAlias(name)           => s"alias ${name.value} is declared twice"
+    case ReservedAlias(name)            => s"alias ${name.value} uses a built-in command name"
+    case EmptyAlias(name)               => s"alias ${name.value} has no commands"
+    case PluginAlias(name)              => s"alias ${name.value} uses a plugin command name"
+    case UnknownAlias(name, step)       => s"alias ${name.value} calls ${step.value}, which is not an alias"
+    case AliasCycle(path)               => s"alias cycle ${path.map(_.value).mkString(" -> ")}"
 end ContractFault

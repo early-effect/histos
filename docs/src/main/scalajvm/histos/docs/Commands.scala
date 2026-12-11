@@ -433,10 +433,14 @@ what the build would generate.
     cite[histos.cli.DoctorScope.type](_.token),
     section("verify")(
       md"""
-`histos verify` loads the build once and runs its project tasks in prerequisite order
-in one JVM. Each task runs once. It reports `PASS`, `FAIL`, or `BLOCKED` for each task,
-continues independent work after a failure, and exits unsuccessfully if anything fails
-or is blocked.
+`histos verify` is the built-in alias. It runs in the same JVM as `histos compile`:
+the client attaches to the daemon, and the daemon runs the checks one after another
+as the commands themselves. A test cell uses the same cache as a main cell. A fresh
+compile happens only when that cell has no stored result.
+
+Each check runs once, in prerequisite order. Histos reports `PASS`, `FAIL`, or
+`BLOCKED`, continues independent work after a failure, and exits unsuccessfully if
+anything fails or is blocked.
 
 The defaults are `supply-chain` (doctor, the lock check for locked builds, and the
 dependency audit) and `workflow` (`histos workflow --check`). A catalog with ships
@@ -445,12 +449,23 @@ enables `scaladoc`. Use `withoutVerify(VerifyCheck...)` to omit defaults and
 `projectTask(ProjectTask(...))` to add tasks with typed prerequisites. Tests are
 opt-in. Append `.verify(VerifyTask.InProcess(JobName("test"), VerifyRun.Tests(TestSelection())))`
 to run the full suite after the declared checks. Histos's own build pairs this with
-`TaskProjection.Together` to compile the classes once before the checks and use them
-for the suite at the end.
+`TaskProjection.Together`, so the alias starts with `compile --tests` and the later
+checks read that result.
 
 Generated split and mixed jobs call `histos verify --job <job-id>` to run that job's
 slice of the same graph. Jobs with cross-job dependencies expect the artifacts and
 manifest digests supplied by the workflow. Omit `--job` for a full local run.
+
+A build declares more aliases with `.alias`. `histos <name>` runs that sequence in
+the same JVM, and stops at the first command that fails. `verify` is reserved.
+
+```scala
+.alias(CommandName("ci-checks"))(
+  AliasStep.Compile(sources = CompileExtent.MainAndTest),
+  AliasStep.Test(),
+  AliasStep.Format,
+)
+```
 """
     ),
     section("workflow")(
