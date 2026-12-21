@@ -55,7 +55,7 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           ref: ${{ github.event.workflow_run.head_sha || github.sha }}
-      - uses: early-effect/histos/.github/actions/setup@b49822189b9e434fadb72de5f8ce6b95e36f7e01 # b49822189b9e434fadb72de5f8ce6b95e36f7e01
+      - uses: early-effect/histos/.github/actions/setup@ca3efaca147ea122011c99646f477f5a234403f8 # ca3efaca147ea122011c99646f477f5a234403f8
       - id: authorized
         env:
           GH_TOKEN: ${{ github.token }}
@@ -90,3 +90,5 @@ jobs:
           SONATYPE_PASSWORD: ${{ secrets.SONATYPE_PASSWORD }}
           GITHUB_TOKEN: ${{ github.token }}
           GITHUB_REPOSITORY: ${{ github.repository }}
+      - if: always()
+        run: ./histos stop
