@@ -68,8 +68,5 @@ runs:
         echo "$HOME/.histos/bin" >> "$GITHUB_PATH"
         # A cold Coursier cache holds only what a job fetches first. Fetching the lock makes every later step hermetic.
         if [ -f dependencies.lock ]; then
-          "$HOME/.histos/bin/histos" resolve &
-          pid=$!
-          trap 'kill -TERM $pid >/dev/null 2>&1 || true; "$HOME/.histos/bin/histos" stop >/dev/null 2>&1 || true' INT TERM
-          wait $pid
+          "$HOME/.histos/bin/histos" resolve
         fi

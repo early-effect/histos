@@ -1308,10 +1308,11 @@ object Workflow:
       "      - id: affected"
     ) ++ diffBaseEnv ++ List(
       "        run: |",
-      """          ./histos affected > "$RUNNER_TEMP/histos-affected" &""",
-      "          pid=$!",
-      "          trap 'kill -TERM $pid >/dev/null 2>&1 || true; ./histos stop >/dev/null 2>&1 || true' INT TERM",
-      """          if wait $pid; then modules=$(cat "$RUNNER_TEMP/histos-affected"); else modules='["all"]'; fi""",
+      """          if modules=$(./histos affected); then""",
+      """            :""",
+      """          else""",
+      """            modules='["all"]'""",
+      """          fi""",
       """          echo "modules=$modules" >> "$GITHUB_OUTPUT"""",
     ) ++ stopDaemon).mkString("\n")
 
@@ -1567,19 +1568,13 @@ object Workflow:
       "        run: ./histos stop",
     )
 
-  /** GitHub signals the step shell. Bash waiting on `./histos` does not pass that signal on, and a cancelled job skips
-    * later steps, including `histos stop`. The trap ends the command and the daemon so orphan cleanup can finish.
-    */
+  /** One foreground command. Backgrounding it makes GitHub signal the shell and leave the command running. */
   private[workflow] def histosRun(command: String): List[String] =
-    List("      - run: |") ++ histosBody(command)
+    List(s"      - run: ${quote(command)}")
 
+  /** The command line for a step that already opened its own `run` key. */
   private[workflow] def histosBody(command: String): List[String] =
-    List(
-      s"          $command &",
-      "          pid=$!",
-      "          trap 'kill -TERM $pid >/dev/null 2>&1 || true; ./histos stop >/dev/null 2>&1 || true' INT TERM",
-      "          wait $pid",
-    )
+    List(s"          ${command}")
 
   /** `timeout-minutes` for one job. Unbounded emits nothing. An out-of-range count emits nothing and [[limits]] fails
     * the render.

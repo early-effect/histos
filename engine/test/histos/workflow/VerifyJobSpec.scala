@@ -204,7 +204,7 @@ object VerifyJobSpec extends HistosSpec:
           job.linesIterator.count(_.contains(s"needs.$source.outputs.")) >= 2 && job.contains("HISTOS_HANDOFF_SHA_0")
       assertTrue(
         together.exists(body =>
-          slice(body, "verify").contains("./histos verify") && slice(body, "verify").contains("trap ") && !body
+          slice(body, "verify").contains("./histos verify") && !slice(body, "verify").contains("verify &") && !body
             .contains(
               "task-imports"
             )
@@ -368,14 +368,15 @@ object VerifyJobSpec extends HistosSpec:
         val affected = slice(body, "affected")
         val checks   = List("workflow", "supply-chain", "versions", "semver-check", "scaladoc")
         val commands = job.linesIterator.filter(_.contains("./histos ")).map(_.trim).toList
-        commands.contains("./histos verify &") && commands.contains("run: ./histos stop") &&
-        job.contains("trap ") && job.contains("wait $pid") &&
+        commands.exists(line => line.contains("./histos verify") && !line.contains("&")) &&
+        commands.contains("run: ./histos stop") &&
+        !job.contains("wait $pid") &&
         checks.forall(slice(body, _).isEmpty) &&
         waitsForSuccess(job, "affected, compile") && job.contains("actions: read") &&
         job.contains("id: llvm") && job.linesIterator.count(_.contains("id: store")) == 1 &&
         job.linesIterator.count(_.contains(".github/actions/setup@")) == 1 && job.contains("PR_BASE") &&
         !job.contains("HISTOS_CACHE_MODE") && !job.contains("actions/cache/save@") &&
-        affected.contains("./histos affected") && affected.contains("trap ") && !body.contains("git merge-base"))
+        affected.contains("./histos affected") && !affected.contains("&") && !body.contains("git merge-base"))
     },
     test("custom checks share verify and removed defaults drop their setup") {
       val node       = RunnerTools.empty.copy(node = Some(NodeFloor(25)))
@@ -410,8 +411,8 @@ object VerifyJobSpec extends HistosSpec:
         render(graph, NpmLock.Absent).exists { body =>
           val verify   = slice(body, "verify")
           val commands = verify.linesIterator.filter(_.contains("./histos ")).map(_.trim).toList
-          commands.contains("./histos verify &") &&
-          verify.contains("if: always()") && verify.contains("./histos stop") && verify.contains("trap ") &&
+          commands.exists(line => line.contains("./histos verify") && !line.contains("&")) &&
+          verify.contains("if: always()") && verify.contains("./histos stop") && !verify.contains("verify &") &&
           List("format", "affected", "compile", "test", "cache-seed").forall(slice(body, _).isEmpty) &&
           verify.contains("fmt --check") && verify.contains("id: llvm") && verify.contains("id: playwright") &&
           verify.contains("HISTOS_CACHE_MODE") && verify.contains("actions/cache/save@") &&
@@ -437,7 +438,7 @@ object VerifyJobSpec extends HistosSpec:
         jar.contains("needs: [merge-tree]") &&
         linked.contains("needs: [verify, merge-tree]") &&
         linked.contains("needs.verify.result == 'success'") &&
-        linked.contains("./histos verify &")
+        linked.contains("./histos verify") && !linked.contains("verify &")
       })
     },
     test("a focused test or a suite that is followed by another task keeps the stock jobs") {

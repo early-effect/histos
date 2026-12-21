@@ -56,11 +56,9 @@ CI does not pack this checkout and hand that jar to the next job. There is no
 generated `publish` job. A toolchain ship also runs `verify-client` after the jar
 `verify` job, so the two do not take runners at the same time. BSP stays a JVM process. After `histos update`, reboot the daemon.
 
-The `verify` job runs `./histos verify` under a cancel trap, then `./histos stop`
-with `if: always()`. Setup starts the daemon. GitHub signals the step shell, and
-that shell does not pass the signal to `./histos`, so the trap ends the command
-and the daemon when the job is cancelled. The stop step retires the daemon when
-verify failed, so the runner is not left to reap that JVM. The job restores the compile store
+The `verify` job runs `./histos verify` in the foreground, then `./histos stop`
+with `if: always()`. Setup starts the daemon. The stop step retires it when
+verify failed. The job restores the compile store
 once and prepares tools selected by the checks. A build that sets
 `verifyClean(VerifyClean.Full)` forgets that restored store before it compiles.
 The command loads the build once and reports each check by name as it finishes.
