@@ -13,7 +13,7 @@ import zio.stream.{Take, ZStream}
 
 object ModuleTest:
   type Error                  = ModuleTestError | ExecutionError | TestSelectionError
-  private[histos] type RunEnv = LockedTools & ContentStore & LinkerStarts & RemoteCache
+  private[histos] type RunEnv = LockedTools & ContentStore & LinkerStarts & RemoteCache & TestWorkers
 
   def run(asked: TestRun): ZIO[Resolve & ContentStore, ModuleTestError, List[TestReport]] =
     ZIO
@@ -63,14 +63,16 @@ object ModuleTest:
         resolution <- ResolutionService.open(asked.repo, asked.graph).mapError(ModuleTestError.Lock(_))
         width = Parallelism.of(asked.graph.parallelism)
         services <- (Compilers.live(width.cpu) ++ CompileMemo.live).build
+        workers  <- TestWorkers.make
       yield sessionOn(asked, hold).provideSomeLayer[Resolve & ContentStore](
         ZLayer.succeed(resolution) ++ ZLayer.succeed(remote) ++
-          ZLayer.succeed(services.get[Compilers]) ++ ZLayer.succeed(services.get[CompileMemo])
+          ZLayer.succeed(services.get[Compilers]) ++ ZLayer.succeed(services.get[CompileMemo]) ++
+          ZLayer.succeed(workers)
       )
 
   /** Compile-only graph adapter. Generated/link leaves are supplied by the integrator through sessionWith. */
   private[histos] def sessionOn(asked: TestRun, hold: ProjectName => UIO[Unit] = _ => ZIO.unit): ZStream[
-    Resolve & ContentStore & Compilers & CompileMemo & ResolutionService & RemoteCache,
+    Resolve & ContentStore & Compilers & CompileMemo & ResolutionService & RemoteCache & TestWorkers,
     ModuleTestError,
     SessionFeed,
   ] =
@@ -89,7 +91,7 @@ object ModuleTest:
         )
       yield sessionWith(new BuildExecution(leaves, scheduler), asked)
         .provideSomeLayer[
-          Resolve & ContentStore & Compilers & CompileMemo & ResolutionService & RemoteCache
+          Resolve & ContentStore & Compilers & CompileMemo & ResolutionService & RemoteCache & TestWorkers
         ](ZLayer.succeed(tools) ++ CompilerStarts.live ++ LinkerStarts.live)
         .mapError(TestFailures(_))
 

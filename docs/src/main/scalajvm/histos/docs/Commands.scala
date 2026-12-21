@@ -119,7 +119,14 @@ A second `jvmOptions` replaces the first.
 `histos clean` deletes the outputs of the named projects, or of every module. `--full`
 also forgets this repository in the content store, so the next compile cannot reuse a
 stored result. `--full` does not take a project name. It is the whole repo.
-"""
+
+The daemon stays up after a clean. The next compile reuses the warm process against
+an empty product tree. `histos stop` retires the daemon. A cold tree and a cold
+process is `histos stop` and `histos clean --full`, in either order.
+""",
+      exampleValue {
+        histos.cli.Help.entries.find(_.name == "clean").map(_.about).getOrElse("")
+      }.assert(about => assertTrue(about.contains("daemon stays"), about.contains("histos stop"))),
     ),
     section("A production JavaScript file")(
       md"""
@@ -149,6 +156,12 @@ Open task's effects must rerun.
 or pass `--file <path>` for specific files. `--check` reports what would change and
 writes nothing. CI runs `scala-cli fmt --check` before it installs a toolchain, using
 the same `.scalafmt.conf`.
+"""
+    ),
+    section("scalafix")(
+      md"""
+`histos scalafix` runs the scalafix version the build locked. The build turns it on with
+`.scalafix`. `--check` reports what would change and writes nothing.
 """
     ),
     section("assembly")(
@@ -298,7 +311,9 @@ scaffold puts in the directory, is on the First project page. These are the invo
       md"""
 `histos new <name>` creates a directory of that name and writes the project there.
 `--bare` writes only the build and the sources. `--yes` accepts the scaffold defaults
-without asking. `--branch <name>` sets the CI branch.
+without asking. `--branch <name>` sets the CI branch. `--plugin` writes an in-repo
+plugin module, `histos.plugins.scala`, and a consumer module that turns the plugin on
+with `.plugin`.
 """
     ),
     section("init")(
@@ -327,6 +342,9 @@ the Histos pin.
     ),
     section("publish snapshots")(
       md"`histos publish snapshots` publishes the snapshot coordinate of this commit to the snapshot repository."
+    ),
+    section("publish github")(
+      md"`histos publish github` publishes the snapshot coordinate of this commit to GitHub Packages. It reads `GITHUB_ACTOR`, `GITHUB_TOKEN`, and `GITHUB_REPOSITORY`."
     ),
     section("publish release")(
       md"""
@@ -441,7 +459,7 @@ only when that cell has no stored result.
 A build can ask that full verify clean first. `verifyClean(VerifyClean.Products)` is
 `histos clean`. `verifyClean(VerifyClean.Full)` is `histos clean --full`: products go,
 and this repository is forgotten in the content store, so the compile cannot restore
-a previous result. `verify --job` does not clean.
+a previous result. The daemon stays up after that clean. `verify --job` does not clean.
 
 A full run with no prerequisites is one composition. It compiles, then runs
 supply-chain, workflow, and versions together. Semver runs after that group, then
@@ -556,16 +574,18 @@ getting the script onto the machine. These commands manage what is already there
     cite[histos.publish.LauncherPin.type](_.update),
     section("toolchain install")(
       md"""
-`histos toolchain install <version>` downloads one toolchain. `--client` also links the
-native client. `--no-client` skips it. Passing both fails. If you have no default yet,
-this command records the version you installed as the default.
+`histos toolchain install <version>` downloads one toolchain and fetches the matching
+prebuilt `histos-client` when the release ships one for this machine. `--client`
+requires that client, and links from the kit when no prebuilt binary matches.
+`--no-client` skips it. Passing both fails. If you have no default yet, this command
+records the version you installed as the default.
 """
     ),
     section("toolchain client")(
       md"""
-`histos toolchain client` links `histos-client` beside the jar you are running. CI
-refuses the command with no flags, because CI is expected to use `java -jar` unless the
-job opted in with `toolchain install --client`.
+`histos toolchain client` links `histos-client` beside the jar you are running. Use
+it on a machine the release does not ship a binary for, or when you asked the
+install to skip the prebuilt client.
 """
     ),
     section("toolchain list")(md"`histos toolchain list` prints the versions installed under `~/.histos/toolchains`."),
@@ -621,12 +641,28 @@ you.
       md"`histos mcp` speaks MCP on standard input and output. An agent runs it. The MCP page says how to point a client at it."
     ),
     section("reload")(
-      md"`histos reload` asks the running server to read `histos.scala` again. Use it after you change the build file and the server is still on the old graph."
+      md"""
+`histos reload` keeps the process and reads `histos.scala` again. Use it after you
+change the build file and the server is still on the old graph.
+"""
     ),
     section("reboot")(
-      md"`histos reboot` stops the server and starts one on this command's toolchain. If no server is running, it starts one."
+      md"""
+`histos reboot` stops the server and starts one on this command's toolchain. If no
+server is running, it starts one. Use it after `histos update`, or when
+`histos version` shows the terminal and the server have drifted.
+"""
     ),
-    section("stop")(md"`histos stop` asks the running server to exit. It does not start another."),
+    section("stop")(
+      md"""
+`histos stop` retires the running server and starts none. This is the command for an
+old or unwanted daemon. `histos clean --full` deletes products and forgets this repo
+in the content store. It does not stop the daemon.
+""",
+      exampleValue {
+        histos.cli.Help.entries.find(_.name == "stop").map(_.about).getOrElse("")
+      }.assert(about => assertTrue(about.contains("clean --full"), about.contains("does not stop"))),
+    ),
     section("cancel")(
       md"`histos cancel <id>` cancels a run. The id is the one the command printed when it started."
     ),

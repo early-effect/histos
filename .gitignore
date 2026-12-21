@@ -13,3 +13,7 @@ target/
 .cursor/
 .vscode/
 AGENTS.md
+bench/fixtures/**/target/
+bench/fixtures/**/.histos/
+bench/fixtures/**/.bsp/
+bench/results/latest.json

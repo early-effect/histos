@@ -5,7 +5,7 @@ import heddle.endpoint.{Schema, SchemaDoc}
 import heddle.mcp.{Mcp, McpBuildError}
 import heddle.mcp.protocol.ToolName
 import histos.cache.{CacheCleanMode, ContentStore}
-import histos.cli.{AffectedChoice, Appearance, Cli, Depth, Ink, Paint, TruecolorChoice}
+import histos.cli.{AffectedChoice, Cli, Depth, Paint, TruecolorChoice}
 import histos.client.{ClientJson, Session}
 import histos.format.{FormatMode, FormatTargets}
 import histos.report.{BuildFault, Rejection, Stored, WireSchema}
@@ -15,7 +15,7 @@ import histos.load.{LoadError, Loader}
 import histos.plugin.{FlagName, NamedText, ParamName, PluginArgs}
 import histos.publish.{IvyRoot, PublishToken}
 import histos.resolve.Resolve
-import histos.server.{Call, CleanExtent, ForgetFault, ForgetTarget, ResolveAction, Successor}
+import histos.server.{Call, CleanExtent, ForgetFault, ForgetTarget, ProofAsk, ResolveAction, Successor}
 import histos.supply.DoctorSurface
 import histos.task.RunId
 import histos.testrun.{SuitePattern, TagName, TestFilter, TestMode, TestTerm}
@@ -37,11 +37,12 @@ import zio.json.JsonCodec
 object HistosMcp:
   /** The publish operation exposed by the CLI and MCP. */
   enum PublishPlace:
-    case Local, Snapshots, Check, Withdraw, Release, Assets, Promote, Drop
+    case Local, Snapshots, Github, Check, Withdraw, Release, Assets, Promote, Drop
 
     def token: String = this match
       case Local     => "local"
       case Snapshots => "snapshots"
+      case Github    => "github"
       case Check     => "check"
       case Withdraw  => "withdraw"
       case Release   => "release"
@@ -272,6 +273,7 @@ object HistosMcp:
     inline val resolve          = "resolve"
     inline val workflow         = "workflow"
     inline val fmt              = "fmt"
+    inline val scalafix         = "scalafix"
     inline val reload           = "reload"
     inline val reboot           = "reboot"
     inline val cachePath        = "cachePath"
@@ -308,6 +310,7 @@ object HistosMcp:
         ToolName(resolve),
         ToolName(workflow),
         ToolName(fmt),
+        ToolName(scalafix),
         ToolName(reload),
         ToolName(reboot),
         ToolName(cachePath),
@@ -512,37 +515,21 @@ object HistosMcp:
         Names.doctor,
         "Run doctor. projects are the modules this run launches. An empty list launches nothing, so node.floor, node.shadowed, and clang.source do not probe. The text lists errors and warnings. verbose lists every check. area limits the checks. json prints json. preflight runs the offline checks and does not call GitHub. fix applies local edits and runs histos commands, whose output is part of the text, and never changes GitHub settings.",
       )(args =>
-        appearanceOf(args.color, args.truecolor).flatMap { view =>
-          ZIO.serviceWithZIO[Loader](_.load(repo, apiJar)).either.flatMap {
-            case Left(error)   => ZIO.succeed(DoctorText(error.message))
-            case Right(loaded) =>
-              launched(loaded.graph, args.projects) match
-                case Left(error)    => ZIO.succeed(notLaunched(error))
-                case Right(modules) =>
-                  DoctorSurface
-                    .run(
-                      repo,
-                      loaded.graph,
-                      DoctorSurface.Request(
-                        args.area,
-                        args.json,
-                        args.preflight,
-                        args.fix,
-                        args.yes,
-                        modules,
-                        args.verbose,
-                      ),
-                      machine,
-                      view,
-                    )
-                    .provideSomeLayer[DoctorSurface.Reads](
-                      ZLayer.succeed(histos.cli.Stdio.redirected) ++ histos.supply.CommandRunner.captured
-                    )
-                    .map((_, text) => DoctorText(text))
-          }
-        }
+        ask(
+          Call.Doctor(
+            histos.server.DoctorAsk(
+              args.area,
+              args.json,
+              args.preflight.flatMap(raw => histos.plugin.JobName.from(raw).toOption),
+              args.fix,
+              args.yes,
+              args.verbose,
+              args.projects.flatMap(raw => ProjectName.from(raw).toOption),
+            )
+          )
+        ).map(report => DoctorText(report.out.mkString("\n")))
       )
-      all <- RepoTools.install(diagnosed, repo, apiJar, machine)
+      all <- RepoTools.install(diagnosed, repo, apiJar, machine, desk)
     yield all
 
   /** Absent color stays plain. A set color follows `COLORTERM` unless `truecolor` says otherwise. */
@@ -554,11 +541,6 @@ object HistosMcp:
         case Some(true)  => TruecolorChoice.On
         case Some(false) => TruecolorChoice.Off
       zio.System.env("COLORTERM").orElseSucceed(None).map(term => Some(Paint.depth(choice, term)))
-
-  private def appearanceOf(color: Boolean, truecolor: Option[Boolean]): UIO[Appearance] =
-    depthOf(color, truecolor).map:
-      case Some(depth) => Appearance(Ink.Colour, depth)
-      case None        => Appearance.plain
 
   /** The modules a doctor run launches. The first bad name or selection is the refusal. */
   private[mcp] def launched(
@@ -676,12 +658,12 @@ object HistosMcp:
       .flatMap:
         case Call.PublishCheck(tokens, _) =>
           args.base match
-            case None | Some("all") => ZIO.succeed(Call.PublishCheck(tokens, histos.publish.ProofScope.All))
-            case Some(base)         => scoped(base, Call.PublishCheck(tokens, _))
+            case None | Some("all") => ZIO.succeed(Call.PublishCheck(tokens, ProofAsk.all))
+            case Some(base)         => scoped(base, scope => Call.PublishCheck(tokens, ProofAsk.Scope(scope)))
         case Call.PublishLocal(tokens, _) =>
           args.base match
-            case None | Some("all") => ZIO.succeed(Call.PublishLocal(tokens, histos.publish.ProofScope.All))
-            case Some(base)         => scoped(base, Call.PublishLocal(tokens, _))
+            case None | Some("all") => ZIO.succeed(Call.PublishLocal(tokens, ProofAsk.all))
+            case Some(base)         => scoped(base, scope => Call.PublishLocal(tokens, ProofAsk.Scope(scope)))
         case other => ZIO.succeed(other)
 
   def publishCall(args: PublishArgs): Either[Rejection, Call] =
@@ -697,10 +679,11 @@ object HistosMcp:
     if wrongForm then Left(Rejection.PublishOptions(args.place.token))
     else
       args.place match
-        case Check     => publishTokens(args.tokens).map(Call.PublishCheck(_, ProofScope.All))
-        case Local     => publishTokens(args.tokens).map(Call.PublishLocal(_, ProofScope.All))
+        case Check     => publishTokens(args.tokens).map(Call.PublishCheck(_, ProofAsk.all))
+        case Local     => publishTokens(args.tokens).map(Call.PublishLocal(_, ProofAsk.all))
         case Withdraw  => Right(Call.PublishWithdraw)
         case Snapshots => Right(Call.PublishSnapshots(args.tokens))
+        case Github    => Right(Call.PublishGithub(args.tokens))
         case Release   => Right(Call.PublishRelease(args.tokens, args.automatic))
         case Assets    => Right(Call.PublishAssets(args.tokens))
         case Promote   => deployment.map(Call.PublishPromote(_))

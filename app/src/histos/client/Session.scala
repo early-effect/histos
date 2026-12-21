@@ -25,6 +25,7 @@ import histos.server.{
   Record,
   Say,
   ServerError,
+  SessionClaim,
   Successor,
   Watching,
 }
@@ -113,20 +114,37 @@ object Session:
                 Record.read(repo).flatMap { stored =>
                   val was  = stored.map(_.version).getOrElse(text)
                   val line = ApiClock.stopText(was, socket.toString)
-                  Console.printLineError(line).ignore *>
-                    Attach.stop(repo, socket).mapError(TransportError.Remote(_)).flatMap { _ =>
-                      call match
-                        case Call.Reboot(_) | Call.Stop => ZIO.succeed(CallResult.reported())
-                        case _                          =>
-                          locally(repo, apiJar, machine, desk, call, text, paint)
-                            .flatMap(withProcess(repo, call, _))
-                    }
+                  call match
+                    case Call.Reboot(_) | Call.Stop =>
+                      Console.printLineError(line).ignore *>
+                        Attach
+                          .stop(repo, socket)
+                          .mapError(TransportError.Remote(_))
+                          .as(CallResult.reported())
+                          .flatMap(withProcess(repo, call, _))
+                    case _ if SessionClaim.boots(call) =>
+                      Console.printLineError(line).ignore *>
+                        Attach.stop(repo, socket).mapError(TransportError.Remote(_)) *>
+                        Cli
+                          .bootCall(repo, histos.server.Daemon.spawn)
+                          .mapError(TransportError.Remote(_))
+                          .flatMap(next => ask(repo, apiJar, machine, desk, call, text, next, paint))
+                          .flatMap(withProcess(repo, call, _))
+                    case _ =>
+                      locally(repo, apiJar, machine, desk, call, text, paint)
+                        .flatMap(withProcess(repo, call, _))
                 }
             case Decision.Open(socket) =>
               drop(desk) *> ask(repo, apiJar, machine, desk, call, text, socket, paint)
                 .flatMap(withProcess(repo, call, _))
             case Decision.Absent =>
-              locally(repo, apiJar, machine, desk, call, text, paint).flatMap(withProcess(repo, call, _))
+              if SessionClaim.boots(call) then
+                Cli
+                  .bootCall(repo, histos.server.Daemon.spawn)
+                  .mapError(TransportError.Remote(_))
+                  .flatMap(socket => ask(repo, apiJar, machine, desk, call, text, socket, paint))
+                  .flatMap(withProcess(repo, call, _))
+              else locally(repo, apiJar, machine, desk, call, text, paint).flatMap(withProcess(repo, call, _))
           },
       )
 
@@ -174,7 +192,7 @@ object Session:
         .runCollect
         .foldZIO(
           {
-            case ServerError.Unreachable(_) =>
+            case ServerError.Unreachable(_) if !SessionClaim.boots(call) =>
               locally(repo, apiJar, machine, desk, call, shown, paint)
             case other => ZIO.fail(TransportError.Remote(other))
           },

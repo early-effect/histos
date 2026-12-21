@@ -47,7 +47,8 @@ export PATH="$$HOME/.histos/bin:$$PATH"
 Add that directory to your `PATH` for this shell. Add the same line to your shell startup
 file if you want `histos` next time you open a terminal. Then run `histos version`. That
 prints the toolchain this command is using. The first command that needs the jar downloads
-it under `~/.histos/toolchains`.
+it under `~/.histos/toolchains`. On Linux x86_64, Linux aarch64, and macOS aarch64,
+`toolchain install` also fetches the matching `histos-client`.
 """
     ),
     section("A project can choose a different Histos")(
@@ -112,13 +113,16 @@ server's version too.
     ),
     section("The native client")(
       md"""
-Most commands run on the JVM. `compile`, `test`, `run`, `clean`, `fmt`, and `complete` can
-instead go through `histos-client`, a native binary linked beside the jar. That binary is
-optional. The install script does not build it, and it does not install clang or the
-Coursier `cs` tool. `histos toolchain client` links the client for the jar you have. In CI,
-`./histos` stays on `java -jar` unless the install passes `--client`. A generated
-workflow's setup action does not pass that flag. Passing `--client` and `--no-client`
-together fails.
+The native client is the default command path. A release publishes `histos-client` for
+Linux x86_64, Linux aarch64, and macOS aarch64. `histos toolchain install` and
+`histos update` fetch the matching binary. `--no-client` skips it. Other machines keep
+the jar, or link from `client-kit.zip` with `histos toolchain client` when clang 21 is
+on `PATH`. The install script does not install clang or the Coursier `cs` tool.
+Passing `--client` and `--no-client` together fails. After `histos update`, run
+`histos reboot` so the daemon matches the new toolchain.
+
+`histos bsp`, `histos mcp`, `histos server`, and `histos portal` stay JVM processes.
+The native client execs `java -jar` for those four.
 """,
       cite[histos.cli.Command].signature.elided(16),
     ),

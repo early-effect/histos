@@ -1,8 +1,7 @@
 package histos.scaffold
 
 import histos.jdk.Sha256
-import histos.publish.LauncherScript
-import histos.workspace.{IoFailure, IoFault, ManagedRoots, Workspace}
+import histos.workspace.{IoFailure, IoFault, ManagedRoots}
 import histos.workspace.ManagedRoots.Origin
 import histos.ProjectName
 
@@ -44,12 +43,13 @@ object Skeleton:
       version: String,
       kind: ScaffoldKind = ScaffoldKind.Full,
       shim: Option[Sha256] = None,
+      plugin: Boolean = false,
   ): IO[SkeletonError, Path] =
     for
       name <- ZIO.fromEither(ProjectName.from(raw)).mapError(_ => SkeletonError.Name(raw))
       dir = parent.resolve(name.value)
       _ <- empty(dir)
-      _ <- write(dir, packageName(name.value), version, kind, None, shim)
+      _ <- write(dir, packageName(name.value), version, kind, None, shim, plugin)
     yield dir
 
   def init(
@@ -106,12 +106,22 @@ object Skeleton:
       kind: ScaffoldKind,
       draft: Option[String],
       shim: Option[Sha256],
+      plugin: Boolean = false,
   ): IO[SkeletonError, Unit] =
     val sources = draft match
       case Some(text) =>
         List(
           dir.resolve("build.properties") -> s"histos.version=$version\n",
           dir.resolve("histos.scala")     -> text,
+        )
+      case None if plugin =>
+        List(
+          dir.resolve("build.properties")                             -> s"histos.version=$version\n",
+          dir.resolve("histos.plugins.scala")                         -> pluginCatalog(pkg),
+          dir.resolve("histos.scala")                                 -> pluginBuild(pkg),
+          dir.resolve(s"plugin/src/main/scala/$pkg/EchoPlugin.scala") -> pluginSource(pkg),
+          dir.resolve(s"app/src/main/scala/$pkg/Main.scala")          -> mainSource(pkg),
+          dir.resolve(s"app/src/test/scala/$pkg/MainSpec.scala")      -> specSource(pkg),
         )
       case None =>
         List(
@@ -121,14 +131,14 @@ object Skeleton:
           dir.resolve(s"app/src/test/scala/$pkg/MainSpec.scala") -> specSource(pkg),
         )
     ZIO.foreachDiscard(sources): (path, text) =>
-      Workspace.writeString(path, text).mapError(SkeletonError.Io(_)) *>
+      writeString(path, text) *>
         ZIO.whenDiscard(kind == ScaffoldKind.Full)(gitignore(dir) *> script(dir, shim))
 
   private def gitignore(dir: Path): IO[SkeletonError, Unit] =
     val path = dir.resolve(".gitignore")
-    Workspace.readIfPresent(path).mapError(SkeletonError.Io(_)).flatMap {
+    readIfPresent(path).flatMap {
       case None =>
-        Workspace.writeString(path, ignoreLines.mkString("", "\n", "\n")).mapError(SkeletonError.Io(_))
+        writeString(path, ignoreLines.mkString("", "\n", "\n"))
       case Some(text) =>
         val have    = text.linesIterator.map(_.trim).toSet
         val missing = ignoreLines.filterNot(have.contains)
@@ -136,7 +146,7 @@ object Skeleton:
         else
           val gap    = if text.endsWith("\n") || text.isEmpty then "" else "\n"
           val suffix = gap + missing.mkString("", "\n", "\n")
-          Workspace.writeString(path, text + suffix).mapError(SkeletonError.Io(_))
+          writeString(path, text + suffix)
     }
 
   private def script(dir: Path, shim: Option[Sha256]): IO[SkeletonError, Unit] =
@@ -148,7 +158,7 @@ object Skeleton:
           exists =>
             if exists then ZIO.unit
             else
-              Workspace.writeString(path, LauncherScript.posix(sha)).mapError(SkeletonError.Io(_)) *>
+              writeString(path, Wrapper.posix(sha)) *>
                 ZIO
                   .attemptBlocking(path.toFile.setExecutable(true))
                   .mapError(_ => SkeletonError.Io(IoFailure(path, IoFault.Write)))
@@ -180,6 +190,74 @@ object Skeleton:
        |
        |  def run = Console.printLine(hello)
        |""".stripMargin
+
+  private def pluginCatalog(pkg: String): String =
+    s"""import histos.*
+       |import histos.plugin.*
+       |
+       |object plugins extends HistosPlugins:
+       |  val plugin = module("plugin", Jvm)(scala"$scalaVersion")
+       |    .libraryDependencies(dep"dev.zio::zio:$zioVersion")
+       |    .pluginLibrary
+       |  def sources = PluginCatalog(PluginSources.module(plugin))
+       |""".stripMargin
+
+  private def pluginBuild(pkg: String): String =
+    s"""import $pkg.EchoPlugin
+       |import histos.*
+       |import histos.plugin.*
+       |import zio.*
+       |
+       |object build extends HistosBuild:
+       |  def graph =
+       |    val plugin = module("plugin", Jvm)(scala"$scalaVersion")
+       |      .libraryDependencies(dep"dev.zio::zio:$zioVersion")
+       |      .pluginLibrary
+       |    val app = module("app", Jvm)(scala"$scalaVersion")
+       |      .libraryDependencies(dep"dev.zio::zio:$zioVersion")
+       |      .testDependencies(
+       |        dep"dev.zio::zio-test:$zioVersion",
+       |        dep"dev.zio::zio-test-sbt:$zioVersion",
+       |      )
+       |      .main(MainClass("$pkg.Main"))
+       |    Projects(plugin, app)
+       |
+       |  override def services =
+       |    BuildServices.default.plugin[EchoPlugin](ZLayer.succeed(EchoPlugin()))
+       |""".stripMargin
+
+  private def pluginSource(pkg: String): String =
+    s"""package $pkg
+       |
+       |import histos.plugin.*
+       |
+       |import zio.{Scope, ZIO}
+       |
+       |final case class EchoPlugin() extends HistosPlugin:
+       |  val id: PluginId = PluginId("$pkg.echo")
+       |  def contribute: Contribution =
+       |    Contribution(
+       |      List(DeclaredTask(TaskName("ping"), Seal.Hermetic, Set.empty, Nil, Nil, Nil)),
+       |      Nil,
+       |      Nil,
+       |    )
+       |  def run(request: RunRequest): ZIO[Scope & PluginScopes, PluginRunError, PluginOutput] =
+       |    ZIO.succeed(PluginOutput("pong", Nil))
+       |""".stripMargin
+
+  private def writeString(path: Path, text: String): IO[SkeletonError, Unit] =
+    ZIO
+      .attemptBlocking:
+        Option(path.getParent).foreach(parent => Files.createDirectories(parent))
+        Files.writeString(path, text)
+      .mapError(_ => SkeletonError.Io(IoFailure(path, IoFault.Write)))
+      .unit
+
+  private def readIfPresent(path: Path): IO[SkeletonError, Option[String]] =
+    ZIO
+      .attemptBlocking:
+        if Files.isRegularFile(path) then Some(Files.readString(path)) else None
+      .mapError(_ => SkeletonError.Io(IoFailure(path, IoFault.Read)))
 
   private def specSource(pkg: String): String =
     s"""package $pkg

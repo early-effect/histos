@@ -14,11 +14,12 @@ import zio.{IO, ZIO}
   */
 object CoursierStables:
   def list(module: MavenModule, resolvers: List[Resolver]): IO[BumpFault, List[ListedStable]] =
-    list(
-      module,
-      coursier.cache.FileCache().withLocation(coursier.cache.CacheDefaults.location.toString),
-      repositories(resolvers),
-    )
+    repositories(resolvers).flatMap: repos =>
+      list(
+        module,
+        coursier.cache.FileCache().withLocation(coursier.cache.CacheDefaults.location.toString),
+        repos,
+      )
 
   private[version] def list(
       module: MavenModule,
@@ -36,11 +37,12 @@ object CoursierStables:
     * are not pointers. A failed repository is skipped.
     */
   def pointers(module: MavenModule, resolvers: List[Resolver]): IO[BumpFault, List[SnapshotPointer]] =
-    pointers(
-      module,
-      coursier.cache.FileCache().withLocation(coursier.cache.CacheDefaults.location.toString),
-      repositories(resolvers),
-    )
+    repositories(resolvers).flatMap: repos =>
+      pointers(
+        module,
+        coursier.cache.FileCache().withLocation(coursier.cache.CacheDefaults.location.toString),
+        repos,
+      )
 
   private[version] def pointers(
       module: MavenModule,
@@ -100,14 +102,23 @@ object CoursierStables:
       .eitherResult()
 
   /** The repositories a resolve searches, in that order. */
-  def repositories(declared: List[Resolver]): Seq[coursier.core.Repository] =
-    BuildResolvers(declared).all.map(toCoursier)
+  def repositories(declared: List[Resolver]): IO[BumpFault, Seq[coursier.core.Repository]] =
+    ZIO.foreach(BuildResolvers(declared).all)(toCoursier)
 
-  private def toCoursier(repository: Repository): coursier.core.Repository =
+  private def toCoursier(repository: Repository): IO[BumpFault, coursier.core.Repository] =
     repository match
-      case Repository.Central    => coursier.Repositories.central
-      case Repository.IvyLocal   => coursier.LocalRepositories.ivy2Local
-      case Repository.Maven(url) => coursier.MavenRepository(url.value)
+      case Repository.Central                 => ZIO.succeed(coursier.Repositories.central)
+      case Repository.IvyLocal                => ZIO.succeed(coursier.LocalRepositories.ivy2Local)
+      case Repository.Maven(url, credentials) =>
+        credentials match
+          case None       => ZIO.succeed(coursier.MavenRepository(url.value))
+          case Some(auth) =>
+            (sys.env.get(auth.user.value), sys.env.get(auth.password.value)) match
+              case (Some(name), Some(secret)) =>
+                ZIO.succeed(
+                  coursier.MavenRepository(url.value, Some(coursier.core.Authentication(name, secret)))
+                )
+              case _ => ZIO.fail(BumpFault.Unanswered(s"${auth.user.value}/${auth.password.value}"))
 
   private def coordinate(module: MavenModule): String =
     s"${module.group.value}:${module.artifact.value}"

@@ -1,7 +1,18 @@
 package histos.load
 
 import histos.jdk.Sha256Digest
-import histos.plugin.{ApiDigest, PluginCoordinate, PluginLoadError}
+import histos.lock.{LockDecision, LockStrategy}
+import histos.plugin.{
+  ApiDigest,
+  ContentHash,
+  Digests,
+  GenerationId,
+  PluginCoordinate,
+  PluginEvents,
+  PluginLoadError,
+  PluginLoading,
+  ServiceActivationError,
+}
 import histos.resolve.{DependencyLock, Resolve}
 import histos.Resolution
 import histos.workspace.{IoFailure, IoFault}
@@ -10,7 +21,7 @@ import histos.HistosBuild
 
 import java.nio.file.{Files, Path}
 
-import zio.{Chunk, IO, Scope, ZIO}
+import zio.{Chunk, IO, Scope, ZIO, ZLayer}
 
 /** Diagnostics from compiling `histos.scala`. Positions are 0-based dotty positions.
   */
@@ -128,10 +139,12 @@ private final class LoaderLive(
         threads <- PluginThreads.make(opened.build)
         builds  <- BuildFile.entries(out, opened.build)
         build   <- BuildFile.select(builds)
+        tasks   <- activate(build, leases, launcher, repo)
+        linked = graph.withPlugins(tasks)
         runtime <- PluginRuntime
           .loaded(
             repo,
-            graph,
+            linked,
             opened.build,
             threads,
             Nil,
@@ -140,7 +153,51 @@ private final class LoaderLive(
             Nil,
           )
           .provideSomeLayer[Scope](zio.ZLayer.succeed(products))
-      yield LoadedBuild(graph, runtime, build, buildFileClasspath = boundary)
+      yield LoadedBuild(linked, runtime, build, buildFileClasspath = boundary)
+
+  private def activate(
+      build: HistosBuild,
+      leases: GenerationLeases,
+      launcher: ApiDigest,
+      repo: Path,
+  ): ZIO[Scope, LoadError, List[histos.plugin.RegisteredPlugin]] =
+    build.services match
+      case plan: histos.plugin.Plan[?, ?] =>
+        leases
+          .use(
+            plan.activate.provideSomeLayer[Scope](
+              ambient(launcher, repo) ++
+                ZLayer.succeed[LockStrategy](CoreLocks) ++
+                PluginLoading.exactOrRebuild
+            )
+          )
+          .mapError:
+            case error: ServiceActivationError =>
+              LoadError.Plugin(PluginLoadError.Activation(error))
+            case setup: histos.plugin.ServiceSetupError =>
+              LoadError.Plugin(PluginLoadError.Activation(ServiceActivationError.Setup(setup.diagnosis)))
+          .flatMap: activated =>
+            ZIO.foreach(activated.tasks): plugin =>
+              ZIO
+                .attempt(histos.plugin.RegisteredPlugin(plugin.id, plugin.contribute)(plugin))
+                .mapError(thrown => LoadError.Plugin(PluginLoadError.Construction(thrown.getClass.getName)))
+      case _ =>
+        ZIO.succeed(Nil)
+
+  private def ambient(launcher: ApiDigest, repo: Path): zio.ZLayer[Any, Nothing, histos.plugin.GenerationAmbient] =
+    val hash    = Digests.sha256(repo.toString.getBytes(java.nio.charset.StandardCharsets.UTF_8))
+    val context = new histos.plugin.BuildContext:
+      def generation   = GenerationId.trusted(hash)
+      def repository   = repo.toString
+      def declarations = ContentHash.trusted(hash)
+      def host         = launcher
+    val events = new PluginEvents.Generation:
+      def emit(event: histos.plugin.GenerationPluginEvent) = ZIO.unit
+    zio.ZLayer.succeed[histos.plugin.BuildContext](context) ++ zio.ZLayer.succeed[PluginEvents.Generation](events)
+
+  private object CoreLocks extends LockStrategy:
+    def decide(context: histos.lock.LockContext): zio.IO[histos.lock.LockStrategyError, LockDecision] =
+      ZIO.succeed(LockDecision.OfferRepair)
 
   /** No published pin reads no lock and calls no resolver. */
   private def shipsOf(

@@ -55,6 +55,18 @@ in the catalog.
 """,
       cite[histos.Dep.type](_.from),
     ),
+    section("Compiler plugins, SemanticDB, and Scala 2.13 flags")(
+      md"""
+A module names a compiler plugin with `.compilerPlugin`. The jars enter the compile key.
+`.semanticdb(SemanticDbMode.Off)` turns SemanticDB off for that module. On is the default.
+`ScalacFlag.Xsource3` emits `-Xsource:3` on Scala 2.13 and is silent on Scala 3.
+A credentialed Maven repository is `Resolver.Maven(url, Some(MavenCredentials(user, password)))`.
+The values stay in the environment. A missing variable fails the resolve.
+""",
+      cite[histos.ScalacFlag].signature,
+      cite[histos.SemanticDbMode].signature,
+      cite[histos.MavenCredentials].signature,
+    ),
     section("Sources live in more than one directory")(
       md"""
 A module compiles the sources under its own directory. That is `<name>/src`, or the
@@ -171,7 +183,7 @@ Projects.parallelism(2)
 This repository is itself a Histos build. `object build extends HistosBuild` in
 `histos.scala` returns the graph. The ship lists the modules that are published, and it
 names two roles: `histos`, declared with `ship.parent`, is the launcher people run,
-with its sources in `app/`, and `client` is the optional native client. Reading that
+with its sources in `app/`, and `client` is the native client. Reading that
 file is the example. The manual
 does not keep a second copy of the
 version numbers.

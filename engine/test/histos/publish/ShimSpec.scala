@@ -77,6 +77,12 @@ object ShimSpec extends HistosSpec:
         )
       }
     },
+    test("install fetches the prebuilt client named for this host") {
+      ZIO.scoped {
+        for fetched <- prebuiltInstall
+        yield assertTrue(fetched.placed, fetched.executable, !fetched.log.contains("toolchain client"))
+      }
+    },
     test("an explicit client link failure fails the install") {
       ZIO.scoped {
         for
@@ -313,7 +319,9 @@ object ShimSpec extends HistosSpec:
       }
       .unit
 
-  /** Seeds a dist toolchain and a kit under `HISTOS_ASSETS`. `CI` is set. `HISTOS_CLIENT=on` must not link. */
+  private final case class PrebuiltInstall(placed: Boolean, executable: Boolean, log: String)
+
+  /** Seeds a dist toolchain and a kit under `HISTOS_ASSETS`. `CI` is set. */
   private def runnerInstall(
       client: Boolean,
       linkFails: Boolean = false,
@@ -452,6 +460,67 @@ object ShimSpec extends HistosSpec:
       }
       .mapError(error => new java.io.IOException(Option(error.getMessage).getOrElse(error.toString)))
 
+  /** This host's prebuilt name, or none when the release does not ship a client for the machine. */
+  private def hostClient: Option[String] =
+    val os   = System.getProperty("os.name", "").toLowerCase
+    val arch = System.getProperty("os.arch", "").toLowerCase
+    if os.contains("linux") && (arch == "amd64" || arch == "x86_64") then Some("linux-x86_64")
+    else if os.contains("linux") && (arch == "aarch64" || arch == "arm64") then Some("linux-aarch64")
+    else if os.contains("mac") && (arch == "aarch64" || arch == "arm64") then Some("macos-aarch64")
+    else None
+
+  private def prebuiltInstall: ZIO[Scope, java.io.IOException, PrebuiltInstall] =
+    hostClient match
+      case None       => ZIO.succeed(PrebuiltInstall(placed = true, executable = true, log = ""))
+      case Some(host) =>
+        val jarBytes    = "jar".getBytes(StandardCharsets.UTF_8)
+        val kitBytes    = "kit".getBytes(StandardCharsets.UTF_8)
+        val clientBytes = "native-client".getBytes(StandardCharsets.UTF_8)
+        val fileKey     = host match
+          case "linux-x86_64"  => "clientLinuxX86_64"
+          case "linux-aarch64" => "clientLinuxAarch64"
+          case "macos-aarch64" => "clientMacosAarch64"
+          case other           => other
+        val shaKey   = s"${fileKey}Sha256"
+        val asset    = s"histos-client-$host"
+        val manifest =
+          s"""{
+             |  "version": "$installVersion",
+             |  "jar": "histos.jar",
+             |  "jarSha256": "${digest(jarBytes)}",
+             |  "clientKit": "client-kit.zip",
+             |  "clientKitSha256": "${digest(kitBytes)}",
+             |  "$fileKey": "$asset",
+             |  "$shaKey": "${digest(clientBytes)}"
+             |}
+             |""".stripMargin
+        script match
+          case Left(message) => ZIO.fail(new java.io.IOException(message))
+          case Right(file)   =>
+            for
+              root <- Workspace.work("histos-shim-prebuilt").orDieWith(error => new java.io.IOException(error.message))
+              bin    = root.resolve("bin")
+              home   = root.resolve("home")
+              assets = root.resolve("assets")
+              tool   = home.resolve("toolchains").resolve(installVersion)
+              log    = root.resolve("java.log")
+              _      <- write(bin.resolve("java"), javaStub)
+              _      <- write(tool.resolve("histos.jar"), jarBytes)
+              _      <- write(tool.resolve("manifest.json"), manifest.getBytes(StandardCharsets.UTF_8))
+              _      <- write(assets.resolve("client-kit.zip"), kitBytes)
+              _      <- write(assets.resolve(asset), clientBytes)
+              _      <- write(assets.resolve("manifest.json"), manifest.getBytes(StandardCharsets.UTF_8))
+              _      <- executable(bin.resolve("java"))
+              _      <- runShim(file, bin, home, assets, log, List("toolchain", "install", installVersion), None)
+              result <- ZIO.attemptBlocking {
+                val recorded = if Files.isRegularFile(log) then Files.readString(log) else ""
+                val binary   = tool.resolve("histos-client")
+                val placed   = Files.isRegularFile(binary)
+                val canRun   = placed && Files.isExecutable(binary)
+                PrebuiltInstall(placed, canRun, recorded)
+              }.orDie
+            yield result
+
   private def runShim(
       shim: Path,
       bin: Path,
@@ -467,7 +536,6 @@ object ShimSpec extends HistosSpec:
         builder.redirectErrorStream(true)
         val env = builder.environment()
         env.put("CI", "true")
-        env.put("HISTOS_CLIENT", "on")
         env.put("HISTOS_HOME", home.toString)
         env.put("HISTOS_ASSETS", assets.toString)
         env.put("JAVA_LOG", log.toString)

@@ -84,7 +84,7 @@ import histos.{
 }
 
 import zio.json.*
-import zio.{Chunk, Exit, Fiber, IO, Promise, Random, Ref, Scope, UIO, ZIO, ZLayer}
+import zio.{Chunk, Exit, Fiber, IO, Promise, Random, Ref, Scope, UIO, URIO, ZIO, ZLayer}
 
 import java.nio.charset.StandardCharsets
 import java.nio.file.{Files, Path}
@@ -331,6 +331,38 @@ object Calls:
           say,
           console,
           PublishRun.snapshots(
+            repo,
+            graph,
+            build,
+            tokens,
+            jdk,
+            machine.env,
+            launcher,
+            feed => speak(say, console, feed).ignore,
+            hear(say),
+            plugins,
+          ),
+        )
+      }
+
+  def publishGithub(
+      repo: Path,
+      graph: ProjectGraph,
+      build: histos.HistosBuild,
+      machine: Machine,
+      jdk: JdkRuntime,
+      tokens: List[String],
+      say: Say,
+      launcher: ApiDigest,
+      plugins: Option[histos.load.PluginRuntime] = None,
+  ): ZIO[Resolve & ContentStore, ServerError, Unit] =
+    layout(say, graph) *>
+      CompileConsole.open(repo, graph.moduleColumn).flatMap { console =>
+        reported(
+          repo,
+          say,
+          console,
+          PublishRun.github(
             repo,
             graph,
             build,
@@ -1870,4 +1902,279 @@ object Calls:
     result match
       case CallResult.Reported(report) => CallResult.Reported(report.copy(err = report.err :+ line))
       case fault                       => fault
+
+  def proof(
+      repo: Path,
+      apiJar: Path,
+      ask: ProofAsk,
+  ): URIO[histos.load.Loader & ContentStore & histos.resolve.Resolve, histos.publish.ProofScope] =
+    ZIO.scoped:
+      ask match
+        case ProofAsk.Scope(scope) => ZIO.succeed(scope)
+        case ProofAsk.Base(base)   => histos.cli.Cli.proofScope(repo, apiJar, base)
+
+  def contributed(build: LoadedBuild, tokens: List[String]): Either[String, Call] =
+    val alias = tokens match
+      case name :: Nil =>
+        histos.plugin.CommandName
+          .from(name)
+          .toOption
+          .flatMap(found => build.graph.alias(found).map(_ => Call.Alias(found)))
+      case _ => None
+    alias match
+      case Some(call) => Right(call)
+      case None       =>
+        val commands = build.graph.plugins.flatMap: plugin =>
+          plugin.contribution.commands.map(histos.cli.BoundCommand(plugin.id, _))
+        histos.cli.PluginCommands.parse(commands, tokens) match
+          case Left(error)             => Left(histos.doctor.FaultText.show(error.diagnose))
+          case Right((id, pluginArgs)) => Right(Call.Task(id.render, pluginArgs))
+
+  def coverage(
+      repo: Path,
+      build: LoadedBuild,
+      machine: Machine,
+      jdk: histos.jdk.JdkRuntime,
+      ask: CoverageAsk,
+      say: Say,
+  ): ZIO[
+    Resolve & ContentStore & histos.zinc.Compilers & histos.zinc.CompileMemo & histos.resolve.ResolutionService,
+    ServerError,
+    Unit,
+  ] =
+    for
+      at       <- zio.Clock.instant.map(_.toEpochMilli)
+      runtimes <- histos.toolchain.Runtimes.read(machine, build.graph.runnerTools.nodePath)
+      _        <- histos.cli.Cli.coverageArgs(
+        build.graph,
+        ask.floors,
+        histos.coverage.Excludes(ask.classlikes, ask.files),
+      ) match
+        case Left(error) =>
+          finish(say, CallResult.Fault(BuildFault.Rejected(Rejection.Watch(error.message))))
+        case Right(floors, excludes) =>
+          histos.coverage.Run
+            .execute(
+              histos.coverage.CoverageRequest(
+                repo,
+                build.graph,
+                ask.projects,
+                jdk,
+                runtimes,
+                floors,
+                excludes,
+                at,
+                ask.scala,
+              ),
+              histos.coverage.CoverageLines(
+                out = text => tell(say, text).ignore,
+                err = text => errLine(say, text).ignore,
+              ),
+              Some(build.plugins),
+            )
+            .foldZIO(
+              failure => finish(say, CallResult.reported(failure.message)),
+              {
+                case histos.coverage.CoverageResult.Met(text) =>
+                  tell(say, text) *> finish(say, CallResult.reported())
+                case histos.coverage.CoverageResult.Missed(text) =>
+                  tell(say, text) *> finish(say, CallResult.reported(text))
+              },
+            )
+    yield ()
+
+  def affected(repo: Path, graph: ProjectGraph, base: Option[String], say: Say): IO[ServerError, Unit] =
+    histos.workflow.DiffBase
+      .resolve(repo, base)
+      .flatMap: resolved =>
+        ZIO
+          .foreach(resolved.refName)(ref => histos.cli.Cli.changed(repo, ref).option)
+          .map(_.flatten)
+          .flatMap:
+            case None =>
+              tell(say, """["all"]""") *> finish(say, CallResult.reported())
+            case Some(Nil) =>
+              tell(say, "[]") *> finish(say, CallResult.reported())
+            case Some(paths) =>
+              val text = histos.workflow.Affected.encode(histos.workflow.Affected.decide(graph, paths))
+              tell(say, text) *> finish(say, CallResult.reported())
+      .mapError(_ => ServerError.Protocol)
+
+  def scalafix(repo: Path, graph: ProjectGraph, check: Boolean, say: Say): ZIO[
+    Resolve & ContentStore,
+    ServerError,
+    Unit,
+  ] =
+    ZIO.scoped:
+      histos.scalafix.ScalafixRun
+        .run(repo, graph, check)
+        .foldZIO(
+          error => errLine(say, error.message).ignore *> finish(say, CallResult.reported(error.message)),
+          text => tell(say, text).ignore *> finish(say, CallResult.reported()),
+        )
+
+  def doctor(
+      repo: Path,
+      graph: ProjectGraph,
+      ask: DoctorAsk,
+      machine: Machine,
+      say: Say,
+  ): ZIO[ContentStore & Resolve, ServerError, Unit] =
+    ZIO.scoped:
+      histos.doctor.DoctorLaunch.modules(graph, ask.projects) match
+        case Left(error) =>
+          finish(
+            say,
+            CallResult.Fault(BuildFault.Rejected(Rejection.Watch(histos.doctor.FaultText.show(error.diagnose)))),
+          )
+        case Right(launch) =>
+          histos.supply.DoctorSurface
+            .run(
+              repo,
+              graph,
+              histos.supply.DoctorSurface.Request(
+                ask.area,
+                ask.json,
+                ask.preflight.map(_.value),
+                ask.fix,
+                ask.yes,
+                launch,
+                ask.verbose,
+              ),
+              machine,
+              histos.cli.Appearance.plain,
+            )
+            .provideSomeLayer(
+              ZLayer.succeed(histos.cli.Stdio.redirected) ++ histos.supply.DoctorSurface.reads ++
+                histos.supply.CommandRunner.attached
+            )
+            .flatMap: (code, text) =>
+              tell(say, text).ignore *>
+                finish(say, if code == 0 then CallResult.reported() else CallResult.reported(text))
+
+  def deps(repo: Path, graph: ProjectGraph, ask: DepsAsk, say: Say): ZIO[Resolve, ServerError, Unit] =
+    ZIO.scoped {
+      val policy     = graph.supply
+      val resolution = graph.resolution
+      val net        = histos.supply.Net.live
+      val remembered =
+        resolution match
+          case histos.Resolution.Lock  => ZIO.unit
+          case histos.Resolution.Solve =>
+            val path = histos.resolve.ResolutionService.reportPath(repo)
+            ZIO.attemptBlocking(java.nio.file.Files.isRegularFile(path)).orDie.flatMap { present =>
+              if present then ZIO.unit
+              else
+                Resolve
+                  .remember(repo, graph, histos.resolve.BuildResolvers(graph.resolvers))
+                  .unit
+            }
+      val theme      = graph.theme.orElse(histos.theme.Theme.standard)
+      val appearance = histos.cli.Appearance.plain
+      val effect     = ask match
+        case DepsAsk.Check =>
+          histos.supply.DepsSurface.check(repo, resolution, policy, net, theme, appearance)
+        case DepsAsk.Update(yes, security) =>
+          val choice =
+            if yes then histos.supply.UpdateChoice.ApplyAll else histos.supply.UpdateChoice.DeclineAll
+          histos.supply.DepsSurface.update(repo, resolution, policy, net, security, theme, appearance, choice)
+        case DepsAsk.Audit(report) =>
+          histos.supply.DepsSurface.audit(repo, resolution, report, net)
+        case DepsAsk.Pr(security, open) =>
+          histos.supply.DepsSurface.pullRequest(repo, policy, net, security, open)
+        case DepsAsk.Alert =>
+          histos.supply.DepsSurface.alert(repo, resolution, policy, net)
+        case DepsAsk.Snapshot(submit) =>
+          histos.supply.DepsSurface.snapshot(repo, resolution, net, submit)
+      remembered.either.flatMap:
+        case Left(error) =>
+          finish(say, CallResult.Fault(BuildFault.Resolve(error)))
+        case Right(_) =>
+          effect
+            .provideSomeLayer(ZLayer.succeed(histos.cli.Stdio.redirected) ++ histos.supply.GitRead.live)
+            .flatMap: result =>
+              tell(say, result.text).ignore *>
+                finish(
+                  say,
+                  if result.code == 0 then CallResult.reported() else CallResult.reported(result.text),
+                )
+    }
+
+  def setup(repo: Path, ask: SetupAsk, say: Say): IO[ServerError, Unit] =
+    val from = ask.from.map:
+      case "zipx" => histos.supply.SetupSource.Zipx
+      case raw    => histos.supply.SetupSource.Directory(raw)
+    val write =
+      if ask.write then histos.supply.PolicyWrite.Write else histos.supply.PolicyWrite.Preview
+    val confirm =
+      if ask.confirmDelete then histos.supply.ZipxConfirm.Delete else histos.supply.ZipxConfirm.Ask
+    ZIO
+      .attemptBlocking(histos.supply.SetupSurface.run(repo, from, write, confirm))
+      .refineToOrDie[java.io.IOException]
+      .foldZIO(
+        _ => finish(say, CallResult.reported(s"setup supply-chain could not read or write a file under $repo")),
+        (code, text) =>
+          tell(say, text).ignore *>
+            finish(say, if code == 0 then CallResult.reported() else CallResult.reported(text)),
+      )
+
+  def bump(repo: Path, graph: ProjectGraph, ask: BumpAsk, say: Say): ZIO[Resolve, ServerError, Unit] =
+    ZIO.scoped {
+      val source = repo.resolve("histos.scala")
+      val edited: ZIO[Resolve & Scope, histos.workspace.IoFailure | histos.version.BumpFault, String] =
+        for
+          text <- ZIO
+            .attemptBlocking(java.nio.file.Files.readString(source))
+            .orElseFail(histos.workspace.IoFailure(source, histos.workspace.IoFault.Read))
+          report <- histos.version.ShipBumpRun.run(
+            graph,
+            ask.part,
+            ask.ships,
+            text,
+            module => histos.version.CoursierStables.list(module, graph.resolvers),
+          )
+          dressed <- ZIO.foreach(report.source)(raw => dressBump(repo, graph, raw))
+          next = report.copy(source = dressed)
+          _ <- ZIO.foreachDiscard(next.source): rewritten =>
+            ZIO
+              .attemptBlocking(java.nio.file.Files.writeString(source, rewritten))
+              .orElseFail(histos.workspace.IoFailure(source, histos.workspace.IoFault.Write))
+        yield next.text
+      edited.foldZIO(
+        {
+          case fault: histos.workspace.IoFailure =>
+            finish(say, CallResult.reported(fault.message))
+          case fault: histos.version.BumpFault =>
+            finish(say, CallResult.reported(fault.message))
+        },
+        text => tell(say, text).ignore *> finish(say, CallResult.reported()),
+      )
+    }
+
+  def observe(repo: Path, say: Say): IO[ServerError, Unit] =
+    histos.report.Stored
+      .read(repo)
+      .foldZIO(
+        error =>
+          errLine(say, histos.doctor.FaultText.show(error.diagnose)).ignore *>
+            finish(say, CallResult.Fault(BuildFault.Rejected(Rejection.Watch(error.message)))),
+        found => tell(say, found.toJson).ignore *> finish(say, CallResult.reported()),
+      )
+
+  private def dressBump(
+      repo: Path,
+      graph: ProjectGraph,
+      raw: String,
+  ): ZIO[Resolve & Scope, histos.version.BumpFault, String] =
+    graph.formatting match
+      case histos.Formatting.Off         => ZIO.succeed(raw)
+      case histos.Formatting.Scalafmt(_) =>
+        histos.resolve.ResolutionService
+          .open(repo, graph)
+          .mapError(histos.version.BumpFault.Unresolved(_))
+          .flatMap: service =>
+            histos.format.FormatRun
+              .text(repo, graph, Path.of("histos.scala"), raw)
+              .provideSomeLayer(zio.ZLayer.succeed(service) ++ histos.format.Formatters.live)
+              .mapError(histos.version.BumpFault.Formatted(_))
 end Calls

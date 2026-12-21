@@ -1,89 +1,151 @@
 package histos.client
 
-import histos.format.{FormatMode, FormatTargets}
-import histos.plugin.{PluginArgs, PluginTaskId}
-import histos.server.{Call, CatalogQuery, CleanExtent, ResolveAction}
-import histos.task.TaskId
-import histos.testrun.{TestFilter, TestMode}
-import histos.{Platform, ProjectName, TestSelection, TestTargets}
+import histos.lock.LockMode
+import histos.plugin.CommandName
+import histos.server.{Call, CatalogQuery, WatchPolicy}
+import histos.{MainClass, PlatformSelection, ScalaSelection}
 
-import zio.NonEmptyChunk
-
-/** Batch argv the native client sends. Anything else is the JVM client's command. A program is not a call until the
-  * client fills the shell.
+/** Batch argv the native client sends. Illegal argv is usage. A program is not a call until the client fills the shell.
   */
 object Batch:
   enum Parsed:
-    case Ready(call: Call)
-    case Program(id: String, platform: Option[Platform], args: List[String])
+    case Ready(call: Call, lock: Option[LockMode] = None)
+    case Program(
+        id: String,
+        platform: Option[PlatformSelection],
+        args: List[String],
+        main: Option[MainClass] = None,
+        scala: Option[ScalaSelection] = None,
+        lock: Option[LockMode] = None,
+    )
 
     /** `None` is a kind this client does not ask. It still stays off the JVM path. */
     case Names(query: Option[CatalogQuery])
+    case Version(lock: Option[LockMode] = None)
+    case Stop
+    case Reload
+    case Reboot
+    case Watch(inner: Parsed, policy: WatchPolicy, lock: Option[LockMode] = None)
+    case Jvm(command: String, args: List[String])
+    case Local(command: LocalCommand)
   end Parsed
 
-  def parse(args: List[String]): Option[Parsed] =
+  enum LocalCommand:
+    case Help(words: List[String])
+    case Completion(args: List[String])
+    case Explain(id: String)
+    case New(args: List[String])
+    case Init(args: List[String])
+    case Update(args: List[String])
+    case Toolchain(args: List[String])
+
+  def parse(args: List[String]): Either[String, Parsed] =
     args match
-      case "compile" :: rest => projects(rest).map(names => Parsed.Ready(Call.Compile(names)))
-      case "test" :: rest    =>
-        projects(rest).map: names =>
-          val targets = names match
-            case first :: rest => TestTargets.Named(first, rest)
-            case Nil           => TestTargets.All
-          Parsed.Ready(Call.Test(TestSelection(targets), Nil, TestMode.Run, TestFilter.empty))
-      case "run" :: name :: rest =>
-        val (tokens, argv) = splitDash(rest)
-        tokens match
-          case Nil          => runCall(name, None, argv)
-          case token :: Nil => runCall(name, Some(token), argv)
-          case _            => None
-      case "clean" :: "--full" :: Nil => Some(Parsed.Ready(Call.Clean(Nil, CleanExtent.Full)))
-      case "clean" :: rest            =>
-        projects(rest).map(names => Parsed.Ready(Call.Clean(names, CleanExtent.Products)))
-      case "fmt" :: "--check" :: rest =>
-        projects(rest).map(names => Parsed.Ready(Call.Format(targets(names), FormatMode.Check)))
-      case "fmt" :: rest => projects(rest).map(names => Parsed.Ready(Call.Format(targets(names), FormatMode.Write)))
-      case "resolve" :: "--refresh" :: rest =>
-        projects(rest).map(names => Parsed.Ready(Call.Resolve(ResolveAction.Refresh(names))))
-      case "complete" :: rest => Some(Parsed.Names(CatalogQuery.parse(rest)))
-      case _                  => None
+      case Nil             => Right(Parsed.Local(LocalCommand.Help(Nil)))
+      case "~" :: Nil      => Left("watch needs a command")
+      case "~" :: "~" :: _ => Left("watch does not nest")
+      case "~" :: rest     =>
+        val (policy, body) = rest match
+          case "--restart" :: tail => (WatchPolicy.Restart, tail)
+          case other               => (WatchPolicy.After, other)
+        parse(body).flatMap: inner =>
+          watchable(inner, policy).map(found => Parsed.Watch(found, policy, lockOf(found)))
+      case "--explain" :: Nil       => Left("--explain needs a check id")
+      case "--explain" :: id :: Nil => Right(Parsed.Local(LocalCommand.Explain(id)))
+      case "--explain" :: _         => Left("--explain takes one check id")
+      case "completion" :: rest     => Right(Parsed.Local(LocalCommand.Completion(rest)))
+      case "complete" :: rest       => Right(Parsed.Names(CatalogQuery.parse(rest)))
+      case "help" :: rest           => Right(Parsed.Local(LocalCommand.Help(rest)))
+      case "new" :: rest            => Right(Parsed.Local(LocalCommand.New(rest)))
+      case "init" :: rest           => Right(Parsed.Local(LocalCommand.Init(rest)))
+      case "update" :: rest         => Right(Parsed.Local(LocalCommand.Update(rest)))
+      case "toolchain" :: rest      => Right(Parsed.Local(LocalCommand.Toolchain(rest)))
+      case "bsp" :: rest            => Right(Parsed.Jvm("bsp", rest))
+      case "mcp" :: rest            => Right(Parsed.Jvm("mcp", rest))
+      case "server" :: rest         => Right(Parsed.Jvm("server", rest))
+      case "portal" :: rest         => Right(Parsed.Jvm("portal", rest))
+      case "version" :: rest        =>
+        peeled(rest).flatMap: (kept, lock, refresh) =>
+          refuseRefresh(refresh).flatMap: _ =>
+            BatchWords.unknown(kept).flatMap(_ => admitted(Call.Version, lock).map(_ => Parsed.Version(lock)))
+      case "stop" :: rest =>
+        plain(rest).map(_ => Parsed.Stop)
+      case "reload" :: rest =>
+        plain(rest).map(_ => Parsed.Reload)
+      case "reboot" :: rest =>
+        plain(rest).map(_ => Parsed.Reboot)
+      case "run" :: rest =>
+        val (kept, argv) = BatchWords.splitDash(rest)
+        peeled("run" :: kept).flatMap: (ready, lock, refresh) =>
+          refuseRefresh(refresh).flatMap: _ =>
+            BatchCompile.run(ready, argv, preview = false).flatMap(attachLock(_, lock))
+      case "preview" :: "run" :: rest =>
+        peeled("preview" :: "run" :: rest).flatMap: (ready, lock, refresh) =>
+          refuseRefresh(refresh).flatMap: _ =>
+            BatchCompile.run(ready, Nil, preview = true).flatMap(attachLock(_, lock))
+      case other =>
+        peeled(other).flatMap: (ready, lock, refresh) =>
+          command(ready, refresh).flatMap: call =>
+            admitted(call, lock).map(mode => Parsed.Ready(call, mode))
 
-  private def splitDash(args: List[String]): (List[String], List[String]) =
-    def loop(seen: List[String], rest: List[String]): (List[String], List[String]) =
-      rest match
-        case "--" :: tail => (seen.reverse, tail)
-        case head :: tail => loop(head :: seen, tail)
-        case Nil          => (seen.reverse, Nil)
-    loop(Nil, args)
+  def lockOf(parsed: Parsed): Option[LockMode] =
+    parsed match
+      case Parsed.Ready(_, lock)                                                                              => lock
+      case Parsed.Program(_, _, _, _, _, lock)                                                                => lock
+      case Parsed.Version(lock)                                                                               => lock
+      case Parsed.Watch(_, _, lock)                                                                           => lock
+      case Parsed.Names(_) | Parsed.Stop | Parsed.Reload | Parsed.Reboot | Parsed.Jvm(_, _) | Parsed.Local(_) =>
+        None
 
-  /** No project is the build. */
-  private def targets(names: List[ProjectName]): FormatTargets =
-    NonEmptyChunk.fromIterableOption(names).fold(FormatTargets.Build)(FormatTargets.Projects(_))
+  private def command(args: List[String], refresh: Option[List[String]]): Either[String, Call] =
+    args match
+      case head :: _ if !reserved(head) =>
+        refresh match
+          case Some(_) => Left("--refresh belongs to resolve")
+          case None    => Right(Call.Contributed(args))
+      case _ =>
+        BatchRest.parse(args, refresh)
 
-  private def projects(raw: List[String]): Option[List[ProjectName]] =
-    raw.foldLeft[Option[List[ProjectName]]](Some(Nil)): (acc, token) =>
-      acc.flatMap: have =>
-        if token.startsWith("-") then None
-        else ProjectName.from(token).toOption.map(name => have :+ name)
+  private def reserved(raw: String): Boolean =
+    CommandName.from(raw).toOption.exists(CommandName.reserved.contains)
 
-  /** The same split `run` uses: a module, `inspect`, `versions`, `doc`, or a plugin task. */
-  private def runCall(name: String, platform: Option[String], argv: List[String]): Option[Parsed] =
-    if name.contains('/') then
-      platform match
-        case Some(_)               => None
-        case None if argv.nonEmpty => None
-        case None                  =>
-          PluginTaskId.parse(name).toOption.map(id => Parsed.Ready(Call.Task(id.render, PluginArgs.empty)))
-    else
-      TaskId
-        .from(name)
-        .toOption
-        .flatMap: id =>
-          val task = id.builtIn
-          platform match
-            case Some(_) if task            => None
-            case _ if task && argv.nonEmpty => None
-            case None if task               => Some(Parsed.Ready(Call.Task(id.value, PluginArgs.empty)))
-            case None                       => Some(Parsed.Program(id.value, None, argv))
-            case Some(text)                 =>
-              Platform.from(text).toOption.map(chosen => Parsed.Program(id.value, Some(chosen), argv))
+  private def peeled(
+      args: List[String]
+  ): Either[String, (List[String], Option[LockMode], Option[List[String]])] =
+    BatchWords.peelLock(args)
+
+  private def plain(args: List[String]): Either[String, Unit] =
+    peeled(args).flatMap: (kept, lock, refresh) =>
+      refuseRefresh(refresh).flatMap: _ =>
+        lock match
+          case Some(_) => Left("--lock is only valid when the command prepares dependencies")
+          case None    => BatchWords.unknown(kept)
+
+  private def refuseRefresh(refresh: Option[List[String]]): Either[String, Unit] =
+    refresh match
+      case Some(_) => Left("--refresh belongs to resolve")
+      case None    => Right(())
+
+  private def admitted(call: Call, lock: Option[LockMode]): Either[String, Option[LockMode]] =
+    BatchWords.admit(call, lock)
+
+  private def attachLock(parsed: Parsed, lock: Option[LockMode]): Either[String, Parsed] =
+    parsed match
+      case Parsed.Ready(call, _) =>
+        admitted(call, lock).map(mode => Parsed.Ready(call, mode))
+      case Parsed.Program(id, platform, args, main, scala, _) =>
+        BatchWords
+          .admit(Call.Run(id, platform, histos.server.RunLaunch.Tool(Map.empty, None), args, main, scala), lock)
+          .map(mode => Parsed.Program(id, platform, args, main, scala, mode))
+      case other => Right(other)
+
+  private def watchable(inner: Parsed, policy: WatchPolicy): Either[String, Parsed] =
+    inner match
+      case Parsed.Watch(_, _, _)                                             => Left("watch does not nest")
+      case Parsed.Program(_, _, _, _, _, _) if policy == WatchPolicy.Restart => Right(inner)
+      case _ if policy == WatchPolicy.Restart                                => Left("--restart watches a program")
+      case Parsed.Ready(_, _) | Parsed.Program(_, _, _, _, _, _)             => Right(inner)
+      case Parsed.Version(_) | Parsed.Stop | Parsed.Reload | Parsed.Reboot | Parsed.Names(_) | Parsed.Jvm(_, _) |
+          Parsed.Local(_) =>
+        Left("watch needs a command the server can repeat")
 end Batch

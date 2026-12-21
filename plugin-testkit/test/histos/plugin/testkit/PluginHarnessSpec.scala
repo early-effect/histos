@@ -66,6 +66,38 @@ object PluginHarnessSpec extends HistosSpec:
           ciEvents == List(InvocationPluginEvent.Message(PluginDetail("ci:beta:ci"))),
         )
     },
+    test("a declared emit task writes the staged destination and a second hermetic run is a cache hit") {
+      ZIO.scoped:
+        for
+          root <- zio.ZIO.attemptBlocking(java.nio.file.Files.createTempDirectory("histos-emit")).orDie
+          dest = root.resolve("Generated.scala")
+          caller <- PluginHarness.caller(localCaller)
+          store  <- Ref.make(Map.empty[String, PluginOutput])
+          first  <- PluginHarness.cached(
+            EmitPlugin,
+            caller,
+            TaskName("emit"),
+            store,
+            repo = root,
+            destinations = OutputDestinations(List(OutputDestination.File(OutputName("generated"), dest))),
+          )
+          written <- zio.ZIO.attemptBlocking(java.nio.file.Files.readString(dest)).orDie
+          second  <- PluginHarness.cached(
+            EmitPlugin,
+            caller,
+            TaskName("emit"),
+            store,
+            repo = root,
+            destinations = OutputDestinations(List(OutputDestination.File(OutputName("generated"), dest))),
+          )
+        yield assertTrue(
+          !first.hit,
+          first.output.text == "emitted",
+          written.contains("object Generated"),
+          second.hit,
+          second.output == first.output,
+        )
+    },
   )
 
   private val localCaller: InvocationContext =
@@ -114,3 +146,36 @@ final class Shared(arrived: Ref[Int], release: Promise[Nothing, Unit]) extends H
         case Left(_) => ZIO.fail(PluginRunError.Failed(PluginDetail("unreadable")))
     yield PluginOutput(rendered, Nil)
 end Shared
+
+object EmitPlugin extends HistosPlugin:
+  val id = PluginId("emit")
+
+  def contribute: Contribution = Contribution(
+    List(
+      DeclaredTask(
+        TaskName("emit"),
+        Seal.Hermetic,
+        Set.empty,
+        Nil,
+        List(DeclaredOutput.File(OutputName("generated"), RepoPath("generated/Generated.scala"))),
+        Nil,
+      )
+    ),
+    Nil,
+    Nil,
+  )
+
+  def run(request: RunRequest): ZIO[Scope & PluginScopes, PluginRunError, PluginOutput] =
+    request.file(OutputName("generated")) match
+      case Left(error) => ZIO.fail(error)
+      case Right(path) =>
+        ZIO
+          .attemptBlocking {
+            Option(path.getParent).foreach(parent => java.nio.file.Files.createDirectories(parent))
+            java.nio.file.Files.writeString(path, "object Generated\n")
+          }
+          .orDie
+          .as(
+            PluginOutput("emitted", List(WrittenFile(OutputName("generated"), RepoPath("generated/Generated.scala"))))
+          )
+end EmitPlugin

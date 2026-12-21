@@ -34,6 +34,7 @@ private[resolve] final class CoursierResolve(
     cache: Path,
     mode: CacheMode,
     fetched: Ref[Map[FetchKey, ResolvedArtifact]],
+    secrets: Ref[Map[String, histos.MavenCredentials]],
 ) extends Resolve:
   def resolve(cell: ResolveCell): IO[ResolveError, Classpath] =
     Resolve.prepare(cell) *> {
@@ -78,10 +79,11 @@ private[resolve] final class CoursierResolve(
           case None         => ZIO.unit
           case Some(origin) =>
             for
+              repo   <- toCoursier(origin)
               base   <- session(CoursierResolve.solveUse(mode, List(root.revision)))
               result <- execute(
                 base
-                  .withRepositories(Seq(toCoursier(origin)))
+                  .withRepositories(Seq(repo))
                   .withDependencies(
                     Seq(
                       dependency(root.organization, root.name, root.revision)
@@ -93,10 +95,11 @@ private[resolve] final class CoursierResolve(
                 located(root.organization, root.name, root.revision, result)
               )
             yield ()
+      repos  <- ZIO.foreach(ordered)(toCoursier)
       base   <- session(CoursierResolve.solveUse(mode, request.roots.map(_.revision)))
       result <- execute(
         base
-          .withRepositories(ordered.map(toCoursier))
+          .withRepositories(repos)
           .withDependencies(dependencies)
       )
       found     <- ZIO.fromEither(rows(result))
@@ -123,6 +126,7 @@ private[resolve] final class CoursierResolve(
       if mode == CacheMode.Offline then CoursierResolve.CacheUse.Offline
       else CoursierResolve.CacheUse.Locked
     for
+      repo <- toCoursier(artifact.repository)
       base <- session(policy)
       single = dependency(
         artifact.organization,
@@ -137,7 +141,7 @@ private[resolve] final class CoursierResolve(
         )
       result <- execute(
         base
-          .withRepositories(Seq(toCoursier(artifact.repository)))
+          .withRepositories(Seq(repo))
           .withDependencies(Seq(single))
       )
       path <- ZIO.fromEither(
@@ -179,10 +183,11 @@ private[resolve] final class CoursierResolve(
           .Attributes(coursier.core.Type.jar, coursier.core.Classifier.sources)
       )
     for
+      repo   <- toCoursier(repository)
       base   <- session()
       result <- execute(
         base
-          .withRepositories(Seq(toCoursier(repository)))
+          .withRepositories(Seq(repo))
           .withDependencies(Seq(single))
       )
       path <- ZIO.fromEither(
@@ -212,11 +217,10 @@ private[resolve] final class CoursierResolve(
         exclusionsOf(dep),
       )
     )
-    val coursierRepositories =
-      Repositories.ordered(repositories).map(toCoursier)
     for
-      base   <- session(CoursierResolve.solveUse(mode, dependencies.map(_.revision.value)))
-      result <- execute(
+      coursierRepositories <- ZIO.foreach(Repositories.ordered(repositories))(toCoursier)
+      base                 <- session(CoursierResolve.solveUse(mode, dependencies.map(_.revision.value)))
+      result               <- execute(
         releaseForces(version, platform, scalaRelease)(
           nativeExclusions(version, platform)(
             base.withRepositories(coursierRepositories).withDependencies(requested)
@@ -451,11 +455,29 @@ private[resolve] final class CoursierResolve(
       .map(item => (coursier.Organization(item.organization.value), coursier.ModuleName(item.artifact.value)))
       .toSet
 
-  private def toCoursier(repository: Repository): coursier.core.Repository =
+  private def toCoursier(repository: Repository): IO[ResolveError, coursier.core.Repository] =
     repository match
-      case Repository.Central    => coursier.Repositories.central
-      case Repository.IvyLocal   => coursier.LocalRepositories.ivy2Local
-      case Repository.Maven(url) => coursier.MavenRepository(url.value)
+      case Repository.Central                 => ZIO.succeed(coursier.Repositories.central)
+      case Repository.IvyLocal                => ZIO.succeed(coursier.LocalRepositories.ivy2Local)
+      case Repository.Maven(url, credentials) =>
+        val key = url.value.stripSuffix("/")
+        credentials match
+          case Some(auth) =>
+            secrets.update(_.updated(key, auth)) *> authenticated(url.value, auth)
+          case None =>
+            secrets.get.flatMap: held =>
+              held.get(key) match
+                case Some(auth) => authenticated(url.value, auth)
+                case None       => ZIO.succeed(coursier.MavenRepository(url.value))
+
+  private def authenticated(
+      url: String,
+      auth: histos.MavenCredentials,
+  ): IO[ResolveError, coursier.core.Repository] =
+    (sys.env.get(auth.user.value), sys.env.get(auth.password.value)) match
+      case (Some(name), Some(secret)) =>
+        ZIO.succeed(coursier.MavenRepository(url, Some(coursier.core.Authentication(name, secret))))
+      case _ => ZIO.fail(ResolveError.Credentials(auth.user.value, auth.password.value))
 
   private def digest(path: Path): IO[ResolveError, Sha256] =
     ZIO
@@ -538,6 +560,8 @@ private[resolve] object CoursierResolve:
 
   def layer(cache: Path, mode: CacheMode): ULayer[Resolve] =
     ZLayer.fromZIO(
-      Ref.make(Map.empty[FetchKey, ResolvedArtifact]).map(ref => new CoursierResolve(cache, mode, ref))
+      Ref.make(Map.empty[FetchKey, ResolvedArtifact]).zip(Ref.make(Map.empty[String, histos.MavenCredentials])).map {
+        (fetched, secrets) => new CoursierResolve(cache, mode, fetched, secrets)
+      }
     )
 end CoursierResolve

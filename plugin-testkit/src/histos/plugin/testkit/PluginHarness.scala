@@ -11,6 +11,9 @@ import histos.plugin.{
   HistosPlugin,
   InvocationContext,
   InvocationPluginEvent,
+  MaterialInput,
+  ModuleView,
+  OutputDestinations,
   Plan,
   PluginArgs,
   PluginLoading,
@@ -22,6 +25,7 @@ import histos.plugin.{
   PluginTaskId,
   ResourceLife,
   RunRequest,
+  Seal,
   ServiceActivationError,
   ServiceSetupError,
   TaskName,
@@ -29,7 +33,7 @@ import histos.plugin.{
 
 import java.nio.file.Path
 
-import zio.{IO, Queue, Scope, UIO, ZEnvironment, ZIO, ZLayer}
+import zio.{IO, Queue, Ref, Scope, UIO, ZEnvironment, ZIO, ZLayer}
 
 /** One generation, then one caller at a time. Construction does not see the caller. */
 object PluginHarness:
@@ -49,20 +53,59 @@ object PluginHarness:
       )
 
   def run(plugin: HistosPlugin, caller: Caller): ZIO[Scope, PluginRunError, PluginOutput] =
+    run(plugin, caller, TaskName("run"))
+
+  def run(
+      plugin: HistosPlugin,
+      caller: Caller,
+      task: TaskName,
+      repo: Path = Path.of("."),
+      modules: List[ModuleView] = Nil,
+      args: PluginArgs = PluginArgs.empty,
+      inputs: List[MaterialInput] = Nil,
+      destinations: OutputDestinations = OutputDestinations.empty,
+  ): ZIO[Scope, PluginRunError, PluginOutput] =
     ZIO.serviceWithZIO[Scope]: generationScope =>
       ZIO.scoped:
         ZIO.serviceWithZIO[Scope]: invocation =>
           val scopes  = Scopes(invocation, generationScope)
           val request = RunRequest(
-            id = PluginTaskId(plugin.id, TaskName("run")),
-            repo = Path.of("."),
-            modules = Nil,
-            args = PluginArgs.empty,
-            inputs = Nil,
+            id = PluginTaskId(plugin.id, task),
+            repo = repo,
+            modules = modules,
+            args = args,
+            inputs = inputs,
             invocation = caller.context,
             events = caller.events,
+            compiled = Nil,
+            linked = Nil,
+            destinations = destinations,
           )
           plugin.run(request).provideEnvironment(ZEnvironment[Scope](invocation).add[PluginScopes](scopes))
+
+  /** A hermetic task with the same inputs returns the stored output. An open task always runs. */
+  def cached(
+      plugin: HistosPlugin,
+      caller: Caller,
+      task: TaskName,
+      store: Ref[Map[String, PluginOutput]],
+      repo: Path = Path.of("."),
+      modules: List[ModuleView] = Nil,
+      args: PluginArgs = PluginArgs.empty,
+      inputs: List[MaterialInput] = Nil,
+      destinations: OutputDestinations = OutputDestinations.empty,
+  ): ZIO[Scope, PluginRunError, Cached] =
+    val key =
+      s"${plugin.id.value}/${task.value}/${args.texts.map(text => s"${text.name.value}=${text.value}").mkString(",")}"
+    val hermetic = plugin.contribute.tasks.exists(declared => declared.name == task && declared.seal == Seal.Hermetic)
+    store.get.flatMap: held =>
+      held.get(key) match
+        case Some(output) if hermetic => ZIO.succeed(Cached(output, hit = true))
+        case _                        =>
+          run(plugin, caller, task, repo, modules, args, inputs, destinations).flatMap: output =>
+            ZIO.when(hermetic)(store.update(_ + (key -> output))).as(Cached(output, hit = false))
+
+  final case class Cached(output: PluginOutput, hit: Boolean)
 
   final class Caller(val context: InvocationContext, queue: Queue[InvocationPluginEvent]):
     val events: PluginEvents.Invocation = new PluginEvents.Invocation:

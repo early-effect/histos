@@ -25,21 +25,21 @@ end RepoUrl
 enum Repository:
   case Central
   case IvyLocal
-  case Maven(url: RepoUrl)
+  case Maven(url: RepoUrl, credentials: Option[histos.MavenCredentials] = None)
 
 object Repository:
   def token(repository: Repository): String =
     repository match
-      case Central    => "central"
-      case IvyLocal   => "ivy-local"
-      case Maven(url) => s"maven:${url.value}"
+      case Central       => "central"
+      case IvyLocal      => "ivy-local"
+      case Maven(url, _) => s"maven:${url.value}"
 
   def parse(raw: String): Either[LockError, Repository] =
     raw match
       case "central"                           => Right(Central)
       case "ivy-local"                         => Right(IvyLocal)
       case other if other.startsWith("maven:") =>
-        RepoUrl.from(other.drop("maven:".length)).map(Maven(_))
+        RepoUrl.from(other.drop("maven:".length)).map(url => Maven(url))
       case other => Left(LockError.BadRepository(other))
 
   /** The repository whose root is a prefix of this artifact url. */
@@ -49,7 +49,7 @@ object Repository:
         canonical(url).startsWith("https://repo1.maven.org/maven2/")
       case IvyLocal =>
         canonical(url).contains("/.ivy2/local/")
-      case Maven(root) =>
+      case Maven(root, _) =>
         val artifact = canonical(url)
         val base     = canonical(root.value)
         artifact == base || artifact.startsWith(base + "/")

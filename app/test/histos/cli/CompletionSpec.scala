@@ -201,7 +201,7 @@ object CompletionSpec extends HistosSpec:
 
   private def offered(words: List[String]): UIO[List[String]] =
     Completion
-      .complete(words, words.length - 1, CompletionSurface.command, CliConfig.default)
+      .complete(words, words.length - 1, CompletionCommand.command, CliConfig.default)
       .map(_.map(_.stripSuffix(" ")).filter(_.nonEmpty))
 
   private def remove(root: Path): UIO[Unit] =

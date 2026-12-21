@@ -61,6 +61,7 @@ final case class CompileRequest(
     coverage: Option[String] = None,
     /** Scala 2 coverage jars on the compiler classloader. They are not part of the compile-cache key. */
     coverageTools: List[histos.resolve.ToolInput] = Nil,
+    semanticdb: histos.SemanticDbMode = histos.SemanticDbMode.On,
     /** The tree the source row is relative to. The path itself is not a key input. */
     checkout: Path,
     /** SHA-256 of each substituted host API jar, in order. Empty when this compile does not substitute one. */
@@ -438,28 +439,52 @@ object JvmCompile:
               onPulse,
             )
       case SeriesTools.Scala213(semanticdb) =>
-        for
-          jars     <- Scala213.jars(version)
-          plugin   <- SemanticDb.plugin(version)
-          compiled <- cached(
-            request,
-            CompilerArtifacts(
-              jars.runtime,
-              jars.compilerClasspath,
-              jars.bridgeJar,
-              List(cell.compiler, semanticdb) ++ request.compilerPlugins ++ request.compilationTools ++
-                request.coverageTools,
-              jars.loaderJars,
-              jars.boundary,
-            ),
-            s"-Xplugin:${plugin.toAbsolutePath.normalize}" :: extra,
-            hear,
-            keyed.rows,
-            keyed.key,
-            admitted,
-            onPulse,
-          )
-        yield compiled
+        request.semanticdb match
+          case histos.SemanticDbMode.Off =>
+            Scala213
+              .jars(version)
+              .flatMap: jars =>
+                cached(
+                  request,
+                  CompilerArtifacts(
+                    jars.runtime,
+                    jars.compilerClasspath,
+                    jars.bridgeJar,
+                    List(cell.compiler) ++ request.compilerPlugins ++ request.compilationTools ++
+                      request.coverageTools,
+                    jars.loaderJars,
+                    jars.boundary,
+                  ),
+                  extra,
+                  hear,
+                  keyed.rows,
+                  keyed.key,
+                  admitted,
+                  onPulse,
+                )
+          case histos.SemanticDbMode.On =>
+            for
+              jars     <- Scala213.jars(version)
+              plugin   <- SemanticDb.plugin(version)
+              compiled <- cached(
+                request,
+                CompilerArtifacts(
+                  jars.runtime,
+                  jars.compilerClasspath,
+                  jars.bridgeJar,
+                  List(cell.compiler, semanticdb) ++ request.compilerPlugins ++ request.compilationTools ++
+                    request.coverageTools,
+                  jars.loaderJars,
+                  jars.boundary,
+                ),
+                s"-Xplugin:${plugin.toAbsolutePath.normalize}" :: extra,
+                hear,
+                keyed.rows,
+                keyed.key,
+                admitted,
+                onPulse,
+              )
+            yield compiled
 
   /** A stored key is restored before the pool opens a compiler. A miss ticks, compiles, then stores when the sources
     * still match the key. A source change that writes no class file is compiled again with no previous analysis, and
@@ -727,7 +752,7 @@ object JvmCompile:
       sources,
       request.classes,
       None,
-      (request.toolchain.flags.argv ++ extra).toArray,
+      (request.toolchain.flags.argv(Some(request.toolchain.version)) ++ extra).toArray,
       Array.empty[String],
       100,
       Array.empty,

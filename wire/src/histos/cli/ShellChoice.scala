@@ -44,7 +44,7 @@ enum CompletionRequest:
 end CompletionRequest
 
 object CompletionRequest:
-  def parse(args: List[String]): Either[CliParseError, CompletionRequest] =
+  def parse(args: List[String]): Either[String, CompletionRequest] =
     args match
       case Nil                        => Right(CompletionRequest.Show(None))
       case "zsh" :: Nil               => Right(CompletionRequest.Show(Some(ShellKind.Zsh)))
@@ -54,7 +54,7 @@ object CompletionRequest:
       case "install" :: "bash" :: Nil =>
         Right(CompletionRequest.Install(Some(ShellKind.Bash)))
       case _ =>
-        Left(CliParseError.Pattern("histos completion [install] [zsh|bash]\nhistos help completion"))
+        Left("histos completion [install] [zsh|bash]\nhistos help completion")
 
 /** Which shell `histos completion` prints for. An explicit argument wins. A set `HISTOS_SHELL` is trusted or rejected.
   * Otherwise the parent command, then `SHELL`.
@@ -91,7 +91,8 @@ object ShellChoice:
     yield kind
 
   private def parentCommand: Option[String] =
-    ProcessHandle.current().parent().toScala.flatMap(_.info().command().toScala)
+    try ProcessHandle.current().parent().toScala.flatMap(_.info().command().toScala)
+    catch case _: Throwable => None
 
   private def named(raw: Option[String]): Option[String] =
     raw.map(_.trim).filter(_.nonEmpty)

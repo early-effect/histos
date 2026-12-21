@@ -197,18 +197,16 @@ object SelectionCiSpec extends HistosSpec:
           .toSet == local.compileStageRoots.toSet
       checked.map(results => assertTrue(results.forall(identity)))
     },
-    test("a multi-Scala fan-out refuses an unsupported configured axis") {
+    test("a ScalaVersion axis fans out one row per declared version") {
       val multi = module("multi", Jvm)(version, ScalaVersion("3.9.0"))
       for
         build <- ZIO.fromEither(Projects(Splits.of(Axis.ScalaVersion), multi))
-        pin   <- ZIO.fromEither(RenderingShip.from("0123456789abcdef0123456789abcdef01234567"))
-      yield
-        given RenderingShip = pin
-        given CiBranch      = CiBranch("main")
-        assertTrue(
-          Workflow.plan(build, CiEvent.Other) == Left(histos.workflow.CiError.UnsupportedAxis(Axis.ScalaVersion)),
-          Workflow.render(build, NpmLock.Absent) == Left(histos.workflow.CiError.UnsupportedAxis(Axis.ScalaVersion)),
-        )
+        rows  <- ZIO.fromEither(Workflow.plan(build, CiEvent.Other))
+      yield assertTrue(
+        rows.size == 2,
+        rows.flatMap(_.selection.scala.tokens).map(_.label).toSet == Set(version.value, "3.9.0"),
+        rows.forall(row => Workflow.argv(row).contains("--scala")),
+      )
     },
     test("every rendered row reparses to its exact requested cells and Native groups") {
       for

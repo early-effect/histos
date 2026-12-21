@@ -106,6 +106,21 @@ object PluginBootstrapSpec extends HistosSpec:
         )
       }
     },
+    test("a repository without a catalog activates a plugin the build registers") {
+      ZIO.scoped {
+        for
+          root   <- work("histos-p6-services")
+          api    <- apiJar(root.resolve("api.jar"))
+          _      <- write(root.resolve("histos.scala"), pluginMain)
+          loaded <- ZIO
+            .serviceWithZIO[Loader](_.load(root, api))
+            .provideSome[Scope](ZLayer.succeed(silent) >>> Loader.live)
+        yield assertTrue(
+          loaded.catalog.isEmpty,
+          loaded.graph.plugins.map(_.id.value) == List("ping"),
+        )
+      }
+    },
     test("a catalog resolver reaches a local plugin dependency") {
       hosted { (root, _) =>
         for
@@ -527,6 +542,30 @@ object PluginBootstrapSpec extends HistosSpec:
        |  def graph =
        |    val app = module("app", Jvm)(scala"3.10.1")
        |    Projects(app)
+       |""".stripMargin
+
+  private val pluginMain: String =
+    """|import histos.*
+       |import histos.plugin.*
+       |import zio.*
+       |
+       |final class Ping extends HistosPlugin:
+       |  val id = PluginId("ping")
+       |  def contribute =
+       |    Contribution(
+       |      List(DeclaredTask(TaskName("pong"), Seal.Hermetic, Set.empty, Nil, Nil, Nil)),
+       |      Nil,
+       |      Nil,
+       |    )
+       |  def run(request: RunRequest) = ZIO.succeed(PluginOutput("pong", Nil))
+       |
+       |object build extends HistosBuild:
+       |  def graph =
+       |    val app = module("app", Jvm)(scala"3.10.1")
+       |    Projects(app)
+       |
+       |  override def services =
+       |    BuildServices.default.plugin[Ping](ZLayer.succeed(Ping()))
        |""".stripMargin
 
   private val verifyMain: String =

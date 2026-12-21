@@ -69,12 +69,13 @@ object ResolutionService:
       scalaRelease: List[ScalaReleaseDep],
   ): UIO[ResolutionService] =
     for
-      mode    <- Ref.make(resolution)
-      state   <- Ref.make(lock)
-      memory  <- Ref.make(Map.empty[String, Classpath])
-      gate    <- Semaphore.make(1)
-      release <- Ref.make(scalaRelease)
-    yield Live(repo, mode, state, memory, gate, resolve, persist, release)
+      mode     <- Ref.make(resolution)
+      state    <- Ref.make(lock)
+      memory   <- Ref.make(Map.empty[String, Classpath])
+      gate     <- Semaphore.make(1)
+      release  <- Ref.make(scalaRelease)
+      expected <- Resolve.revision(ResolutionService.file(repo, resolution)).orElseSucceed(None).flatMap(Ref.make(_))
+    yield Live(repo, mode, state, memory, gate, resolve, persist, release, expected)
 
   private final class Live(
       repo: Path,
@@ -85,6 +86,7 @@ object ResolutionService:
       resolve: Resolve,
       persist: Boolean,
       release: Ref[List[ScalaReleaseDep]],
+      expected: Ref[Option[String]],
   ) extends ResolutionService:
     def resolution: UIO[Resolution] = mode.get
 
@@ -338,7 +340,15 @@ object ResolutionService:
     private def save: IO[ResolveError, Unit] =
       mode.get.flatMap: selected =>
         if !persist || selected != Resolution.Solve then ZIO.unit
-        else state.get.flatMap(lock => Resolve.write(reportPath(repo), lock))
+        else
+          val path = reportPath(repo)
+          for
+            base <- expected.get
+            lock <- state.get
+            _    <- Resolve.commit(path, base, lock)
+            next <- Resolve.revision(path)
+            _    <- expected.set(next)
+          yield ()
 
     private def releaseDrift(cell: ResolveCell, held: LockedCell): ResolveError =
       ResolveError.LockDrift(

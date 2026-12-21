@@ -1,0 +1,1638 @@
+{
+  "rows" : [
+    {
+      "fixture" : "graph",
+      "tool" : "histos-jar",
+      "task" : "cold-compile",
+      "samples" : [
+        {
+          "millis" : 3482,
+          "rebuilt" : [
+            "core",
+            "idle",
+            "service",
+            "web",
+            "app"
+          ]
+        },
+        {
+          "millis" : 3000,
+          "rebuilt" : [
+            "core",
+            "idle",
+            "service",
+            "web",
+            "app"
+          ]
+        },
+        {
+          "millis" : 3007,
+          "rebuilt" : [
+            "idle",
+            "core",
+            "service",
+            "web",
+            "app"
+          ]
+        }
+      ],
+      "medianMillis" : 3007,
+      "firstMillis" : 3482
+    },
+    {
+      "fixture" : "graph",
+      "tool" : "histos-jar",
+      "task" : "noop-compile",
+      "samples" : [
+        {
+          "millis" : 1927,
+          "rebuilt" : []
+        },
+        {
+          "millis" : 1908,
+          "rebuilt" : []
+        },
+        {
+          "millis" : 1837,
+          "rebuilt" : []
+        }
+      ],
+      "medianMillis" : 1908,
+      "firstMillis" : 1927
+    },
+    {
+      "fixture" : "graph",
+      "tool" : "histos-jar",
+      "task" : "comment-compile",
+      "samples" : [
+        {
+          "millis" : 2743,
+          "rebuilt" : [
+            "core"
+          ]
+        },
+        {
+          "millis" : 2773,
+          "rebuilt" : [
+            "core"
+          ]
+        },
+        {
+          "millis" : 2789,
+          "rebuilt" : [
+            "core"
+          ]
+        }
+      ],
+      "medianMillis" : 2773,
+      "firstMillis" : 2743
+    },
+    {
+      "fixture" : "graph",
+      "tool" : "histos-jar",
+      "task" : "signature-compile",
+      "samples" : [
+        {
+          "millis" : 2922,
+          "rebuilt" : [
+            "core",
+            "service",
+            "web",
+            "app"
+          ]
+        },
+        {
+          "millis" : 2876,
+          "rebuilt" : [
+            "core",
+            "service",
+            "web",
+            "app"
+          ]
+        },
+        {
+          "millis" : 2923,
+          "rebuilt" : [
+            "core",
+            "service",
+            "web",
+            "app"
+          ]
+        }
+      ],
+      "medianMillis" : 2922,
+      "firstMillis" : 2922
+    },
+    {
+      "fixture" : "graph",
+      "tool" : "histos-jar",
+      "task" : "resolve",
+      "samples" : [
+        {
+          "millis" : 1867,
+          "rebuilt" : []
+        },
+        {
+          "millis" : 1926,
+          "rebuilt" : []
+        },
+        {
+          "millis" : 1860,
+          "rebuilt" : []
+        }
+      ],
+      "medianMillis" : 1867,
+      "firstMillis" : 1867
+    },
+    {
+      "fixture" : "graph",
+      "tool" : "histos-client",
+      "task" : "cold-compile",
+      "samples" : [
+        {
+          "millis" : 1510,
+          "rebuilt" : [
+            "idle",
+            "core",
+            "service",
+            "web",
+            "app"
+          ]
+        },
+        {
+          "millis" : 858,
+          "rebuilt" : [
+            "core",
+            "idle",
+            "service",
+            "app",
+            "web"
+          ]
+        },
+        {
+          "millis" : 890,
+          "rebuilt" : [
+            "core",
+            "idle",
+            "service",
+            "app",
+            "web"
+          ]
+        }
+      ],
+      "medianMillis" : 890,
+      "firstMillis" : 1510
+    },
+    {
+      "fixture" : "graph",
+      "tool" : "histos-client",
+      "task" : "noop-compile",
+      "samples" : [
+        {
+          "millis" : 21,
+          "rebuilt" : []
+        },
+        {
+          "millis" : 16,
+          "rebuilt" : []
+        },
+        {
+          "millis" : 15,
+          "rebuilt" : []
+        }
+      ],
+      "medianMillis" : 16,
+      "firstMillis" : 21
+    },
+    {
+      "fixture" : "graph",
+      "tool" : "histos-client",
+      "task" : "comment-compile",
+      "samples" : [
+        {
+          "millis" : 104,
+          "rebuilt" : [
+            "core"
+          ]
+        },
+        {
+          "millis" : 88,
+          "rebuilt" : [
+            "core"
+          ]
+        },
+        {
+          "millis" : 78,
+          "rebuilt" : [
+            "core"
+          ]
+        }
+      ],
+      "medianMillis" : 88,
+      "firstMillis" : 104
+    },
+    {
+      "fixture" : "graph",
+      "tool" : "histos-client",
+      "task" : "signature-compile",
+      "samples" : [
+        {
+          "millis" : 231,
+          "rebuilt" : [
+            "core",
+            "service",
+            "web",
+            "app"
+          ]
+        },
+        {
+          "millis" : 182,
+          "rebuilt" : [
+            "core",
+            "service",
+            "web",
+            "app"
+          ]
+        },
+        {
+          "millis" : 179,
+          "rebuilt" : [
+            "core",
+            "service",
+            "web",
+            "app"
+          ]
+        }
+      ],
+      "medianMillis" : 182,
+      "firstMillis" : 231
+    },
+    {
+      "fixture" : "graph",
+      "tool" : "sbt-zipx",
+      "task" : "cold-compile",
+      "samples" : [
+        {
+          "millis" : 7400,
+          "rebuilt" : [
+            "core",
+            "coreJS",
+            "idle",
+            "service",
+            "web",
+            "app"
+          ]
+        },
+        {
+          "millis" : 389,
+          "rebuilt" : [
+            "coreJS",
+            "idle",
+            "core",
+            "service",
+            "web",
+            "app"
+          ]
+        },
+        {
+          "millis" : 350,
+          "rebuilt" : [
+            "idle",
+            "core",
+            "coreJS",
+            "service",
+            "web",
+            "app"
+          ]
+        }
+      ],
+      "medianMillis" : 389,
+      "firstMillis" : 7400
+    },
+    {
+      "fixture" : "graph",
+      "tool" : "sbt-zipx",
+      "task" : "noop-compile",
+      "samples" : [
+        {
+          "millis" : 112,
+          "rebuilt" : []
+        },
+        {
+          "millis" : 108,
+          "rebuilt" : []
+        },
+        {
+          "millis" : 107,
+          "rebuilt" : []
+        }
+      ],
+      "medianMillis" : 108,
+      "firstMillis" : 112
+    },
+    {
+      "fixture" : "graph",
+      "tool" : "sbt-zipx",
+      "task" : "comment-compile",
+      "samples" : [
+        {
+          "millis" : 183,
+          "rebuilt" : [
+            "core",
+            "coreJS"
+          ]
+        },
+        {
+          "millis" : 144,
+          "rebuilt" : [
+            "core",
+            "coreJS"
+          ]
+        },
+        {
+          "millis" : 135,
+          "rebuilt" : [
+            "core",
+            "coreJS"
+          ]
+        }
+      ],
+      "medianMillis" : 144,
+      "firstMillis" : 183
+    },
+    {
+      "fixture" : "graph",
+      "tool" : "sbt-zipx",
+      "task" : "signature-compile",
+      "samples" : [
+        {
+          "millis" : 170,
+          "rebuilt" : [
+            "core",
+            "coreJS"
+          ]
+        },
+        {
+          "millis" : 128,
+          "rebuilt" : [
+            "core",
+            "coreJS"
+          ]
+        },
+        {
+          "millis" : 135,
+          "rebuilt" : [
+            "core",
+            "coreJS"
+          ]
+        }
+      ],
+      "medianMillis" : 135,
+      "firstMillis" : 170
+    },
+    {
+      "fixture" : "graph",
+      "tool" : "sbt",
+      "task" : "cold-compile",
+      "samples" : [
+        {
+          "millis" : 6274,
+          "rebuilt" : [
+            "coreJs",
+            "core",
+            "idle",
+            "service",
+            "web",
+            "app"
+          ]
+        },
+        {
+          "millis" : 391,
+          "rebuilt" : [
+            "idle",
+            "core",
+            "coreJs",
+            "service",
+            "web",
+            "app"
+          ]
+        },
+        {
+          "millis" : 325,
+          "rebuilt" : [
+            "idle",
+            "core",
+            "coreJs",
+            "service",
+            "web",
+            "app"
+          ]
+        }
+      ],
+      "medianMillis" : 391,
+      "firstMillis" : 6274
+    },
+    {
+      "fixture" : "graph",
+      "tool" : "sbt",
+      "task" : "noop-compile",
+      "samples" : [
+        {
+          "millis" : 99,
+          "rebuilt" : []
+        },
+        {
+          "millis" : 103,
+          "rebuilt" : []
+        },
+        {
+          "millis" : 98,
+          "rebuilt" : []
+        }
+      ],
+      "medianMillis" : 99,
+      "firstMillis" : 99
+    },
+    {
+      "fixture" : "graph",
+      "tool" : "sbt",
+      "task" : "comment-compile",
+      "samples" : [
+        {
+          "millis" : 137,
+          "rebuilt" : [
+            "core",
+            "coreJs"
+          ]
+        },
+        {
+          "millis" : 136,
+          "rebuilt" : [
+            "core",
+            "coreJs"
+          ]
+        },
+        {
+          "millis" : 137,
+          "rebuilt" : [
+            "core",
+            "coreJs"
+          ]
+        }
+      ],
+      "medianMillis" : 137,
+      "firstMillis" : 137
+    },
+    {
+      "fixture" : "graph",
+      "tool" : "sbt",
+      "task" : "signature-compile",
+      "samples" : [
+        {
+          "millis" : 171,
+          "rebuilt" : [
+            "core",
+            "coreJs"
+          ]
+        },
+        {
+          "millis" : 141,
+          "rebuilt" : [
+            "core",
+            "coreJs"
+          ]
+        },
+        {
+          "millis" : 127,
+          "rebuilt" : [
+            "core",
+            "coreJs"
+          ]
+        }
+      ],
+      "medianMillis" : 141,
+      "firstMillis" : 171
+    },
+    {
+      "fixture" : "lib-zio",
+      "tool" : "histos-jar",
+      "task" : "cold-compile",
+      "samples" : [
+        {
+          "millis" : 2958,
+          "rebuilt" : [
+            "lib"
+          ]
+        },
+        {
+          "millis" : 2925,
+          "rebuilt" : [
+            "lib"
+          ]
+        },
+        {
+          "millis" : 2958,
+          "rebuilt" : [
+            "lib"
+          ]
+        }
+      ],
+      "medianMillis" : 2958,
+      "firstMillis" : 2958
+    },
+    {
+      "fixture" : "lib-zio",
+      "tool" : "histos-jar",
+      "task" : "noop-compile",
+      "samples" : [
+        {
+          "millis" : 1825,
+          "rebuilt" : []
+        },
+        {
+          "millis" : 1922,
+          "rebuilt" : []
+        },
+        {
+          "millis" : 1800,
+          "rebuilt" : []
+        }
+      ],
+      "medianMillis" : 1825,
+      "firstMillis" : 1825
+    },
+    {
+      "fixture" : "lib-zio",
+      "tool" : "histos-jar",
+      "task" : "comment-compile",
+      "samples" : [
+        {
+          "millis" : 3019,
+          "rebuilt" : [
+            "lib"
+          ]
+        },
+        {
+          "millis" : 3016,
+          "rebuilt" : [
+            "lib"
+          ]
+        },
+        {
+          "millis" : 2969,
+          "rebuilt" : [
+            "lib"
+          ]
+        }
+      ],
+      "medianMillis" : 3016,
+      "firstMillis" : 3019
+    },
+    {
+      "fixture" : "lib-zio",
+      "tool" : "histos-jar",
+      "task" : "signature-compile",
+      "samples" : [
+        {
+          "millis" : 3031,
+          "rebuilt" : [
+            "lib"
+          ]
+        },
+        {
+          "millis" : 2978,
+          "rebuilt" : [
+            "lib"
+          ]
+        },
+        {
+          "millis" : 3057,
+          "rebuilt" : [
+            "lib"
+          ]
+        }
+      ],
+      "medianMillis" : 3031,
+      "firstMillis" : 3031
+    },
+    {
+      "fixture" : "lib-zio",
+      "tool" : "histos-jar",
+      "task" : "test",
+      "samples" : [
+        {
+          "millis" : 4910,
+          "rebuilt" : []
+        },
+        {
+          "millis" : 3711,
+          "rebuilt" : []
+        },
+        {
+          "millis" : 3649,
+          "rebuilt" : []
+        }
+      ],
+      "medianMillis" : 3711,
+      "firstMillis" : 4910
+    },
+    {
+      "fixture" : "lib-zio",
+      "tool" : "histos-jar",
+      "task" : "test-quick",
+      "samples" : [
+        {
+          "millis" : 1987,
+          "rebuilt" : []
+        },
+        {
+          "millis" : 1897,
+          "rebuilt" : []
+        },
+        {
+          "millis" : 1902,
+          "rebuilt" : []
+        }
+      ],
+      "medianMillis" : 1902,
+      "firstMillis" : 1987
+    },
+    {
+      "fixture" : "lib-zio",
+      "tool" : "histos-jar",
+      "task" : "publish-local",
+      "samples" : [
+        {
+          "millis" : 2626,
+          "rebuilt" : []
+        },
+        {
+          "millis" : 2514,
+          "rebuilt" : []
+        },
+        {
+          "millis" : 2554,
+          "rebuilt" : []
+        }
+      ],
+      "medianMillis" : 2554,
+      "firstMillis" : 2626
+    },
+    {
+      "fixture" : "lib-zio",
+      "tool" : "histos-jar",
+      "task" : "resolve",
+      "samples" : [
+        {
+          "millis" : 1769,
+          "rebuilt" : []
+        },
+        {
+          "millis" : 1688,
+          "rebuilt" : []
+        },
+        {
+          "millis" : 1767,
+          "rebuilt" : []
+        }
+      ],
+      "medianMillis" : 1767,
+      "firstMillis" : 1769
+    },
+    {
+      "fixture" : "lib-zio",
+      "tool" : "histos-client",
+      "task" : "cold-compile",
+      "samples" : [
+        {
+          "millis" : 1339,
+          "rebuilt" : [
+            "lib"
+          ]
+        },
+        {
+          "millis" : 896,
+          "rebuilt" : [
+            "lib"
+          ]
+        },
+        {
+          "millis" : 914,
+          "rebuilt" : [
+            "lib"
+          ]
+        }
+      ],
+      "medianMillis" : 914,
+      "firstMillis" : 1339
+    },
+    {
+      "fixture" : "lib-zio",
+      "tool" : "histos-client",
+      "task" : "noop-compile",
+      "samples" : [
+        {
+          "millis" : 33,
+          "rebuilt" : []
+        },
+        {
+          "millis" : 14,
+          "rebuilt" : []
+        },
+        {
+          "millis" : 13,
+          "rebuilt" : []
+        }
+      ],
+      "medianMillis" : 14,
+      "firstMillis" : 33
+    },
+    {
+      "fixture" : "lib-zio",
+      "tool" : "histos-client",
+      "task" : "comment-compile",
+      "samples" : [
+        {
+          "millis" : 219,
+          "rebuilt" : [
+            "lib"
+          ]
+        },
+        {
+          "millis" : 185,
+          "rebuilt" : [
+            "lib"
+          ]
+        },
+        {
+          "millis" : 170,
+          "rebuilt" : [
+            "lib"
+          ]
+        }
+      ],
+      "medianMillis" : 185,
+      "firstMillis" : 219
+    },
+    {
+      "fixture" : "lib-zio",
+      "tool" : "histos-client",
+      "task" : "signature-compile",
+      "samples" : [
+        {
+          "millis" : 159,
+          "rebuilt" : [
+            "lib"
+          ]
+        },
+        {
+          "millis" : 145,
+          "rebuilt" : [
+            "lib"
+          ]
+        },
+        {
+          "millis" : 136,
+          "rebuilt" : [
+            "lib"
+          ]
+        }
+      ],
+      "medianMillis" : 145,
+      "firstMillis" : 159
+    },
+    {
+      "fixture" : "lib-zio",
+      "tool" : "histos-client",
+      "task" : "test",
+      "samples" : [
+        {
+          "millis" : 1817,
+          "rebuilt" : []
+        },
+        {
+          "millis" : 1475,
+          "rebuilt" : []
+        },
+        {
+          "millis" : 1486,
+          "rebuilt" : []
+        }
+      ],
+      "medianMillis" : 1486,
+      "firstMillis" : 1817
+    },
+    {
+      "fixture" : "lib-zio",
+      "tool" : "histos-client",
+      "task" : "test-quick",
+      "samples" : [
+        {
+          "millis" : 495,
+          "rebuilt" : []
+        },
+        {
+          "millis" : 497,
+          "rebuilt" : []
+        },
+        {
+          "millis" : 494,
+          "rebuilt" : []
+        }
+      ],
+      "medianMillis" : 495,
+      "firstMillis" : 495
+    },
+    {
+      "fixture" : "lib-zio",
+      "tool" : "sbt-zipx",
+      "task" : "cold-compile",
+      "samples" : [
+        {
+          "millis" : 5430,
+          "rebuilt" : [
+            "lib"
+          ]
+        },
+        {
+          "millis" : 355,
+          "rebuilt" : [
+            "lib"
+          ]
+        },
+        {
+          "millis" : 289,
+          "rebuilt" : [
+            "lib"
+          ]
+        }
+      ],
+      "medianMillis" : 355,
+      "firstMillis" : 5430
+    },
+    {
+      "fixture" : "lib-zio",
+      "tool" : "sbt-zipx",
+      "task" : "noop-compile",
+      "samples" : [
+        {
+          "millis" : 80,
+          "rebuilt" : []
+        },
+        {
+          "millis" : 80,
+          "rebuilt" : []
+        },
+        {
+          "millis" : 78,
+          "rebuilt" : []
+        }
+      ],
+      "medianMillis" : 80,
+      "firstMillis" : 80
+    },
+    {
+      "fixture" : "lib-zio",
+      "tool" : "sbt-zipx",
+      "task" : "comment-compile",
+      "samples" : [
+        {
+          "millis" : 251,
+          "rebuilt" : [
+            "lib"
+          ]
+        },
+        {
+          "millis" : 187,
+          "rebuilt" : [
+            "lib"
+          ]
+        },
+        {
+          "millis" : 187,
+          "rebuilt" : [
+            "lib"
+          ]
+        }
+      ],
+      "medianMillis" : 187,
+      "firstMillis" : 251
+    },
+    {
+      "fixture" : "lib-zio",
+      "tool" : "sbt-zipx",
+      "task" : "signature-compile",
+      "samples" : [
+        {
+          "millis" : 170,
+          "rebuilt" : [
+            "lib"
+          ]
+        },
+        {
+          "millis" : 170,
+          "rebuilt" : [
+            "lib"
+          ]
+        },
+        {
+          "millis" : 165,
+          "rebuilt" : [
+            "lib"
+          ]
+        }
+      ],
+      "medianMillis" : 170,
+      "firstMillis" : 170
+    },
+    {
+      "fixture" : "lib-zio",
+      "tool" : "sbt-zipx",
+      "task" : "test",
+      "samples" : [
+        {
+          "millis" : 661,
+          "rebuilt" : [
+            "lib"
+          ]
+        },
+        {
+          "millis" : 94,
+          "rebuilt" : []
+        },
+        {
+          "millis" : 109,
+          "rebuilt" : []
+        }
+      ],
+      "medianMillis" : 109,
+      "firstMillis" : 661
+    },
+    {
+      "fixture" : "lib-zio",
+      "tool" : "sbt-zipx",
+      "task" : "test-quick",
+      "samples" : [
+        {
+          "millis" : 89,
+          "rebuilt" : []
+        },
+        {
+          "millis" : 87,
+          "rebuilt" : []
+        },
+        {
+          "millis" : 81,
+          "rebuilt" : []
+        }
+      ],
+      "medianMillis" : 87,
+      "firstMillis" : 89
+    },
+    {
+      "fixture" : "lib-zio",
+      "tool" : "sbt-zipx",
+      "task" : "publish-local",
+      "samples" : [
+        {
+          "millis" : 495,
+          "rebuilt" : []
+        },
+        {
+          "millis" : 181,
+          "rebuilt" : []
+        },
+        {
+          "millis" : 176,
+          "rebuilt" : []
+        }
+      ],
+      "medianMillis" : 181,
+      "firstMillis" : 495
+    },
+    {
+      "fixture" : "lib-zio",
+      "tool" : "sbt",
+      "task" : "cold-compile",
+      "samples" : [
+        {
+          "millis" : 4603,
+          "rebuilt" : [
+            "lib"
+          ]
+        },
+        {
+          "millis" : 353,
+          "rebuilt" : [
+            "lib"
+          ]
+        },
+        {
+          "millis" : 277,
+          "rebuilt" : [
+            "lib"
+          ]
+        }
+      ],
+      "medianMillis" : 353,
+      "firstMillis" : 4603
+    },
+    {
+      "fixture" : "lib-zio",
+      "tool" : "sbt",
+      "task" : "noop-compile",
+      "samples" : [
+        {
+          "millis" : 88,
+          "rebuilt" : []
+        },
+        {
+          "millis" : 73,
+          "rebuilt" : []
+        },
+        {
+          "millis" : 73,
+          "rebuilt" : []
+        }
+      ],
+      "medianMillis" : 73,
+      "firstMillis" : 88
+    },
+    {
+      "fixture" : "lib-zio",
+      "tool" : "sbt",
+      "task" : "comment-compile",
+      "samples" : [
+        {
+          "millis" : 200,
+          "rebuilt" : [
+            "lib"
+          ]
+        },
+        {
+          "millis" : 196,
+          "rebuilt" : [
+            "lib"
+          ]
+        },
+        {
+          "millis" : 182,
+          "rebuilt" : [
+            "lib"
+          ]
+        }
+      ],
+      "medianMillis" : 196,
+      "firstMillis" : 200
+    },
+    {
+      "fixture" : "lib-zio",
+      "tool" : "sbt",
+      "task" : "signature-compile",
+      "samples" : [
+        {
+          "millis" : 168,
+          "rebuilt" : [
+            "lib"
+          ]
+        },
+        {
+          "millis" : 164,
+          "rebuilt" : [
+            "lib"
+          ]
+        },
+        {
+          "millis" : 155,
+          "rebuilt" : [
+            "lib"
+          ]
+        }
+      ],
+      "medianMillis" : 164,
+      "firstMillis" : 168
+    },
+    {
+      "fixture" : "lib-zio",
+      "tool" : "sbt",
+      "task" : "test",
+      "samples" : [
+        {
+          "millis" : 538,
+          "rebuilt" : [
+            "lib"
+          ]
+        },
+        {
+          "millis" : 88,
+          "rebuilt" : []
+        },
+        {
+          "millis" : 85,
+          "rebuilt" : []
+        }
+      ],
+      "medianMillis" : 88,
+      "firstMillis" : 538
+    },
+    {
+      "fixture" : "lib-zio",
+      "tool" : "sbt",
+      "task" : "test-quick",
+      "samples" : [
+        {
+          "millis" : 82,
+          "rebuilt" : []
+        },
+        {
+          "millis" : 77,
+          "rebuilt" : []
+        },
+        {
+          "millis" : 80,
+          "rebuilt" : []
+        }
+      ],
+      "medianMillis" : 80,
+      "firstMillis" : 82
+    },
+    {
+      "fixture" : "lib-zio",
+      "tool" : "sbt",
+      "task" : "publish-local",
+      "samples" : [
+        {
+          "millis" : 475,
+          "rebuilt" : []
+        },
+        {
+          "millis" : 179,
+          "rebuilt" : []
+        },
+        {
+          "millis" : 165,
+          "rebuilt" : []
+        }
+      ],
+      "medianMillis" : 179,
+      "firstMillis" : 475
+    },
+    {
+      "fixture" : "plugin-lab",
+      "tool" : "histos-jar",
+      "task" : "cold-compile",
+      "samples" : [
+        {
+          "millis" : 6796,
+          "rebuilt" : [
+            "echo",
+            "app",
+            "plugin"
+          ]
+        },
+        {
+          "millis" : 6804,
+          "rebuilt" : [
+            "echo",
+            "app",
+            "plugin"
+          ]
+        },
+        {
+          "millis" : 6851,
+          "rebuilt" : [
+            "app",
+            "echo",
+            "plugin"
+          ]
+        }
+      ],
+      "medianMillis" : 6804,
+      "firstMillis" : 6796
+    },
+    {
+      "fixture" : "plugin-lab",
+      "tool" : "histos-jar",
+      "task" : "noop-compile",
+      "samples" : [
+        {
+          "millis" : 5228,
+          "rebuilt" : []
+        },
+        {
+          "millis" : 5205,
+          "rebuilt" : []
+        },
+        {
+          "millis" : 5170,
+          "rebuilt" : []
+        }
+      ],
+      "medianMillis" : 5205,
+      "firstMillis" : 5228
+    },
+    {
+      "fixture" : "plugin-lab",
+      "tool" : "histos-jar",
+      "task" : "comment-compile",
+      "samples" : [
+        {
+          "millis" : 6078,
+          "rebuilt" : [
+            "echo"
+          ]
+        },
+        {
+          "millis" : 6012,
+          "rebuilt" : [
+            "echo"
+          ]
+        },
+        {
+          "millis" : 6014,
+          "rebuilt" : [
+            "echo"
+          ]
+        }
+      ],
+      "medianMillis" : 6014,
+      "firstMillis" : 6078
+    },
+    {
+      "fixture" : "plugin-lab",
+      "tool" : "histos-jar",
+      "task" : "plugin-source-compile",
+      "samples" : [
+        {
+          "millis" : 8915,
+          "rebuilt" : [
+            "plugin"
+          ]
+        },
+        {
+          "millis" : 8856,
+          "rebuilt" : [
+            "plugin"
+          ]
+        },
+        {
+          "millis" : 8889,
+          "rebuilt" : [
+            "plugin"
+          ]
+        }
+      ],
+      "medianMillis" : 8889,
+      "firstMillis" : 8915
+    },
+    {
+      "fixture" : "plugin-lab",
+      "tool" : "histos-jar",
+      "task" : "plugin-load-cold",
+      "samples" : [
+        {
+          "millis" : 4896,
+          "rebuilt" : []
+        },
+        {
+          "millis" : 4977,
+          "rebuilt" : []
+        },
+        {
+          "millis" : 4926,
+          "rebuilt" : []
+        }
+      ],
+      "medianMillis" : 4926,
+      "firstMillis" : 4896
+    },
+    {
+      "fixture" : "plugin-lab",
+      "tool" : "histos-jar",
+      "task" : "plugin-load-warm",
+      "samples" : [
+        {
+          "millis" : 4935,
+          "rebuilt" : []
+        },
+        {
+          "millis" : 4938,
+          "rebuilt" : []
+        },
+        {
+          "millis" : 4901,
+          "rebuilt" : []
+        }
+      ],
+      "medianMillis" : 4935,
+      "firstMillis" : 4935
+    },
+    {
+      "fixture" : "plugin-lab",
+      "tool" : "histos-jar",
+      "task" : "plugin-task",
+      "samples" : [
+        {
+          "millis" : 5063,
+          "rebuilt" : []
+        },
+        {
+          "millis" : 5037,
+          "rebuilt" : []
+        },
+        {
+          "millis" : 5036,
+          "rebuilt" : []
+        }
+      ],
+      "medianMillis" : 5037,
+      "firstMillis" : 5063
+    },
+    {
+      "fixture" : "plugin-lab",
+      "tool" : "histos-client",
+      "task" : "cold-compile",
+      "samples" : [
+        {
+          "millis" : 1819,
+          "rebuilt" : [
+            "echo",
+            "app",
+            "plugin"
+          ]
+        },
+        {
+          "millis" : 1227,
+          "rebuilt" : [
+            "app",
+            "echo",
+            "plugin"
+          ]
+        },
+        {
+          "millis" : 1270,
+          "rebuilt" : [
+            "echo",
+            "app",
+            "plugin"
+          ]
+        }
+      ],
+      "medianMillis" : 1270,
+      "firstMillis" : 1819
+    },
+    {
+      "fixture" : "plugin-lab",
+      "tool" : "histos-client",
+      "task" : "noop-compile",
+      "samples" : [
+        {
+          "millis" : 40,
+          "rebuilt" : []
+        },
+        {
+          "millis" : 35,
+          "rebuilt" : []
+        },
+        {
+          "millis" : 34,
+          "rebuilt" : []
+        }
+      ],
+      "medianMillis" : 35,
+      "firstMillis" : 40
+    },
+    {
+      "fixture" : "plugin-lab",
+      "tool" : "histos-client",
+      "task" : "comment-compile",
+      "samples" : [
+        {
+          "millis" : 160,
+          "rebuilt" : [
+            "echo"
+          ]
+        },
+        {
+          "millis" : 106,
+          "rebuilt" : [
+            "echo"
+          ]
+        },
+        {
+          "millis" : 80,
+          "rebuilt" : [
+            "echo"
+          ]
+        }
+      ],
+      "medianMillis" : 106,
+      "firstMillis" : 160
+    },
+    {
+      "fixture" : "plugin-lab",
+      "tool" : "histos-client",
+      "task" : "plugin-source-compile",
+      "samples" : [
+        {
+          "millis" : 337,
+          "rebuilt" : [
+            "plugin"
+          ]
+        },
+        {
+          "millis" : 310,
+          "rebuilt" : [
+            "plugin"
+          ]
+        },
+        {
+          "millis" : 298,
+          "rebuilt" : [
+            "plugin"
+          ]
+        }
+      ],
+      "medianMillis" : 310,
+      "firstMillis" : 337
+    },
+    {
+      "fixture" : "plugin-lab",
+      "tool" : "histos-client",
+      "task" : "plugin-task",
+      "samples" : [
+        {
+          "millis" : 51,
+          "rebuilt" : []
+        },
+        {
+          "millis" : 20,
+          "rebuilt" : []
+        },
+        {
+          "millis" : 18,
+          "rebuilt" : []
+        }
+      ],
+      "medianMillis" : 20,
+      "firstMillis" : 51
+    },
+    {
+      "fixture" : "plugin-lab",
+      "tool" : "sbt-zipx",
+      "task" : "cold-compile",
+      "samples" : [
+        {
+          "millis" : 5199,
+          "rebuilt" : [
+            "app",
+            "echo"
+          ]
+        },
+        {
+          "millis" : 282,
+          "rebuilt" : [
+            "echo",
+            "app"
+          ]
+        },
+        {
+          "millis" : 227,
+          "rebuilt" : [
+            "app",
+            "echo"
+          ]
+        }
+      ],
+      "medianMillis" : 282,
+      "firstMillis" : 5199
+    },
+    {
+      "fixture" : "plugin-lab",
+      "tool" : "sbt-zipx",
+      "task" : "noop-compile",
+      "samples" : [
+        {
+          "millis" : 84,
+          "rebuilt" : []
+        },
+        {
+          "millis" : 83,
+          "rebuilt" : []
+        },
+        {
+          "millis" : 78,
+          "rebuilt" : []
+        }
+      ],
+      "medianMillis" : 83,
+      "firstMillis" : 84
+    },
+    {
+      "fixture" : "plugin-lab",
+      "tool" : "sbt-zipx",
+      "task" : "comment-compile",
+      "samples" : [
+        {
+          "millis" : 122,
+          "rebuilt" : [
+            "echo"
+          ]
+        },
+        {
+          "millis" : 119,
+          "rebuilt" : [
+            "echo"
+          ]
+        },
+        {
+          "millis" : 114,
+          "rebuilt" : [
+            "echo"
+          ]
+        }
+      ],
+      "medianMillis" : 119,
+      "firstMillis" : 122
+    },
+    {
+      "fixture" : "plugin-lab",
+      "tool" : "sbt",
+      "task" : "cold-compile",
+      "samples" : [
+        {
+          "millis" : 4601,
+          "rebuilt" : [
+            "app",
+            "echo"
+          ]
+        },
+        {
+          "millis" : 257,
+          "rebuilt" : [
+            "echo",
+            "app"
+          ]
+        },
+        {
+          "millis" : 195,
+          "rebuilt" : [
+            "app",
+            "echo"
+          ]
+        }
+      ],
+      "medianMillis" : 257,
+      "firstMillis" : 4601
+    },
+    {
+      "fixture" : "plugin-lab",
+      "tool" : "sbt",
+      "task" : "noop-compile",
+      "samples" : [
+        {
+          "millis" : 78,
+          "rebuilt" : []
+        },
+        {
+          "millis" : 73,
+          "rebuilt" : []
+        },
+        {
+          "millis" : 73,
+          "rebuilt" : []
+        }
+      ],
+      "medianMillis" : 73,
+      "firstMillis" : 78
+    },
+    {
+      "fixture" : "plugin-lab",
+      "tool" : "sbt",
+      "task" : "comment-compile",
+      "samples" : [
+        {
+          "millis" : 114,
+          "rebuilt" : [
+            "echo"
+          ]
+        },
+        {
+          "millis" : 113,
+          "rebuilt" : [
+            "echo"
+          ]
+        },
+        {
+          "millis" : 112,
+          "rebuilt" : [
+            "echo"
+          ]
+        }
+      ],
+      "medianMillis" : 113,
+      "firstMillis" : 114
+    }
+  ],
+  "note" : "Process start is included. histos-jar and histos-client are separate gates. sbt rows run with --sbt. Cold reports the first sample because sbt 2 keeps a disk cache across clean. Wall clock does not fail CI."
+}

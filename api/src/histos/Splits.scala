@@ -4,9 +4,8 @@ package histos
 enum Axis:
   case Platform, ScalaVersion, Module
 
-/** The empty set is one aggregate job. Module/Platform axes partition indivisible test groups; Native groups may
-  * coalesce overlapping module rows. ScalaVersion is refused by workflow planning until test selection supports a
-  * version filter. No unsupported CLI syntax is generated.
+/** The empty set is one aggregate job. Module, Platform, and ScalaVersion axes partition indivisible test groups;
+  * Native groups may coalesce overlapping module rows. A ScalaVersion row passes `--scala` with that version.
   */
 final case class Splits private (axes: Set[Axis])
 

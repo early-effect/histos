@@ -31,9 +31,9 @@ object BuildResolvers:
 
   private def mapOne(resolver: histos.Resolver): Repository =
     resolver match
-      case histos.Resolver.Central    => Repository.Central
-      case histos.Resolver.Maven(url) =>
-        Repository.Maven(RepoUrl.trusted(url.value))
+      case histos.Resolver.Central                 => Repository.Central
+      case histos.Resolver.Maven(url, credentials) =>
+        Repository.Maven(RepoUrl.trusted(url.value), credentials)
 
   private def distinct(repositories: List[Repository]): List[Repository] =
     def go(left: List[Repository], seen: Set[String], kept: List[Repository]): List[Repository] =
@@ -47,9 +47,9 @@ object BuildResolvers:
 
   private def keyOf(repository: Repository): String =
     repository match
-      case Repository.Central    => "central"
-      case Repository.IvyLocal   => "ivy"
-      case Repository.Maven(url) => url.value.stripSuffix("/")
+      case Repository.Central       => "central"
+      case Repository.IvyLocal      => "ivy"
+      case Repository.Maven(url, _) => url.value.stripSuffix("/")
 
   private def pack(ordered: List[Repository]): Repositories =
     ordered match

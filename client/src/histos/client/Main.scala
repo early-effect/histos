@@ -3,7 +3,21 @@ package histos.client
 import histos.ApiClock
 import histos.bsp.{Frame, FrameQueue}
 import histos.build.BuildEvent
-import histos.cli.{Appearance, CliExit, ColorFlag, CompileConsole, Paint, Peeled, Show}
+import histos.cli.{
+  Appearance,
+  CliExit,
+  ColorFlag,
+  CompileConsole,
+  CompletionRequest,
+  CompletionSurface,
+  Help,
+  Paint,
+  Peeled,
+  ShellChoice,
+  Show,
+}
+import histos.scaffold.Fresh
+import histos.lock.LockMode
 import histos.server.{
   Attendance,
   BootNotice,
@@ -17,6 +31,8 @@ import histos.server.{
   ServerHandoff,
   ServerStamp,
   ServerWait,
+  Successor,
+  WatchPolicy,
 }
 import histos.report.CallResult
 import histos.workspace.ProjectRoot
@@ -34,7 +50,7 @@ import scala.scalanative.unsigned.*
 import zio.json.*
 import zio.{ExitCode, IO, Runtime, Scope, UIO, ZIO, ZIOAppArgs, ZIOAppDefault, ZLayer, durationInt}
 
-/** Batch commands. `server`, `bsp`, and `mcp` never reach this process. Zinc stays in the JVM server.
+/** Batch commands. `server`, `bsp`, `mcp`, and `portal` exec `java -jar`. Zinc stays in the JVM server.
   *
   * ZIO never installs its shutdown hook on Scala Native, and nothing there consults `gracefulShutdownTimeout`.
   * Returning from `run` calls `exit`, which can hang while the pool and the GC threads are still up. This process
@@ -89,18 +105,104 @@ object Main extends ZIOAppDefault:
   override def run =
     for
       args <- ZIO.serviceWith[zio.ZIOAppArgs](_.getArgs)
-      raw    = args.toList
-      peeled = ColorFlag.peel(raw)
+      raw        = args.toList
+      peeled     = ColorFlag.peel(raw)
+      appearance = seen(peeled)
       code <- Batch.parse(peeled.args) match
-        case None                                           => jvm(raw)
-        case Some(Batch.Parsed.Ready(call))                 => batch(call, seen(peeled))
-        case Some(Batch.Parsed.Program(id, platform, argv)) =>
-          batch(Call.Run(id, platform.map(value => histos.PlatformSelection.only(value)), shell, argv), seen(peeled))
-        case Some(Batch.Parsed.Names(query)) =>
-          query match
-            case None        => ZIO.succeed(halt(0))
-            case Some(asked) => catalog(asked)
+        case Left(message) => ZIO.succeed(leave(CliExit.Usage.code, Some(message)))
+        case Right(parsed) => dispatch(parsed, raw, appearance)
     yield ExitCode(code)
+
+  private def dispatch(
+      parsed: Batch.Parsed,
+      raw: List[String],
+      appearance: Appearance,
+  ): ZIO[Scope, Nothing, Int] =
+    parsed match
+      case Batch.Parsed.Ready(call, lock)                                 => batch(call, appearance, lock)
+      case Batch.Parsed.Program(id, platform, argv, main, versions, lock) =>
+        batch(Call.Run(id, platform, shell, argv, main, versions), appearance, lock)
+      case Batch.Parsed.Names(query) =>
+        query match
+          case None        => ZIO.succeed(halt(0))
+          case Some(asked) => catalog(asked)
+      case Batch.Parsed.Version(_)                 => session(appearance)(version)
+      case Batch.Parsed.Stop                       => session(appearance)(stop)
+      case Batch.Parsed.Reload                     => session(appearance)(reload)
+      case Batch.Parsed.Reboot                     => session(appearance)(reboot)
+      case Batch.Parsed.Watch(inner, policy, lock) =>
+        watch(inner, policy, appearance, lock)
+      case Batch.Parsed.Jvm(_, _)      => jvm(raw)
+      case Batch.Parsed.Local(command) =>
+        command match
+          case Batch.LocalCommand.Update(_) | Batch.LocalCommand.Toolchain(_) => jvm(raw)
+          case other                                                          => local(other)
+
+  private def local(command: Batch.LocalCommand): ZIO[Any, Nothing, Int] =
+    command match
+      case Batch.LocalCommand.Help(words) =>
+        Help.render(words) match
+          case Right(text) => ZIO.succeed(printed(0, text))
+          case Left(error) => ZIO.succeed(leave(CliExit.Usage.code, Some(error.message)))
+      case Batch.LocalCommand.Explain(id) =>
+        histos.doctor.ToolchainExplain.text(id) match
+          case Some(body) => ZIO.succeed(printed(0, body))
+          case None       =>
+            ZIO.succeed(
+              leave(
+                CliExit.Usage.code,
+                Some(s"no explanation for '$id'. Known checks: ${histos.doctor.ToolchainExplain.known}."),
+              )
+            )
+      case Batch.LocalCommand.Completion(args) =>
+        completion(args)
+      case Batch.LocalCommand.New(args) =>
+        Fresh
+          .create(Path.of("").toAbsolutePath, args, Option(System.getenv("HISTOS_VERSION")))
+          .foldZIO(
+            message => ZIO.succeed(leave(CliExit.Usage.code, Some(message))),
+            report => ZIO.succeed(printed(0, report.out)),
+          )
+      case Batch.LocalCommand.Init(args) =>
+        Fresh
+          .init(Path.of("").toAbsolutePath, args, Option(System.getenv("HISTOS_VERSION")))
+          .foldZIO(
+            message => ZIO.succeed(leave(CliExit.Usage.code, Some(message))),
+            report => ZIO.succeed(printed(0, report.out)),
+          )
+      case Batch.LocalCommand.Update(_) | Batch.LocalCommand.Toolchain(_) =>
+        ZIO.succeed(leave(CliExit.Failed.code, Some("the shim runs this command")))
+
+  private def completion(args: List[String]): ZIO[Any, Nothing, Int] =
+    CompletionRequest.parse(args) match
+      case Left(message)  => ZIO.succeed(leave(CliExit.Usage.code, Some(message)))
+      case Right(request) =>
+        ShellChoice
+          .live(request.shell)
+          .foldZIO(
+            fault => ZIO.succeed(leave(CliExit.Usage.code, Some(fault.message))),
+            kind =>
+              request match
+                case CompletionRequest.Show(_) =>
+                  ZIO.succeed(printed(0, CompletionSurface.script(kind)))
+                case CompletionRequest.Install(_) =>
+                  Option(System.getProperty("user.home")).filter(_.nonEmpty) match
+                    case None =>
+                      ZIO.succeed(leave(CliExit.Failed.code, Some("user.home is unset")))
+                    case Some(home) =>
+                      CompletionSurface
+                        .write(Path.of(home), kind)
+                        .foldZIO(
+                          failure => ZIO.succeed(leave(CliExit.Failed.code, Some(failure.message))),
+                          text => ZIO.succeed(printed(0, text)),
+                        ),
+          )
+
+  private def printed(code: Int, text: String): Int =
+    if text.nonEmpty then
+      System.out.print(text)
+      if !text.endsWith("\n") then System.out.println()
+    halt(code)
 
   /** Names from a server that is already listening. No record, a different version, or any failure prints nothing and
     * does not start a server or a JVM.
@@ -124,7 +226,8 @@ object Main extends ZIOAppDefault:
                 val socket = Path.of(record.socket)
                 listening(socket).flatMap { live =>
                   if !live then quiet
-                  else exchange(repo, socket, Call.Catalog(query), Appearance.plain).foldZIO(_ => quiet, _ => quiet)
+                  else
+                    exchange(repo, socket, Call.Catalog(query), Appearance.plain, None).foldZIO(_ => quiet, _ => quiet)
                 },
           )
       },
@@ -149,17 +252,122 @@ object Main extends ZIOAppDefault:
     val raw = System.getenv()
     if raw == null then Map.empty else raw.asScala.toMap
 
-  private def batch(call: Call, appearance: Appearance): ZIO[Scope, Nothing, Int] =
+  private def batch(call: Call, appearance: Appearance, lock: Option[LockMode]): ZIO[Scope, Nothing, Int] =
+    session(appearance): (repo, seen) =>
+      talk(repo, call, seen, lock)
+
+  private def session(appearance: Appearance)(
+      body: (Path, Appearance) => ZIO[Scope, ServerError, Int]
+  ): ZIO[Scope, Nothing, Int] =
     ProjectRoot
       .require(Path.of(""))
       .foldZIO(
         error => ZIO.succeed(leave(CliExit.Failed.code, Some(error.message))),
         repo =>
-          talk(repo, call, appearance).foldZIO(
+          body(repo, appearance).foldZIO(
             error => ZIO.succeed(leave(CliExit.Failed.code, Some(error.message))),
             code => ZIO.succeed(leave(code, None)),
           ),
       )
+
+  private def watch(
+      inner: Batch.Parsed,
+      policy: WatchPolicy,
+      appearance: Appearance,
+      lock: Option[LockMode],
+  ): ZIO[Scope, Nothing, Int] =
+    inner match
+      case Batch.Parsed.Ready(call, _) =>
+        batch(Call.Watch(call, policy), appearance, lock)
+      case Batch.Parsed.Program(id, platform, argv, main, versions, _) =>
+        batch(Call.Watch(Call.Run(id, platform, shell, argv, main, versions), policy), appearance, lock)
+      case _ =>
+        ZIO.succeed(leave(CliExit.Usage.code, Some("watch needs a command the server can repeat")))
+
+  /** `version` and `stop` do not boot a missing server. */
+  private def version(repo: Path, appearance: Appearance): ZIO[Scope, ServerError, Int] =
+    localVersion(repo).flatMap: text =>
+      listeningCall(repo, Call.Version, appearance, None).flatMap:
+        case Some(code) => ZIO.succeed(code)
+        case None       =>
+          ZIO.succeed {
+            System.out.println(text)
+            0
+          }
+
+  private def stop(repo: Path, appearance: Appearance): ZIO[Scope, ServerError, Int] =
+    listeningCall(repo, Call.Stop, appearance, None).map(_.getOrElse(0))
+
+  /** `reload` fails when no server is listening. */
+  private def reload(repo: Path, appearance: Appearance): ZIO[Scope, ServerError, Int] =
+    listeningCall(repo, Call.Reload, appearance, None).flatMap:
+      case Some(code) => ZIO.succeed(code)
+      case None       => ZIO.fail(ServerError.NoServer)
+
+  /** Boot a missing server. A live one is replaced, then this command waits until the successor listens. */
+  private def reboot(repo: Path, appearance: Appearance): ZIO[Scope, ServerError, Int] =
+    readRecord(repo).flatMap:
+      case None         => boot(repo).as(0)
+      case Some(record) =>
+        val socket = Path.of(record.socket)
+        listening(socket).flatMap: live =>
+          if !live then clear(repo) *> boot(repo).as(0)
+          else
+            Successor.here.flatMap: onto =>
+              exchange(repo, socket, Call.Reboot(onto), appearance, None).either *>
+                awaitSuccessor(repo, socket).as(0)
+
+  private def awaitSuccessor(repo: Path, previous: Path): IO[ServerError, Path] =
+    def poll(left: Int): IO[ServerError, Path] =
+      readRecord(repo).flatMap:
+        case Some(record) =>
+          val socket = Path.of(record.socket)
+          listening(socket).flatMap: live =>
+            if live then agreed(repo, socket)
+            else if left > 0 then ZIO.sleep(50.millis) *> poll(left - 1)
+            else ZIO.fail(ServerError.Unreachable(socket))
+        case None =>
+          if left > 0 then ZIO.sleep(50.millis) *> poll(left - 1)
+          else ZIO.fail(ServerError.Unreachable(previous))
+    poll(1200)
+
+  private def listeningCall(
+      repo: Path,
+      call: Call,
+      appearance: Appearance,
+      lock: Option[LockMode],
+  ): ZIO[Scope, ServerError, Option[Int]] =
+    readRecord(repo).flatMap:
+      case None         => ZIO.succeed(None)
+      case Some(record) =>
+        val socket = Path.of(record.socket)
+        listening(socket).flatMap: live =>
+          if !live then clear(repo).as(None)
+          else
+            agrees(record).flatMap: ok =>
+              if ok then exchange(repo, socket, call, appearance, lock).map(Some(_))
+              else if call == Call.Stop then exchange(repo, socket, call, appearance, lock).map(Some(_))
+              else ZIO.succeed(None)
+
+  private def localVersion(repo: Path): UIO[String] =
+    ZIO
+      .attemptBlocking {
+        Option(System.getenv("HISTOS_VERSION")).map(_.trim).filter(_.nonEmpty) match
+          case Some(passed) => s"histos $passed"
+          case None         =>
+            val pin = repo.resolve("build.properties")
+            if !Files.isRegularFile(pin) then "histos"
+            else
+              Files
+                .readString(pin)
+                .linesIterator
+                .map(_.trim)
+                .collectFirst:
+                  case line if line.startsWith("histos.version=") =>
+                    s"histos ${line.drop("histos.version=".length).trim}"
+                .getOrElse("histos")
+      }
+      .orElseSucceed("histos")
 
   /** Print `line` when one is present, then `_exit`. `_exit` does not return. The code keeps the caller's type. */
   private def leave(code: Int, line: Option[String]): Int =
@@ -172,26 +380,37 @@ object Main extends ZIOAppDefault:
     unistd._exit(code)
     code
 
-  private def talk(repo: Path, call: Call, appearance: Appearance): ZIO[Scope, ServerError, Int] =
+  private def talk(
+      repo: Path,
+      call: Call,
+      appearance: Appearance,
+      lock: Option[LockMode],
+  ): ZIO[Scope, ServerError, Int] =
     readRecord(repo).flatMap:
-      case None         => boot(repo).flatMap(socket => exchange(repo, socket, call, appearance))
+      case None         => boot(repo).flatMap(socket => exchange(repo, socket, call, appearance, lock))
       case Some(record) =>
         agrees(record).flatMap: ok =>
           val socket = Path.of(record.socket)
           if ok then
-            exchange(repo, socket, call, appearance).catchSome:
+            exchange(repo, socket, call, appearance, lock).catchSome:
               case ServerError.Unreachable(_) =>
                 listening(socket).flatMap { live =>
                   if live then ZIO.fail(ServerError.Unreachable(socket))
-                  else clear(repo) *> boot(repo).flatMap(fresh => exchange(repo, fresh, call, appearance))
+                  else clear(repo) *> boot(repo).flatMap(fresh => exchange(repo, fresh, call, appearance, lock))
                 }
-          else replace(repo, socket, record.version, call, appearance)
+          else replace(repo, socket, record.version, call, appearance, lock)
 
-  private def exchange(repo: Path, socket: Path, call: Call, appearance: Appearance): ZIO[Scope, ServerError, Int] =
+  private def exchange(
+      repo: Path,
+      socket: Path,
+      call: Call,
+      appearance: Appearance,
+      lock: Option[LockMode],
+  ): ZIO[Scope, ServerError, Int] =
     ZIO
       .acquireRelease(UnixPipe.connect(socket))(session => ZIO.succeed(session.close()))
       .flatMap: session =>
-        drive(repo, socket, session, call, appearance).flatMap(ZIO.fromEither)
+        drive(repo, socket, session, call, appearance, lock).flatMap(ZIO.fromEither)
 
   private def drive(
       repo: Path,
@@ -199,9 +418,10 @@ object Main extends ZIOAppDefault:
       session: UnixPipe.Session,
       call: Call,
       appearance: Appearance,
+      lock: Option[LockMode],
   ): ZIO[Scope, Nothing, Either[ServerError, Int]] =
     val prompts = unistd.isatty(0) == 1 && unistd.isatty(1) == 1
-    CallerFacts.native(call, environment, prompts).flatMap { posted =>
+    CallerFacts.native(call, environment, prompts, lock).flatMap { posted =>
       FrameQueue.open(session.output).flatMap { sink =>
         sink
           .offer(posted.toJson)
@@ -299,10 +519,11 @@ object Main extends ZIOAppDefault:
       was: String,
       call: Call,
       appearance: Appearance,
+      lock: Option[LockMode],
   ): ZIO[Scope, ServerError, Int] =
     val line = ApiClock.stopText(was, socket.toString)
     ZIO.succeed(java.lang.System.err.println(line)) *>
-      handoff(repo, socket, appearance).flatMap(fresh => exchange(repo, fresh, call, appearance))
+      handoff(repo, socket, appearance).flatMap(fresh => exchange(repo, fresh, call, appearance, lock))
 
   private def handoff(
       repo: Path,
@@ -342,7 +563,7 @@ object Main extends ZIOAppDefault:
         case ServerHandoff.Step.Start =>
           clear(repo) *> startChild(repo, socket, log, before)
         case ServerHandoff.Step.Stop =>
-          exchange(repo, socket, Call.Stop, appearance).either.flatMap { result =>
+          exchange(repo, socket, Call.Stop, appearance, None).either.flatMap { result =>
             readRecord(repo).flatMap {
               case None    => startChild(repo, socket, log, before)
               case Some(_) =>
@@ -555,7 +776,9 @@ object Main extends ZIOAppDefault:
         val java = Option(System.getenv("HISTOS_JAVA")).filter(_.nonEmpty).getOrElse("java")
         val jar  = Option(System.getenv("HISTOS_JAR")).filter(_.nonEmpty)
         jar match
-          case None       => 1
+          case None =>
+            System.err.println("HISTOS_JAR is unset")
+            1
           case Some(path) =>
             val command =
               java :: "--enable-native-access=ALL-UNNAMED" :: "--sun-misc-unsafe-memory-access=allow" :: "-jar" :: path :: args

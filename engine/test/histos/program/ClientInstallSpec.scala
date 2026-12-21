@@ -36,7 +36,27 @@ object ClientInstallSpec extends HistosSpec:
         !text.contains(""""jarSha256""""),
         !text.contains("linux-x86_64"),
         !text.contains("macos-aarch64"),
-        !text.contains(""""clients""""),
+      )
+    },
+    test("the manifest names the prebuilt clients a release uploads") {
+      val text = DistLayout.manifestJson(
+        "0.3.2",
+        DistLayout.MavenPin("rocks.earlyeffect", "histos", "0.3.2"),
+        Some("0.3.2-client-kit.zip" -> ("b" * 64)),
+        clients = List(
+          DistLayout.ClientAsset(DistLayout.ClientHost.LinuxX86_64, "0.3.2-histos-client-linux-x86_64", "c" * 64),
+          DistLayout.ClientAsset(DistLayout.ClientHost.LinuxAarch64, "0.3.2-histos-client-linux-aarch64", "e" * 64),
+          DistLayout.ClientAsset(DistLayout.ClientHost.MacosAarch64, "0.3.2-histos-client-macos-aarch64", "d" * 64),
+        ),
+      )
+      assertTrue(
+        text.contains(""""clientLinuxX86_64""""),
+        text.contains("0.3.2-histos-client-linux-x86_64"),
+        text.contains(""""clientLinuxAarch64""""),
+        text.contains("0.3.2-histos-client-linux-aarch64"),
+        text.contains(""""clientMacosAarch64""""),
+        text.contains("0.3.2-histos-client-macos-aarch64"),
+        DistLayout.client("0.3.2", DistLayout.ClientHost.LinuxAarch64) == "0.3.2-histos-client-linux-aarch64",
       )
     },
     test("optimize changes the link key") {

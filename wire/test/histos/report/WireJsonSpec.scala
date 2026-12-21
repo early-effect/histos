@@ -194,6 +194,26 @@ object WireJsonSpec extends HistosSpec:
         resource.toJson == "\"apps-browser/counter-view.js\"",
       )
     },
+    test("the native client calls round-trip on the wire") {
+      val calls: List[histos.server.Call] = List(
+        histos.server.Call.Contributed(List("hello")),
+        histos.server.Call.Coverage(
+          histos.server.CoverageAsk(List(module), CoverageFloors(), Nil, Nil)
+        ),
+        histos.server.Call.Affected(Some("main")),
+        histos.server.Call.Scalafix(true),
+        histos.server.Call.Doctor(
+          histos.server.DoctorAsk(None, json = false, None, fix = false, yes = false, verbose = false, Nil)
+        ),
+        histos.server.Call.Deps(histos.server.DepsAsk.Check),
+        histos.server.Call.Setup(histos.server.SetupAsk(None, write = false, confirmDelete = false)),
+        histos.server.Call.Bump(histos.server.BumpAsk(histos.version.BumpPart.Patch, Nil)),
+        histos.server.Call.Observe,
+        histos.server.Call.PublishCheck(Nil, histos.server.ProofAsk.Base(Some("main"))),
+        histos.server.Call.PublishLocal(Nil, histos.server.ProofAsk.Scope(histos.publish.ProofScope.All)),
+      )
+      assertTrue(calls.forall(call => call.toJson.fromJson[histos.server.Call] == Right(call)))
+    },
     test("newtype codecs validate input at the wire edge") {
       val flag  = JvmFlag("-Xmx2G")
       val floor = JdkFloor(25)

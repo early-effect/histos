@@ -33,6 +33,8 @@ and does not ask. Use it from a script.
 
 `--branch <name>` sets that CI branch when you do not want the default.
 
+`--plugin` writes an in-repo plugin module, a catalog, and a consumer module.
+
 If you pass neither `--bare` nor `--yes`, Histos asks.
 """,
       cite[histos.cli.ScaffoldChoice.type](_.from),

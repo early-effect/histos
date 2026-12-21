@@ -30,6 +30,8 @@ object ProviderRunner:
   private[testrun] val PatternCount: String  = "HISTOS_PATTERN_COUNT"
   private[testrun] val PatternPrefix: String = "HISTOS_PATTERN_"
   val Main: MainClass                        = MainClass.trusted("subprocess.Provider")
+  val Worker: MainClass                      = MainClass.trusted("subprocess.Worker")
+  val Done: String                           = "HISTOS_DONE"
 
   /** The child uses this status when the framework discovers nothing. It is not `no tests`. */
   val NoneFound: Int = 2
@@ -56,6 +58,16 @@ object ProviderRunner:
         .mapError(_ => IoFailure(out, IoFault.Write))
     yield out
 
+  /** One request file the resident worker reads. The one-shot child still uses the environment. */
+  def request(token: String, note: ProviderNote): String =
+    val env   = note.environment
+    val lines =
+      List(token, note.framework, note.inventory.toAbsolutePath.toString, note.patterns.length.toString) ++
+        note.patterns.map(_.value) ++
+        List(env.getOrElse(TestFilter.ArgCount, "0")) ++
+        note.filter.argv
+    lines.mkString("\n") + "\n"
+
   /** Stable source. The framework, suite inventory, and patterns arrive in the child's environment. */
   def source: String =
     s"""package subprocess
@@ -64,22 +76,66 @@ object ProviderRunner:
        |
        |import java.util.concurrent.atomic.AtomicBoolean
        |
+       |object Worker {
+       |  def main(args: Array[String]): Unit = {
+       |    val reader = new java.io.BufferedReader(new java.io.InputStreamReader(System.in, java.nio.charset.StandardCharsets.UTF_8))
+       |    var line = reader.readLine()
+       |    while (line != null) {
+       |      val request = java.nio.file.Files.readAllLines(java.nio.file.Path.of(line), java.nio.charset.StandardCharsets.UTF_8)
+       |      val token = request.get(0)
+       |      val code = Provider.run(request)
+       |      System.out.println("${Done} " + token + " " + code)
+       |      System.out.flush()
+       |      line = reader.readLine()
+       |    }
+       |  }
+       |}
+       |
        |object Provider {
        |  def main(args: Array[String]): Unit = {
-       |    val frameworkName = getenv("${Framework}")
-       |    val inventory = java.nio.file.Path.of(getenv("${Inventory}"))
+       |    System.exit(runEnv())
+       |  }
+       |
+       |  def run(request: java.util.List[String]): Int = {
+       |    val frameworkName = request.get(1)
+       |    val inventory = java.nio.file.Path.of(request.get(2))
+       |    val patternCount = Integer.parseInt(request.get(3))
+       |    val patterns = new Array[String](patternCount)
+       |    var i = 0
+       |    while (i < patternCount) {
+       |      patterns(i) = compiled(request.get(4 + i))
+       |      i += 1
+       |    }
+       |    val argAt = 4 + patternCount
+       |    val argCount = Integer.parseInt(request.get(argAt))
+       |    val runnerArgs = new Array[String](argCount)
+       |    i = 0
+       |    while (i < argCount) {
+       |      runnerArgs(i) = request.get(argAt + 1 + i)
+       |      i += 1
+       |    }
+       |    runOnce(frameworkName, inventory, patterns, runnerArgs)
+       |  }
+       |
+       |  def runEnv(): Int = {
+       |    runOnce(getenv("${Framework}"), java.nio.file.Path.of(getenv("${Inventory}")), suitePatterns, runnerArgs)
+       |  }
+       |
+       |  def runOnce(frameworkName: String, inventory: java.nio.file.Path, patterns: Array[String], args: Array[String]): Int = {
        |    val names = java.nio.file.Files.readString(inventory).linesIterator.toList
        |    val loader = getClass.getClassLoader
        |    val raw = Class.forName(frameworkName, true, loader).getDeclaredConstructor().newInstance()
        |    val framework = classOf[Framework].cast(raw)
-       |    val discovered = discover(names, framework.fingerprints, loader).filter(task => suiteAllowed(task.fullyQualifiedName()))
-       |    if (discovered.isEmpty) System.exit(if (suitePatterns.length == 0) $NoneFound else $NoneMatched)
-       |    val runner = framework.runner(runnerArgs, Array.empty[String], loader)
-       |    val failed = new AtomicBoolean(false)
-       |    run(runner.tasks(discovered.toArray), failed)
-       |    val summary = runner.done()
-       |    if (summary != null && summary.nonEmpty) println(summary)
-       |    if (failed.get) System.exit(1)
+       |    val discovered = discover(names, framework.fingerprints, loader).filter(task => suiteAllowed(task.fullyQualifiedName(), patterns))
+       |    if (discovered.isEmpty) if (patterns.length == 0) $NoneFound else $NoneMatched
+       |    else {
+       |      val runner = framework.runner(args, Array.empty[String], loader)
+       |      val failed = new AtomicBoolean(false)
+       |      run(runner.tasks(discovered.toArray), failed)
+       |      val summary = runner.done()
+       |      if (summary != null && summary.nonEmpty) println(summary)
+       |      if (failed.get) 1 else 0
+       |    }
        |  }
        |
        |  private def run(tasks: Array[Task], failed: AtomicBoolean): Unit = {
@@ -147,10 +203,10 @@ object ProviderRunner:
        |    "^" + body + "$$"
        |  }
        |
-       |  private def suiteAllowed(name: String): Boolean = {
+       |  private def suiteAllowed(name: String, patterns: Array[String]): Boolean = {
        |    val shown = if (name.endsWith("$$") && !name.endsWith("$$$$")) name.substring(0, name.length - 1) else name
-       |    if (suitePatterns.length == 0) true
-       |    else suitePatterns.exists(pattern => shown.matches(pattern) || name.matches(pattern))
+       |    if (patterns.length == 0) true
+       |    else patterns.exists(pattern => shown.matches(pattern) || name.matches(pattern))
        |  }
        |
        |  private def discover(names: List[String], fingerprints: Array[Fingerprint], loader: ClassLoader): List[TaskDef] = {

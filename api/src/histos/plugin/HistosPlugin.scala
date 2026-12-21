@@ -4,9 +4,9 @@ import histos.doctor.DoctorCheck
 
 import zio.{Scope, ZIO}
 
-/** The value `use` receives. `contribute` is data and is not a `ZIO`. `run` is the effect the engine calls later, on
-  * this same value. The environment `Scope` ends when `run` returns, including on interrupt. [[PluginScopes]] names
-  * that scope and the generation scope, so one acquire can outlive the invocation.
+/** A plugin is a service the build turns on with `BuildServices.plugin`. `contribute` is data and is not a `ZIO`. `run`
+  * is the effect the engine calls later, on this same value. The environment `Scope` ends when `run` returns, including
+  * on interrupt. [[PluginScopes]] names that scope and the generation scope, so one acquire can outlive the invocation.
   */
 trait HistosPlugin:
   def id: PluginId

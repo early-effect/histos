@@ -25,18 +25,46 @@ object DistLayout:
 
   def kit(version: String): String = s"$version-client-kit.zip"
 
+  /** Hosts a release links and uploads. Other machines keep the jar, or link from the kit. */
+  enum ClientHost:
+    case LinuxX86_64, LinuxAarch64, MacosAarch64
+
+    def token: String = this match
+      case LinuxX86_64  => "linux-x86_64"
+      case LinuxAarch64 => "linux-aarch64"
+      case MacosAarch64 => "macos-aarch64"
+
+    def fileKey: String = this match
+      case LinuxX86_64  => "clientLinuxX86_64"
+      case LinuxAarch64 => "clientLinuxAarch64"
+      case MacosAarch64 => "clientMacosAarch64"
+
+    def shaKey: String = this match
+      case LinuxX86_64  => "clientLinuxX86_64Sha256"
+      case LinuxAarch64 => "clientLinuxAarch64Sha256"
+      case MacosAarch64 => "clientMacosAarch64Sha256"
+  end ClientHost
+
+  def client(version: String, host: ClientHost): String =
+    s"$version-histos-client-${host.token}"
+
+  /** One prebuilt `histos-client` named on the version manifest. */
+  final case class ClientAsset(host: ClientHost, name: String, sha256: String)
+
   /** The published module the installing machine resolves. The toolchain jar is built there, not uploaded. */
   final case class MavenPin(group: String, artifact: String, revision: String)
 
   final case class IvyPin(organisation: String, module: String, revision: String)
 
-  /** `kit` is the asset name and its sha. `ivy` is only on the manifest `publish local` writes for a local installer.
+  /** `kit` is the asset name and its sha. `clients` are the prebuilt binaries. `ivy` is only on the manifest
+    * `publish local` writes for a local installer.
     */
   def manifestJson(
       version: String,
       pin: MavenPin,
       kit: Option[(String, String)],
       ivy: Option[IvyPin] = None,
+      clients: List[ClientAsset] = Nil,
   ): String =
     val kitLines = kit match
       case None              => ""
@@ -44,6 +72,10 @@ object DistLayout:
         s""",
            |  "clientKit": "$name",
            |  "clientKitSha256": "$sha"""".stripMargin
+    val clientLines = clients.foldLeft(""): (seen, asset) =>
+      seen + s""",
+           |  "${asset.host.fileKey}": "${asset.name}",
+           |  "${asset.host.shaKey}": "${asset.sha256}"""".stripMargin
     val ivyLines = ivy match
       case None        => ""
       case Some(local) =>
@@ -55,7 +87,7 @@ object DistLayout:
        |  "version": "$version",
        |  "group": "${pin.group}",
        |  "artifact": "${pin.artifact}",
-       |  "revision": "${pin.revision}"$kitLines$ivyLines
+       |  "revision": "${pin.revision}"$kitLines$clientLines$ivyLines
        |}
        |""".stripMargin
 

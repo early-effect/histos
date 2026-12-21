@@ -144,6 +144,12 @@ object build extends HistosBuild:
       ship
         .next(0, 13, 0)(histos, api, wire, splice, central, engine)
         .toolchain(launcher = histos, client = client)
+    val bench = module("bench", Jvm)(scala3)
+      .dependsOn(engine, api, wire)
+      .libraryDependencies(zio, zioJson)
+      .testDependencies(zioTest, zioTestSbt)
+      .testDependsOn(suite)
+      .main(MainClass("histos.bench.ClockMain"))
     val docs = module("docs", Jvm, Js)(scala3)
       .dependsOn(Jvm)(api, histos)
       .note(PluginId("dev.earlyeffect.specular"), NoteKey("library"), shipNote(library.number.render))
@@ -207,6 +213,7 @@ object build extends HistosBuild:
         histos,
         pluginTestkit,
         suite,
+        bench,
         docs,
       )
 

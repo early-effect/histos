@@ -27,6 +27,7 @@ import histos.{
   ProjectAction,
   ProjectGraph,
   ProjectName,
+  ScalaVersion,
   ProjectTaskJob,
   ProjectTaskPlan,
   Publishing,
@@ -112,8 +113,7 @@ object Workflow:
     yield rows
 
   private def axes(graph: ProjectGraph): Either[CiError, Unit] =
-    if graph.splits.axes.contains(Axis.ScalaVersion) then Left(CiError.UnsupportedAxis(Axis.ScalaVersion))
-    else Right(())
+    Right(())
 
   private def partition(
       graph: ProjectGraph,
@@ -124,11 +124,17 @@ object Workflow:
     def platform(group: TestExecutionGroup): Platform = group match
       case TestExecutionGroup.Direct(cell)              => cell.platform
       case TestExecutionGroup.NativeAggregate(owner, _) => owner.platform
+    def version(group: TestExecutionGroup): ScalaVersion = group match
+      case TestExecutionGroup.Direct(cell)              => cell.version
+      case TestExecutionGroup.NativeAggregate(owner, _) => owner.version
     def names(groups: List[TestExecutionGroup]): List[ProjectName] =
       groups.flatMap(_.requestedCells).map(_.module).distinct
-    val buckets = initial.executionGroups.foldLeft(List.empty[(Option[Platform], List[TestExecutionGroup])]):
-      (rows, group) =>
-        val key = Option.when(graph.splits.axes.contains(Axis.Platform))(platform(group))
+    val buckets = initial.executionGroups
+      .foldLeft(List.empty[((Option[Platform], Option[ScalaVersion]), List[TestExecutionGroup])]): (rows, group) =>
+        val key = (
+          Option.when(graph.splits.axes.contains(Axis.Platform))(platform(group)),
+          Option.when(graph.splits.axes.contains(Axis.ScalaVersion))(version(group)),
+        )
         rows.find(_._1 == key) match
           case None    => rows :+ (key, List(group))
           case Some(_) =>
@@ -145,13 +151,16 @@ object Workflow:
             rows.take(index) ++ List(merged) ++ rows.drop(index).filterNot(overlaps)
       rows.map(key -> _)
     components.foldLeft[Either[CiError | histos.testrun.TestSelectionError, List[TestJob]]](Right(Nil)): (acc, row) =>
-      val (key, groups) = row
-      val targets       = if graph.splits.axes.contains(Axis.Module) then histos.TestTargets.Filtered(names(groups))
+      val ((platformKey, versionKey), groups) = row
+      val targets = if graph.splits.axes.contains(Axis.Module) then histos.TestTargets.Filtered(names(groups))
       else selection.targets
       val requested = histos.TestSelection(
         targets,
-        key.fold(histos.PlatformSelection.All)(histos.PlatformSelection.only(_)),
+        platformKey.fold(histos.PlatformSelection.All)(histos.PlatformSelection.only(_)),
         selection.affected,
+        versionKey.fold(histos.ScalaSelection.All)(found =>
+          histos.ScalaSelection.Only(histos.ScalaToken.Exact(found), Nil)
+        ),
       )
       for
         previous <- acc
@@ -250,10 +259,17 @@ object Workflow:
           for
             previous <- acc
             stages   <- verifyTestStages(graph, job)
-          yield previous :+ verifyJob(graph, taskPlan, job, stages, lock)
+          yield previous :+ verifyJob(graph, taskPlan, job, stages, lock, client = false)
       }
+      clientVerify <-
+        if folded && graph.catalog.ships.exists(_.toolchain.isDefined) then
+          taskPlan.jobs.foldLeft[Either[histos.testrun.TestSelectionError, List[String]]](Right(Nil)): (acc, job) =>
+            acc.flatMap: previous =>
+              verifyTestStages(graph, job)
+                .map(stages => previous :+ verifyJob(graph, taskPlan, job, stages, lock, client = true))
+        else Right(Nil)
     yield (
-      document(graph, jobs, planned, branch.name, lock, verify ++ aggregateVerify(taskPlan), folded),
+      document(graph, jobs, planned, branch.name, lock, verify ++ clientVerify ++ aggregateVerify(taskPlan), folded),
       planned.files,
     )
 
@@ -305,7 +321,11 @@ object Workflow:
           module.platforms.all.contains(Platform.Native)
       val linux =
         if native then List(s"LLVM-$version-Linux-X64.tar.xz") else Nil
-      linux.distinct
+      val release =
+        if graph.catalog.ships.exists(_.toolchain.isDefined) then
+          List(s"LLVM-$version-Linux-ARM64.tar.xz", s"LLVM-$version-macOS-ARM64.tar.xz")
+        else Nil
+      (linux ++ release).distinct
 
   def differs(rendered: String, committed: String): Either[CiError, Unit] =
     differsNamed(fileName, rendered, committed)
@@ -363,8 +383,12 @@ object Workflow:
     val platforms = selection.platforms match
       case histos.PlatformSelection.All          => Nil
       case histos.PlatformSelection.Only(chosen) => List("--platform", chosen.all.distinct.map(_.token).mkString(","))
+    val versions = selection.scala match
+      case histos.ScalaSelection.All               => Nil
+      case histos.ScalaSelection.Only(first, rest) =>
+        List("--scala", (first :: rest).map(_.label).distinct.mkString(","))
     val mask = selection.affected.toList.flatMap(names => List("--affected", names.map(_.value).distinct.toJson))
-    List("./histos", "test") ++ names ++ platforms ++ mask
+    List("./histos", "test") ++ names ++ platforms ++ versions ++ mask
 
   private def shellArgv(args: List[String]): String =
     args.map(token => if token.startsWith("[") then s"'$token'" else token).mkString(" ")
@@ -548,8 +572,9 @@ object Workflow:
         case Some(found) =>
           for
             lines   <- jobs
+            clients <- clientJobs(graph, found)
             install <- installJob(graph, ships, found)
-          yield (header ++ lines ++ install).mkString("\n") + "\n"
+          yield (header ++ lines ++ clients ++ install).mkString("\n") + "\n"
 
   private def releaseJob(
       graph: ProjectGraph,
@@ -576,6 +601,85 @@ object Workflow:
       case ReleaseShape.Publish     => Nil
       case ReleaseShape.WithInstall => kitArtifact ++ shimArtifact
     Right(head ++ publish ++ tail)
+
+  private def clientJobs(graph: ProjectGraph, install: Install)(using RenderingShip): Either[CiError, List[String]] =
+    graph.runnerTools.llvm match
+      case None =>
+        Left(CiError.Pins("a toolchain client needs runnerTools.llvm so the release can link histos-client"))
+      case Some(llvm) =>
+        Right(
+          clientJob(graph, install, DistLayout.ClientHost.LinuxX86_64, Runner, llvm) ++
+            clientJob(graph, install, DistLayout.ClientHost.LinuxAarch64, LinuxArmRunner, llvm) ++
+            clientJob(graph, install, DistLayout.ClientHost.MacosAarch64, MacRunner, llvm)
+        )
+
+  private val LinuxArmRunner: String = "ubuntu-26.04-arm"
+  private val MacRunner: String      = "macos-15"
+
+  private def clientJob(
+      graph: ProjectGraph,
+      install: Install,
+      host: DistLayout.ClientHost,
+      runner: String,
+      llvm: histos.ToolRevision,
+  )(using RenderingShip): List[String] =
+    val name    = host.token
+    val archive = host match
+      case DistLayout.ClientHost.LinuxX86_64  => s"LLVM-${llvm.value}-Linux-X64.tar.xz"
+      case DistLayout.ClientHost.LinuxAarch64 => s"LLVM-${llvm.value}-Linux-ARM64.tar.xz"
+      case DistLayout.ClientHost.MacosAarch64 => s"LLVM-${llvm.value}-macOS-ARM64.tar.xz"
+    val hex = LlvmDigest.of(archive).getOrElse("missing")
+    val url = s"https://github.com/llvm/llvm-project/releases/download/llvmorg-${llvm.value}/$archive"
+    List(
+      s"  client-$name:",
+      s"    needs: [release-${install.ship.name.value}]",
+      s"    runs-on: $runner",
+    ) ++ jobLimit(graph) ++ List(
+      "    permissions:",
+      "      actions: read",
+      "      contents: read",
+      "    steps:",
+      s"      - uses: $Checkout",
+    ) ++ CiInstall.steps(graph) ++ List(
+      s"      - uses: ${ActionPins.cache.line}",
+      "        with:",
+      "          path: ${{ runner.temp }}/llvm",
+      s"          key: llvm-${llvm.value}-$${{ runner.os }}-$${{ runner.arch }}",
+      "      - run: |",
+      "          dir=\"${{ runner.temp }}/llvm\"",
+      "          if [ ! -x \"$dir/bin/clang\" ]; then",
+      "            mkdir -p \"$dir\"",
+      s"            curl -fsSL \"$url\" -o \"$$dir/llvm.tar.xz\"",
+      s"            expected=\"$hex\"",
+      "            got=$(openssl dgst -sha256 \"$dir/llvm.tar.xz\" | awk '{print $NF}')",
+      "            [ \"$got\" = \"$expected\" ] || { echo \"llvm checksum mismatch\" >&2; exit 1; }",
+      "            tar -xJf \"$dir/llvm.tar.xz\" -C \"$dir\" --strip-components=1",
+      "            rm \"$dir/llvm.tar.xz\"",
+      "          fi",
+      "          test -x \"$dir/bin/clang\"",
+      "          echo \"$dir/bin\" >> \"$GITHUB_PATH\"",
+      "          if [ -n \"$LD_LIBRARY_PATH\" ]; then",
+      "            echo \"LD_LIBRARY_PATH=$dir/lib:$LD_LIBRARY_PATH\" >> \"$GITHUB_ENV\"",
+      "          else",
+      "            echo \"LD_LIBRARY_PATH=$dir/lib\" >> \"$GITHUB_ENV\"",
+      "          fi",
+      s"      - uses: ${ActionPins.downloadArtifact.line}",
+      "        with:",
+      "          name: client-kit",
+      "          path: dist-in/client-kit",
+      "      - run: |",
+      "          set -eu",
+      "          jar=$(find \"$HOME/.histos/toolchains\" -name histos.jar | head -n 1)",
+      "          dir=$(dirname \"$jar\")",
+      "          cp dist-in/client-kit/client-kit.zip \"$dir/client-kit.zip\"",
+      "          java --enable-native-access=ALL-UNNAMED -jar \"$dir/histos.jar\" toolchain client",
+      s"          cp \"$$dir/histos-client\" \"histos-client-$name\"",
+      s"      - uses: ${ActionPins.uploadArtifact.line}",
+      "        with:",
+      s"          name: client-$name",
+      s"          path: histos-client-$name",
+      "          if-no-files-found: error",
+    )
 
   /** `upload-artifact` writes through the Actions API. A permissions block that omits `actions` sets it to none. */
   private def releasePermissions(shape: ReleaseShape): List[String] =
@@ -621,7 +725,13 @@ object Workflow:
       case None         => Left(CiError.SnapshotClients(install.ship.name))
       case Some(linked) =>
         coordinate(graph, linked.launcher).map: (group, artifact) =>
-          distJob(graph, shipVersion(install.ship), group, artifact, needed)
+          distJob(
+            graph,
+            shipVersion(install.ship),
+            group,
+            artifact,
+            needed ++ List("client-linux-x86_64", "client-linux-aarch64", "client-macos-aarch64"),
+          )
 
   /** Organization and published artifact of the launcher. The install manifest names this coordinate. */
   private def coordinate(graph: ProjectGraph, name: ProjectName): Either[CiError, (String, String)] =
@@ -672,9 +782,18 @@ object Workflow:
       s"          group=$group",
       s"          artifact=$artifact",
       "          kit=dist-in/client-kit/client-kit.zip",
+      "          linux=dist-in/client-linux-x86_64/histos-client-linux-x86_64",
+      "          linux_arm=dist-in/client-linux-aarch64/histos-client-linux-aarch64",
+      "          macos=dist-in/client-macos-aarch64/histos-client-macos-aarch64",
       "          sha() { sha256sum \"$1\" | awk '{print $1}'; }",
       "          kit_sha=$(sha \"$kit\")",
+      "          linux_sha=$(sha \"$linux\")",
+      "          linux_arm_sha=$(sha \"$linux_arm\")",
+      "          macos_sha=$(sha \"$macos\")",
       "          cp \"$kit\" \"$version-client-kit.zip\"",
+      "          cp \"$linux\" \"$version-histos-client-linux-x86_64\"",
+      "          cp \"$linux_arm\" \"$version-histos-client-linux-aarch64\"",
+      "          cp \"$macos\" \"$version-histos-client-macos-aarch64\"",
       "          shim_file=dist-in/shim/histos",
       "          shim_sha=$(sha \"$shim_file\")",
       "          cp \"$shim_file\" shim",
@@ -687,10 +806,16 @@ object Workflow:
       "            \"artifact\": \"$artifact\",",
       "            \"revision\": \"$version\",",
       "            \"clientKit\": \"$version-client-kit.zip\",",
-      "            \"clientKitSha256\": \"$kit_sha\"",
+      "            \"clientKitSha256\": \"$kit_sha\",",
+      "            \"clientLinuxX86_64\": \"$version-histos-client-linux-x86_64\",",
+      "            \"clientLinuxX86_64Sha256\": \"$linux_sha\",",
+      "            \"clientLinuxAarch64\": \"$version-histos-client-linux-aarch64\",",
+      "            \"clientLinuxAarch64Sha256\": \"$linux_arm_sha\",",
+      "            \"clientMacosAarch64\": \"$version-histos-client-macos-aarch64\",",
+      "            \"clientMacosAarch64Sha256\": \"$macos_sha\"",
       "          }",
       "          EOF",
-      "          gh release upload dist \"$version-manifest.json\" \"$version-client-kit.zip\" \"shim-$shim_sha\" shim shim.sha256 --clobber --repo \"$GITHUB_REPOSITORY\"",
+      "          gh release upload dist \"$version-manifest.json\" \"$version-client-kit.zip\" \"$version-histos-client-linux-x86_64\" \"$version-histos-client-linux-aarch64\" \"$version-histos-client-macos-aarch64\" \"shim-$shim_sha\" shim shim.sha256 --clobber --repo \"$GITHUB_REPOSITORY\"",
       "        env:",
       "          GH_TOKEN: ${{ github.token }}",
     )
@@ -1603,6 +1728,7 @@ object Workflow:
       job: ProjectTaskJob,
       testStages: List[histos.CompilationStage],
       lock: NpmLock,
+      client: Boolean,
   )(using RenderingShip): String =
     val supply  = job.tasks.exists(_.action == PlannedAction.Stock(histos.VerifyCheck.SupplyChain))
     val semver  = job.tasks.exists(_.action == PlannedAction.Stock(histos.VerifyCheck.SemverCheck))
@@ -1636,13 +1762,17 @@ object Workflow:
     val format = if folded && formatJobName(graph).isDefined then script(scalaCliCheck(graph)) else Nil
     val deps   = if folded then coursierStep(graph.resolution) else Nil
     val save   = if folded then foldedStoreSave else Nil
-    val proof  = if plan.together then recordVerifyTree else Nil
-    (List(s"  ${job.name.value}:") ++ gatedVerify(needs) ++ List(s"    runs-on: $Runner") ++ jobLimit(graph) ++
+    val proof  = if plan.together && !client then recordVerifyTree else Nil
+    val named  = if client then "verify-client" else job.name.value
+    val setup  =
+      if !client && graph.catalog.ships.exists(_.toolchain.isDefined) then CiInstall.jarSteps(graph)
+      else CiInstall.steps(graph)
+    (List(s"  $named:") ++ gatedVerify(needs) ++ List(s"    runs-on: $Runner") ++ jobLimit(graph) ++
       HandoffYaml.outputs(exports) ++ List(
         "    permissions:",
         "      contents: read",
-      ) ++ actions ++ issues ++ List("    steps:") ++ fullGitCheckout() ++ format ++ CiInstall.originHead ++ CiInstall
-        .steps(graph) ++ verifyTools(graph, job, testStages, lock) ++ deps ++ store ++ prepare ++ imports.flatMap(
+      ) ++ actions ++ issues ++ List("    steps:") ++ fullGitCheckout() ++ format ++ CiInstall.originHead ++ setup ++
+      verifyTools(graph, job, testStages, lock) ++ deps ++ store ++ prepare ++ imports.flatMap(
         HandoffYaml.download
       ) ++
       clean ++ List(s"      - run: $cli") ++ HandoffYaml.step(exports) ++
@@ -1675,7 +1805,9 @@ object Workflow:
       )
 
   def requiredJobs(graph: ProjectGraph): List[String] =
-    if ProjectTaskPlan.foldsSuite(graph) then List("verify") ++ coverageJobNames(graph)
+    if ProjectTaskPlan.foldsSuite(graph) then
+      val client = if graph.catalog.ships.exists(_.toolchain.isDefined) then List("verify-client") else Nil
+      List("verify") ++ client ++ coverageJobNames(graph)
     else separateRequiredJobs(graph)
 
   private def separateRequiredJobs(graph: ProjectGraph): List[String] =
@@ -1707,7 +1839,10 @@ object Workflow:
 
   /** Format, then compile. Empty when this graph has neither. */
   private[workflow] def buildGate(graph: ProjectGraph): List[String] =
-    if ProjectTaskPlan.foldsSuite(graph) then List("verify") else compileGate(graph)
+    if ProjectTaskPlan.foldsSuite(graph) then
+      val client = if graph.catalog.ships.exists(_.toolchain.isDefined) then List("verify-client") else Nil
+      List("verify") ++ client
+    else compileGate(graph)
 
   private def compileGate(graph: ProjectGraph): List[String] =
     val compiled = if compiles(graph) then List(compileJobName) else Nil

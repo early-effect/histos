@@ -11,7 +11,8 @@ import java.nio.file.{Files, Path}
 
 import zio.{Chunk, Exit, IO, Promise, Ref, UIO, ZIO}
 
-/** One compiled provider runner. Cells that need the same install share it. One of them writes it.
+/** One compiled provider runner. Cells that need the same install share it. One of them writes it. A later command
+  * reuses the classes already written for that digest.
   */
 private[testrun] final class ProviderInstall(
     inflight: Ref[Map[Sha256, Promise[ModuleTestError, Path]]]
@@ -37,9 +38,23 @@ private[testrun] final class ProviderInstall(
           case Some(existing) => (existing, have)
           case None           => (promise, have.updated(digest, promise))
       path <-
-        if winner eq promise then occupy(promise, compile(module, version, jdk, classpath, permitted, root))
+        if winner eq promise then
+          occupy(
+            promise,
+            ready(root).flatMap:
+              case Some(classes) => ZIO.succeed(classes)
+              case None          => compile(module, version, jdk, classpath, permitted, root),
+          )
         else winner.await
     yield path
+
+  private def ready(root: Path): IO[ModuleTestError, Option[Path]] =
+    val classes = root.resolve("classes")
+    val mark    = classes.resolve("subprocess").resolve("Provider.class")
+    val worker  = classes.resolve("subprocess").resolve("Worker.class")
+    ZIO
+      .attemptBlocking(Option.when(Files.isRegularFile(mark) && Files.isRegularFile(worker))(classes))
+      .mapError(_ => ModuleTestError.Runner(mark))
 
   private def occupy(
       promise: Promise[ModuleTestError, Path],
@@ -96,7 +111,7 @@ private[testrun] object ProviderInstall:
       .make(Map.empty[Sha256, Promise[ModuleTestError, Path]])
       .map(ProviderInstall(_))
 
-  private def digest(version: ScalaVersion, classpath: List[Path]): Sha256 =
+  private[testrun] def digest(version: ScalaVersion, classpath: List[Path]): Sha256 =
     val body =
       version.value + "\n" +
         classpath.map(_.toAbsolutePath.toString).sorted.mkString("\n") + "\n" +

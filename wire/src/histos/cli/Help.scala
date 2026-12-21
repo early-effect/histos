@@ -59,7 +59,7 @@ object Help:
       "clean",
       "build",
       "histos clean [project ...] [--full]",
-      "Delete the named projects' outputs. --full also forgets this repo in the content store and takes no project.",
+      "Delete the named projects' outputs. --full also forgets this repo in the content store and takes no project. The daemon stays up. histos stop retires it.",
     ),
     Entry(
       "assembly",
@@ -72,6 +72,12 @@ object Help:
       "build",
       "histos fmt [--check] [project ... | --file <path> ...]",
       "Format with the locked scalafmt the build declares. No project is every module and histos.scala. --check writes no source and rewrites .histos/format/ledger.",
+    ),
+    Entry(
+      "scalafix",
+      "build",
+      "histos scalafix [--check]",
+      "Run the locked scalafix the build declares. --check writes no source.",
     ),
     Entry(
       "test",
@@ -95,8 +101,8 @@ object Help:
     Entry(
       "new",
       "project",
-      "histos new [--bare] [--yes] [--branch <name>] <name>",
-      "Write a new project in a new directory. --bare writes the build file and the sources only.",
+      "histos new [--bare] [--yes] [--plugin] [--branch <name>] <name>",
+      "Write a new project in a new directory. --bare writes the build file and the sources only. --plugin writes an in-repo plugin module, a catalog, and a consumer module.",
     ),
     Entry(
       "init",
@@ -127,6 +133,12 @@ object Help:
       "publish",
       "histos publish snapshots [token ...]",
       "Publish the snapshot coordinate at HEAD. Every published JVM member is compared before upload. --base is accepted and does not narrow that comparison. A snapshot or pull-request session already set is kept. The pointer moves from any checkout.",
+    ),
+    Entry(
+      "publish github",
+      "publish",
+      "histos publish github [token ...]",
+      "Publish the snapshot coordinate at HEAD to GitHub Packages. Needs GITHUB_ACTOR, GITHUB_TOKEN, and GITHUB_REPOSITORY.",
     ),
     Entry(
       "publish release",
@@ -213,7 +225,7 @@ object Help:
       "stop",
       "server",
       "histos stop",
-      "Ask the running server to exit. It removes its record. No server is started.",
+      "Retire the running server and start none. This is the command for an old or unwanted daemon. clean --full does not stop it.",
     ),
     Entry("cancel", "server", "histos cancel <id>", "Cancel one run."),
     Entry("preview", "preview", "histos preview compile [project ...]", "Show the plan. Nothing is compiled."),
@@ -232,6 +244,7 @@ object Help:
     "clean",
     "assembly",
     "fmt",
+    "scalafix",
     "test",
     "coverage",
     "affected",
@@ -278,6 +291,7 @@ object Help:
     "major",
     "make-default",
     "minor",
+    "plugin",
     "no-color",
     "no-truecolor",
     "only",

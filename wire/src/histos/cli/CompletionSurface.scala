@@ -4,7 +4,6 @@ import histos.workspace.{IoFailure, IoFault}
 
 import java.nio.file.{Files, Path}
 
-import zio.cli.{Args, Command as CliCommand}
 import zio.{IO, ZIO}
 
 /** The words tab can offer. The parse grammar stays separate: zio-cli reads an option only while it is the next token,
@@ -137,6 +136,7 @@ object CompletionSurface:
     Flag("--bare", "Write the build file and the sources only"),
     Flag("--yes", "Take the defaults"),
     Flag("--branch", "The CI branch", Some(Slot.Free)),
+    Flag("--plugin", "Write an in-repo plugin scaffold"),
   )
 
   private val floors = List(
@@ -191,6 +191,11 @@ object CompletionSurface:
       args = List(Pos(Slot.Free, many = true, name = "token")),
     ),
     Node(
+      "github",
+      sentence("publish github"),
+      args = List(Pos(Slot.Free, many = true, name = "token")),
+    ),
+    Node(
       "release",
       sentence("publish release"),
       flags = List(publishBase, Flag("--automatic", "Close the portal deployment")),
@@ -228,6 +233,11 @@ object CompletionSurface:
         Flag("--file", "Format repository-relative files", Some(Slot.Paths), many = true),
       ),
       args = List(projects),
+    ),
+    Node(
+      "scalafix",
+      sentence("scalafix"),
+      flags = List(Flag("--check", "Write no source")),
     ),
     Node("test", sentence("test"), flags = testFlags, args = List(projects)),
     Node("coverage", sentence("coverage"), flags = scalaFlag :: floors, args = List(projects)),
@@ -346,7 +356,8 @@ object CompletionSurface:
         Node(
           "install",
           sentence("toolchain install"),
-          flags = List(Flag("--client", "Build the native client"), Flag("--no-client", "Skip the native client")),
+          flags =
+            List(Flag("--client", "Fetch or link the native client"), Flag("--no-client", "Skip the native client")),
           args = List(Pos(Slot.Free, name = "version")),
         ),
         Node("list", sentence("toolchain list")),
@@ -423,55 +434,14 @@ object CompletionSurface:
 
   private val root = Node("histos", "Histos", flags = globals, children = commands :+ tilde :+ completion)
 
-  val command: CliCommand[Unit] = commandOf(root)
+  private[histos] def tree: Node = root
 
   // The shim and shell completion forms are outside zio-cli's parse tree.
-  private[cli] def commandPaths: Set[String] =
+  private[histos] def commandPaths: Set[String] =
     def leaves(node: Node): List[String] =
       if node.children.isEmpty then List(node.token)
       else node.children.flatMap(leaves).map(suffix => s"${node.token} $suffix")
     (commands.flatMap(leaves) ++ leaves(completion) :+ completion.token :+ "completion install").toSet
-
-  /** Flags are sibling commands. zio-cli's completion derivative desugars optional options into a permutation. */
-  private def commandOf(node: Node): CliCommand[Unit] =
-    val self  = leaf(node)
-    val kids  = node.children.map(commandOf) ++ node.flags.map(flagCommand)
-    val built =
-      if kids.isEmpty then self
-      else self.subcommands(kids.reduceLeft(_ | _)).as(())
-    built.withHelp(node.about)
-
-  private def leaf(node: Node): CliCommand[Unit] =
-    if node.args.isEmpty then CliCommand(node.token)
-    else CliCommand(node.token, arguments(node.args)).as(())
-
-  private def flagCommand(flag: Flag): CliCommand[Unit] =
-    val args = flag.value match
-      case Some(slot) => List(Pos(slot, many = flag.many))
-      case None       => Nil
-    val children = flag.narrow.fold(List.empty[Node])(_.children)
-    commandOf(Node(flag.token, flag.about, args = args, children = children))
-
-  private def arguments(slots: List[Pos]): Args[Unit] =
-    slots match
-      case Nil          => Args.Empty
-      case head :: tail =>
-        tail.foldLeft(argument(head)): (acc, pos) =>
-          (acc ++ argument(pos)).map(_ => ())
-
-  private def argument(pos: Pos): Args[Unit] =
-    pos.slot match
-      case Slot.Words(items, None) if items.nonEmpty =>
-        val pairs      = items.map(word => word.token -> word.token)
-        val enumerated = Args.enumeration(pos.name)(pairs*)
-        if pos.many then enumerated.*.map(_ => ())
-        else if pos.required then enumerated.map(_ => ())
-        else enumerated.atMost(1).map(_ => ())
-      case _ =>
-        val text = Args.text(pos.name)
-        if pos.many then text.*.map(_ => ())
-        else if pos.required then text.map(_ => ())
-        else text.atMost(1).map(_ => ())
 
   private final case class Ref(token: String, id: String, about: String)
 

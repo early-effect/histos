@@ -34,11 +34,13 @@ object Perform:
   def needsGraph(call: Call): Boolean =
     call match
       case Call.Compile(_, _, _, _) | Call.Test(_, _, _, _) | Call.PublishCheck(_, _) | Call.PublishLocal(_, _) |
-          Call.Verify(_) | Call.Alias(_) | Call.PublishWithdraw | Call.PublishSnapshots(_) | Call.PublishRelease(_, _) |
-          Call.PublishAssets(_) | Call.PublishDrop(_) | Call.Graph | Call.Run(_, _, _, _, _, _) | Call.Task(_, _) |
-          Call.Workflow(_) | Call.Format(_, _) | Call.Assembly(_) | Call.PreviewCompile(_, _, _) |
-          Call.PreviewTest(_, _, _, _) | Call.PreviewPublishLocal(_) | Call.PreviewPublishSnapshots(_) |
-          Call.PreviewRun(_, _, _, _) | Call.CacheVerify(_) | Call.Catalog(_) =>
+          Call.Verify(_) | Call.Alias(_) | Call.PublishWithdraw | Call.PublishSnapshots(_) | Call.PublishGithub(_) |
+          Call.PublishRelease(_, _) | Call.PublishAssets(_) | Call.PublishDrop(_) | Call.Graph |
+          Call.Run(_, _, _, _, _, _) | Call.Task(_, _) | Call.Workflow(_) | Call.Format(_, _) | Call.Assembly(_) |
+          Call.PreviewCompile(_, _, _) | Call.PreviewTest(_, _, _, _) | Call.PreviewPublishLocal(_) |
+          Call.PreviewPublishSnapshots(_) | Call.PreviewRun(_, _, _, _) | Call.CacheVerify(_) | Call.Catalog(_) |
+          Call.Contributed(_) | Call.Coverage(_) | Call.Affected(_) | Call.Scalafix(_) | Call.Doctor(_) | Call.Deps(_) |
+          Call.Bump(_) =>
         true
       case Call.Clean(Nil, _) =>
         true
@@ -50,7 +52,7 @@ object Perform:
         true
       case Call.PublishPromote(_) | Call.Cancel(_) | Call.Resolve(_) | Call.Reload | Call.Reboot(_) | Call.Stop |
           Call.Version | Call.CachePath | Call.CacheList | Call.CacheClean(_) | Call.CachePromote(_, _) |
-          Call.CacheForget(_) | Call.Watch(_, _) | Call.Bsp =>
+          Call.CacheForget(_) | Call.Watch(_, _) | Call.Bsp | Call.Setup(_) | Call.Observe =>
         false
 
   /** Publish keeps the compile fault. Every other call reports a cell that ran, and a compile that never started is its
@@ -58,8 +60,8 @@ object Perform:
     */
   def jdkMissed(call: Call, error: GraphCompileError): CallResult =
     call match
-      case Call.PublishCheck(_, _) | Call.PublishLocal(_, _) | Call.PublishSnapshots(_) | Call.PublishRelease(_, _) |
-          Call.PreviewPublishLocal(_) | Call.PreviewPublishSnapshots(_) =>
+      case Call.PublishCheck(_, _) | Call.PublishLocal(_, _) | Call.PublishSnapshots(_) | Call.PublishGithub(_) |
+          Call.PublishRelease(_, _) | Call.PreviewPublishLocal(_) | Call.PreviewPublishSnapshots(_) =>
         CallResult.Fault(BuildFault.Compile(error))
       case _ => notCompiled(error)
 
@@ -147,41 +149,47 @@ object Perform:
                 )
               case Call.PublishWithdraw =>
                 held(build => follow(Calls.withdraw(repo, build.graph, machine, say)))
-              case Call.PublishCheck(tokens, scope) =>
+              case Call.PublishCheck(tokens, ask) =>
                 held(build =>
                   follow(
-                    withJdk(jdk =>
-                      Calls.publishCheck(
-                        repo,
-                        build.graph,
-                        machine,
-                        jdk,
-                        tokens.map(_.value),
-                        scope,
-                        say,
-                        build.plugins.launcher,
-                        Some(build.plugins),
-                      )
-                    )
+                    Calls
+                      .proof(repo, apiJar, ask)
+                      .flatMap: scope =>
+                        withJdk(jdk =>
+                          Calls.publishCheck(
+                            repo,
+                            build.graph,
+                            machine,
+                            jdk,
+                            tokens.map(_.value),
+                            scope,
+                            say,
+                            build.plugins.launcher,
+                            Some(build.plugins),
+                          )
+                        )
                   )
                 )
-              case Call.PublishLocal(tokens, scope) =>
+              case Call.PublishLocal(tokens, ask) =>
                 held(build =>
                   follow(
-                    withJdk(jdk =>
-                      Calls.publishLocal(
-                        repo,
-                        build.graph,
-                        build.build,
-                        machine,
-                        jdk,
-                        tokens.map(_.value),
-                        scope,
-                        say,
-                        build.plugins.launcher,
-                        Some(build.plugins),
-                      )
-                    )
+                    Calls
+                      .proof(repo, apiJar, ask)
+                      .flatMap: scope =>
+                        withJdk(jdk =>
+                          Calls.publishLocal(
+                            repo,
+                            build.graph,
+                            build.build,
+                            machine,
+                            jdk,
+                            tokens.map(_.value),
+                            scope,
+                            say,
+                            build.plugins.launcher,
+                            Some(build.plugins),
+                          )
+                        )
                   )
                 )
               case Call.PublishSnapshots(projects) =>
@@ -189,6 +197,24 @@ object Perform:
                   follow(
                     withJdk(jdk =>
                       Calls.publishSnapshots(
+                        repo,
+                        build.graph,
+                        build.build,
+                        machine,
+                        jdk,
+                        projects,
+                        say,
+                        build.plugins.launcher,
+                        Some(build.plugins),
+                      )
+                    )
+                  )
+                )
+              case Call.PublishGithub(projects) =>
+                held(build =>
+                  follow(
+                    withJdk(jdk =>
+                      Calls.publishGithub(
                         repo,
                         build.graph,
                         build.build,
@@ -366,4 +392,46 @@ object Perform:
                           .flatMap(result => Calls.finish(say, result))
                   )
                 )
+              case Call.Contributed(tokens) =>
+                held(build =>
+                  follow(
+                    Calls.contributed(build, tokens) match
+                      case Left(message) =>
+                        Calls.finish(say, CallResult.Fault(BuildFault.Rejected(Rejection.Watch(message))))
+                      case Right(next) =>
+                        run(
+                          repo,
+                          apiJar,
+                          loaded,
+                          machine,
+                          runs,
+                          track = false,
+                          version,
+                          next,
+                          say,
+                          edges,
+                          desk,
+                          relay,
+                          caller,
+                          events,
+                          lock,
+                        )
+                  )
+                )
+              case Call.Coverage(ask) =>
+                held(build => follow(withJdk(jdk => Calls.coverage(repo, build, machine, jdk, ask, say))))
+              case Call.Affected(base) =>
+                held(build => Calls.affected(repo, build.graph, base, say))
+              case Call.Scalafix(check) =>
+                held(build => Calls.scalafix(repo, build.graph, check, say))
+              case Call.Doctor(ask) =>
+                held(build => Calls.doctor(repo, build.graph, ask, machine, say))
+              case Call.Deps(ask) =>
+                held(build => Calls.deps(repo, build.graph, ask, say))
+              case Call.Setup(ask) =>
+                Calls.setup(repo, ask, say)
+              case Call.Bump(ask) =>
+                held(build => Calls.bump(repo, build.graph, ask, say))
+              case Call.Observe =>
+                Calls.observe(repo, say)
 end Perform

@@ -31,6 +31,7 @@ private[histos] object CommandParity:
     "publish local"             -> ToolName(Names.publish),
     "publish withdraw"          -> ToolName(Names.publish),
     "publish snapshots"         -> ToolName(Names.publish),
+    "publish github"            -> ToolName(Names.publish),
     "publish release"           -> ToolName(Names.publish),
     "publish assets"            -> ToolName(Names.publish),
     "publish promote"           -> ToolName(Names.publish),

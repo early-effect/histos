@@ -37,6 +37,15 @@ enum ResolveError:
   case Scalafmt(error: ScalafmtConfError)
   case Transaction(error: LockTransactionError)
 
+  /** Another writer committed first. The file is unchanged by this attempt. */
+  case Stale(path: Path)
+
+  /** The platform cannot replace the file atomically. Nothing moved. */
+  case Atomic(path: Path)
+
+  /** A credentialed Maven repository named environment variables that are unset. */
+  case Credentials(user: String, password: String)
+
   /** A lock refusal that is already a detail. Corrupt bytes use this, not `toString`. */
   case LockDetail(detail: PluginDetail)
 
@@ -74,9 +83,13 @@ enum ResolveError:
       s"resolve failed while ${op.toString.toLowerCase}"
     case ResolveError.Download(misses) =>
       ("could not download:" :: misses.map(miss => s"${miss.url}: ${miss.detail}")).mkString("\n")
-    case ResolveError.Scalafmt(error)    => error.message
-    case ResolveError.Transaction(error) => error.message
-    case ResolveError.LockDetail(detail) => detail.value
+    case ResolveError.Scalafmt(error)             => error.message
+    case ResolveError.Transaction(error)          => error.message
+    case ResolveError.Stale(path)                 => s"$path moved under this command"
+    case ResolveError.Atomic(path)                => s"$path cannot be replaced atomically"
+    case ResolveError.LockDetail(detail)          => detail.value
+    case ResolveError.Credentials(user, password) =>
+      s"$user and $password are required for that Maven repository"
 
   def diagnose: Diagnostic = this match
     case ResolveError.LockDrift(_, _, _, _, changed) =>
@@ -95,6 +108,13 @@ enum ResolveError:
       Noted.carry("format.config", message, error.fix, "histos resolve --update")
     case ResolveError.NoLock(_) =>
       Noted.carry("resolve.no-lock", message, "Resolve needs a dependency lock.", "histos resolve --update")
+    case ResolveError.Credentials(user, password) =>
+      Noted.carry(
+        "resolve.credentials",
+        message,
+        s"Export $user and $password. The repository was not asked without them.",
+        "histos resolve",
+      )
     case ResolveError.NotFound(organization, name, revision) =>
       val explain = Suggest
         .binary(organization, name, revision)

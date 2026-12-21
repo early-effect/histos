@@ -82,6 +82,16 @@ final class TasksPartiallyApplied[S, E <: ServiceSetupError, P <: HistosPlugin](
     Plan.taskE(plan, layer)
 end TasksPartiallyApplied
 
+final class PluginPartiallyApplied[S, E <: ServiceSetupError, P <: HistosPlugin](plan: Plan[S, E])(using Tag[P]):
+  inline def apply(layer: ZLayer[GenerationAmbient & CoreServices & S, Nothing, P]): Plan[S & P, E] =
+    plan.add[P](layer).tasks[P](layer)
+
+  inline def apply[E1 <: ServiceSetupError](
+      layer: ZLayer[GenerationAmbient & CoreServices & S, E1, P]
+  )(using DummyImplicit): Plan[S & P, E | E1] =
+    plan.add[P](layer).tasks[P](layer)
+end PluginPartiallyApplied
+
 /** `S` is the registered capability intersection. Each capability keeps its own [[zio.Tag]]. An intersection tag is not
   * summoned.
   */
@@ -104,6 +114,11 @@ sealed abstract class Plan[S, E <: ServiceSetupError] extends BuildServices:
   inline def tasks[P <: HistosPlugin](using Tag[P]): TasksPartiallyApplied[S, E, P] =
     Plan.requireOne[P]
     TasksPartiallyApplied(this)
+
+  /** Provide the plugin service and contribute its tasks. One registration turns the plugin on. */
+  inline def plugin[P <: HistosPlugin](using Tag[P]): PluginPartiallyApplied[S, E, P] =
+    Plan.requireOne[P]
+    PluginPartiallyApplied(this)
 
   /** Builds registered layers in the caller scope. A duplicate is refused before any layer runs. */
   def activate: ZIO[

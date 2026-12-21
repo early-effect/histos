@@ -25,7 +25,7 @@ import zio.{Scope, System, ZIO, ZLayer}
 private[histos] object TestExecutionFixtures:
   val version = ScalaVersion("3.10.1")
   val nightly = NativeVersion("0.5.13-20261122-fa4437d-SNAPSHOT")
-  type Env = BuildEnv & LinkerStarts & LockedTools & ProviderInstall
+  type Env = BuildEnv & LinkerStarts & LockedTools & ProviderInstall & TestWorkers
 
   final case class Fixture(
       repo: Path,
@@ -72,6 +72,7 @@ private[histos] object TestExecutionFixtures:
         tools      <- LockedTools.make(lock, graph, resolution)
         store      <- Workspace.createDirectories(repo.resolve("cas"))
         provider   <- ProviderInstall.make
+        workers    <- TestWorkers.make
         scheduler  <- Histos.live.build.provideSomeLayer[Scope](ZLayer.succeed(Parallelism.default)).map(_.get[Histos])
         leaves = ExecutionLeaves[Env, ExecutionError](
           GraphCompile.stage,
@@ -90,6 +91,7 @@ private[histos] object TestExecutionFixtures:
           ZLayer.succeed(resolution),
           ZLayer.succeed(tools),
           ZLayer.succeed(provider),
+          ZLayer.succeed(workers),
           ZLayer.succeed(ContentStore.in(store)),
           ZLayer.succeed(ActionCache.miss),
           RemoteCache.off,

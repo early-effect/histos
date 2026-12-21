@@ -92,7 +92,9 @@ push run on that branch whose commit is an ancestor of `HEAD`. Without a usable 
 default. A member the diff did not select is reported as skipped.
 
 `histos publish snapshots` publishes that same coordinate to the snapshot repository.
-`histos publish release` publishes the ship number. It runs only when
+`histos publish github` publishes that coordinate to GitHub Packages. The build's
+`github` layer is the stock. `GITHUB_ACTOR`, `GITHUB_TOKEN`, and `GITHUB_REPOSITORY`
+are required. `histos publish release` publishes the ship number. It runs only when
 `HISTOS_SESSION=release`, which is how a person and a CI job agree that this invocation
 is a release and not an accident. Both compare every published JVM member and every
 declared Scala version before any upload. `--base` does not narrow them.

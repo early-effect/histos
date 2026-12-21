@@ -69,6 +69,7 @@ object CommandName:
     trusted("workflow"),
     trusted("verify"),
     trusted("fmt"),
+    trusted("scalafix"),
     trusted("launcher"),
     trusted("reload"),
     trusted("reboot"),

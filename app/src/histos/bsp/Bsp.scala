@@ -859,7 +859,7 @@ object Bsp:
           editorClasspath(id.module, id.version, id.platform, ClasspathScope.Compile).map: paths =>
             Rpc.ScalacOptionsItem(
               Rpc.TargetId(uri),
-              id.module.flags.argv ++ SemanticDb.argv(repo, id.version),
+              id.module.flags.argv(Some(id.version)) ++ editorSemantic(id.module, repo, id.version),
               paths.map(fileUri),
               fileUri(
                 GraphCompile.classesDir(
@@ -874,7 +874,7 @@ object Bsp:
           editorClasspath(id.module, id.version, id.platform, ClasspathScope.Test).map: paths =>
             Rpc.ScalacOptionsItem(
               Rpc.TargetId(uri),
-              id.module.flags.argv ++ SemanticDb.argv(repo, id.version),
+              id.module.flags.argv(Some(id.version)) ++ editorSemantic(id.module, repo, id.version),
               paths.map(fileUri),
               fileUri(
                 TestCompile.testClasses(
@@ -1941,6 +1941,11 @@ object Bsp:
       case Some(ScalaSeries.Scala3)        => "3"
       case Some(ScalaSeries.Scala2(minor)) => s"2.$minor"
       case None                            => version.value
+
+  private def editorSemantic(module: histos.Module, repo: Path, version: ScalaVersion): List[String] =
+    module.semanticdb match
+      case histos.SemanticDbMode.On  => SemanticDb.argv(repo, version)
+      case histos.SemanticDbMode.Off => Nil
 
   private def platformCode(platform: Platform): Int =
     platform match

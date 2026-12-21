@@ -29,6 +29,9 @@ trait LocalPublish extends Publishing
 /** The engine's Sonatype stock. `Sona.layer` closes the release branch over a mode. */
 trait SonaPublish extends Publishing
 
+/** The engine's GitHub Packages stock. */
+trait GithubPublish extends Publishing
+
 /** One ship. `stage` is the unsigned Maven directory. `checkout` is the project. A release writes `.histos/deployments`
   * there.
   */
@@ -189,3 +192,17 @@ object Sona:
       def secretNames: List[String] = secrets
       def followUp: FollowUp        = FollowUp.Finished
 end Sona
+
+object Github:
+  val secrets: List[String] = List("GITHUB_ACTOR", "GITHUB_TOKEN", "GITHUB_REPOSITORY")
+
+  val layer: ZLayer[GithubPublish, Nothing, Publishing] =
+    ZLayer.service[GithubPublish]
+
+  val idle: GithubPublish =
+    new GithubPublish:
+      def publish(request: PublishRequest): IO[PublishFault, PublishReceipt] =
+        ZIO.fail(PublishFault.Version(request.revision))
+      def secretNames: List[String] = secrets
+      def followUp: FollowUp        = FollowUp.Finished
+end Github

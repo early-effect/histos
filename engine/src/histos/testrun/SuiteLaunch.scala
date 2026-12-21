@@ -20,7 +20,7 @@ import zio.{IO, ZIO}
 import zio.stream.ZStream
 
 private[testrun] object SuiteLaunch:
-  private type Env = ModuleTest.RunEnv & ProviderInstall
+  private type Env = ModuleTest.RunEnv & ProviderInstall & TestWorkers
   private final case class Target(module: Module, main: StageProduct, tests: StageProduct):
     def cell: Cell = tests.stage.cell
 
@@ -34,14 +34,14 @@ private[testrun] object SuiteLaunch:
 
   private enum Launch:
     case Jvm(request: ChildRequest)
-    case Provider(classes: Path, request: Path => ChildRequest)
+    case Provider(classes: Path, request: Path => ChildRequest, note: Path => ProviderNote)
     case Command(binary: Path, work: Path, environment: Map[String, String])
 
   /** Discovery is restricted to requested Test outputs. Runtime dependencies are never discovery roots. */
   def run(asked: TestRun, group: TestExecutionGroup, completed: ExecutionProducts): ZIO[
     Env,
     ModuleTestError | ExecutionError,
-    ZStream[Any, ModuleTestError, TestFeed],
+    ZStream[TestWorkers, ModuleTestError, TestFeed],
   ] =
     val ownerCell = group match
       case TestExecutionGroup.Direct(cell)              => cell
@@ -56,26 +56,27 @@ private[testrun] object SuiteLaunch:
           tests    <- ZIO.fromEither(completed.require(histos.CompilationStage(cell, SourceSet.Test)))
         yield Target(selected, main, tests)
       paths = (targets.flatMap(_.tests.classpath) ++ ownerMain.classpath).distinct
-      identities <- NativeLink.inputDigests(paths).mapError(error => nativeFailure(ownerCell, error))
-      context    <- ZIO.service[LockedTools]
-      tools      <- ZIO
-        .foreach(targets)(target =>
-          context.compilation(target.module, target.cell.version, target.cell.platform, asked.runtimes.native)
-        )
-        .mapError(ModuleTestError.Lock(_))
-      cover = SuiteStamp.Cover(
-        (identities ++ tools.flatten.map(_.fingerprint)).map(_.value),
-        Nil,
-        Runtimes.identityToken(asked.jdk.identity),
-        asked.filter.argv ++ targets.flatMap(target =>
-          target.module.flags.argv ++ target.module.jvmOptions.arguments ++
-            target.module.provider.toList.flatMap(_.properties.map(_.argument))
-        ) ++
-          List(s"owner:${owner.name.value}", s"stack:${owner.threadStack.value}") ++ owner.libraries.toList
-            .map(_.token)
-            .sorted,
-        targets.map(target => s"${target.cell.module.value}:${target.cell.version.value}:${target.tests.api.value}"),
-      )
+      context <- ZIO.service[LockedTools]
+      stored  <- ZIO.foreach(targets)(target => suiteCover(asked, completed, target, context).either)
+      extras = asked.filter.argv ++ targets.flatMap(target =>
+        target.module.jvmOptions.arguments ++
+          target.module.provider.toList.flatMap(_.properties.map(_.argument))
+      ) ++
+        List(s"owner:${owner.name.value}", s"stack:${owner.threadStack.value}") ++ owner.libraries.toList
+          .map(_.token)
+          .sorted
+      cover <- stored.partitionMap(identity) match
+        case (Nil, found) =>
+          ZIO.succeed(
+            SuiteStamp.Cover(
+              found.flatMap(_.jars).distinct,
+              found.flatMap(_.upstream).distinct,
+              Runtimes.identityToken(asked.jdk.identity),
+              extras ++ found.flatMap(_.flags).distinct,
+              found.flatMap(_.apis).distinct,
+            )
+          )
+        case _ => physicalCover(asked, owner, ownerCell, targets, paths, context, extras)
       suites <- ZIO
         .foreach(targets)(target =>
           discover(asked, target).flatMap: discovered =>
@@ -141,6 +142,71 @@ private[testrun] object SuiteLaunch:
       noTests = ZStream.fromIterable(empty.map(target => done(target.cell, TestStatus.NoTests)))
     yield shown ++ launched ++ noTests
 
+  private def physicalCover(
+      asked: TestRun,
+      owner: Module,
+      ownerCell: Cell,
+      targets: List[Target],
+      paths: List[Path],
+      context: LockedTools,
+      extras: List[String],
+  ): ZIO[Any, ModuleTestError, SuiteStamp.Cover] =
+    for
+      identities <- NativeLink.inputDigests(paths).mapError(error => nativeFailure(ownerCell, error))
+      tools      <- ZIO
+        .foreach(targets)(target =>
+          context.compilation(target.module, target.cell.version, target.cell.platform, asked.runtimes.native)
+        )
+        .mapError(ModuleTestError.Lock(_))
+    yield SuiteStamp.Cover(
+      (identities ++ tools.flatten.map(_.fingerprint)).map(_.value),
+      Nil,
+      Runtimes.identityToken(asked.jdk.identity),
+      extras ++ targets.flatMap(_.module.flags.argv),
+      targets.map(target => s"${target.cell.module.value}:${target.cell.version.value}:${target.tests.api.value}"),
+    )
+
+  private def suiteCover(
+      asked: TestRun,
+      completed: ExecutionProducts,
+      target: Target,
+      tools: LockedTools,
+  ): ZIO[LockedTools, ModuleTestError, SuiteStamp.Cover] =
+    val modules = asked.graph.projects.collect { case module: Module => module }
+    val chain   = Module.chain(target.module, modules, target.cell.platform)
+    val done    = completed.stages.collect {
+      case (stage, product) if stage.scope == SourceSet.Main =>
+        (stage.cell.module, stage.cell.version, stage.cell.platform) -> product.classes
+    }
+    for
+      upstream <- histos.zinc.UpstreamCells
+        .read(target.module, chain, target.cell.version, target.cell.platform, done)
+        .provideEnvironment(zio.ZEnvironment(tools))
+        .mapError(ModuleTestError.Compile(_))
+      node <- target.cell.platform match
+        case Platform.Js =>
+          asked.runtimes.nodeRuntime
+            .map(runtime => Some(runtime.identity))
+            .mapError(ModuleTestError.NoNode(target.cell.module, target.cell.version, _))
+        case Platform.Jvm | Platform.Native => ZIO.none
+      ask = SuiteAsk(
+        target.module,
+        upstream,
+        target.cell.version,
+        target.cell.platform,
+        tools.lock,
+        tools.repositories,
+        tools.catalog,
+        asked.runtimes.native,
+        asked.jdk.identity,
+        node,
+      )
+      cover <- ZIO.fromEither(SuiteCover.stored(ask)).mapError {
+        case CoverGap.Locked(error) => ModuleTestError.Lock(error)
+        case gap                    => ModuleTestError.LockRead(asked.repo.resolve(gap.message))
+      }
+    yield cover
+
   private def module(asked: TestRun, cell: Cell): IO[ModuleTestError, Module] =
     ZIO
       .fromOption(asked.graph.projects.collectFirst { case module: Module if module.name == cell.module => module })
@@ -186,7 +252,7 @@ private[testrun] object SuiteLaunch:
   ): ZIO[
     Env,
     ModuleTestError,
-    ZStream[Any, ModuleTestError, TestFeed],
+    ZStream[TestWorkers, ModuleTestError, TestFeed],
   ] = suites match
     case Nil        => ZIO.succeed(ZStream.empty)
     case first :: _ =>
@@ -230,8 +296,8 @@ private[testrun] object SuiteLaunch:
                 runner <- ZIO.serviceWithZIO[ProviderInstall](
                   _.classes(asked.repo, cell.module, cell.version, asked.jdk, paths, permitted)
                 )
-                scratch  <- TestCompile.fresh(work)
                 patterns <- exact(suites.map(_.name))
+                worker = TestCompile.workerWork(asked.repo, cell.module, cell.version, cell.platform)
               yield Launch.Provider(
                 target.tests.classes,
                 inventory =>
@@ -241,12 +307,13 @@ private[testrun] object SuiteLaunch:
                     asked.runtimes,
                     runner,
                     paths,
-                    ProviderRunner.Main,
-                    scratch,
-                    ProviderNote(provider.framework.value, inventory, patterns, asked.filter).environment,
+                    ProviderRunner.Worker,
+                    worker,
+                    Map.empty,
                     provider.properties,
                     owner.jvmOptions,
                   ),
+                inventory => ProviderNote(provider.framework.value, inventory, patterns, asked.filter),
               )
             case Platform.Js =>
               for
@@ -285,7 +352,7 @@ private[testrun] object SuiteLaunch:
       targets: List[Target],
       suites: List[Suite],
       resources: List[histos.ResourceName],
-  ): ZIO[Env, ModuleTestError, ZStream[Any, ModuleTestError, TestFeed]] =
+  ): ZIO[Env, ModuleTestError, ZStream[TestWorkers, ModuleTestError, TestFeed]] =
     suites match
       case Nil        => ZIO.succeed(ZStream.empty)
       case first :: _ =>
@@ -382,18 +449,20 @@ private[testrun] object SuiteLaunch:
       owner: Cell,
       suites: List[Suite],
       child: Launch,
-  ): ZStream[Any, ModuleTestError, TestFeed] =
+  ): ZStream[TestWorkers, ModuleTestError, TestFeed] =
     val cells                                                         = suites.map(_.target.cell).distinct
     def childError(error: histos.process.ChildError): ModuleTestError =
       ModuleTestError.Process(owner.module, owner.version, error)
     val process = child match
-      case Launch.Jvm(request)               => ChildProcess.events(request).mapError(childError)
-      case Launch.Provider(classes, request) =>
+      case Launch.Jvm(request)                     => ChildProcess.events(request).mapError(childError)
+      case Launch.Provider(classes, request, note) =>
         ZStream.unwrapScoped:
-          ProviderRunner
-            .inventory(classes)
-            .mapError(error => ModuleTestError.Stamp(StampError.Io(error)))
-            .map(inventory => ChildProcess.events(request(inventory)).mapError(childError))
+          for
+            inventory <- ProviderRunner
+              .inventory(classes)
+              .mapError(error => ModuleTestError.Stamp(StampError.Io(error)))
+            workers <- ZIO.service[TestWorkers]
+          yield workers.run(request(inventory), note(inventory)).mapError(childError)
       case Launch.Command(binary, work, environment) =>
         ChildProcess.command(List(binary.toString), work, environment).mapError(childError)
     val events = process

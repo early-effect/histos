@@ -5,7 +5,7 @@ import histos.workspace.{IoFailure, IoFault, Workspace}
 import histos.plugin.{LinkStrategy, PluginCoordinate, PluginLoadError}
 import histos.{Aggregate, Dep, DepKind, LibraryRevision, Module, Platform, ProjectGraph, ProjectName, ScalaVersion}
 
-import java.nio.file.{AtomicMoveNotSupportedException, Files, Path, StandardCopyOption}
+import java.nio.file.Path
 
 import zio.{IO, ULayer, ZIO, ZLayer}
 
@@ -155,13 +155,14 @@ object Resolve:
           )
       )
       path = lockPath(repo)
-      prior <- read(path).catchSome { case ResolveError.NoLock(_) =>
+      expected <- revision(path)
+      prior    <- read(path).catchSome { case ResolveError.NoLock(_) =>
         ZIO.succeed(DependencyLock(Nil))
       }
       kept = plugins match
         case PluginUpdate.Keep           => prior.plugins
         case PluginUpdate.Replace(cells) => cells
-      _ <- write(path, DependencyLock(solved, kept, tools))
+      _ <- commit(path, expected, DependencyLock(solved, kept, tools))
     yield path.toString
 
   /** Solve this graph and write `.histos/resolution`. A solved build has no lock. Deps commands call this when the
@@ -187,7 +188,9 @@ object Resolve:
             ZIO.fromEither(LockedTools.validate(request, cell)).as(cell)
           )
       )
-      _ <- write(ResolutionService.reportPath(repo), DependencyLock(solved, Nil, tools))
+      path = ResolutionService.reportPath(repo)
+      expected <- revision(path)
+      _        <- commit(path, expected, DependencyLock(solved, Nil, tools))
     yield ()
 
   private[resolve] def lockTool(request: ToolRequest, classpath: Classpath): LockedTool =
@@ -685,29 +688,18 @@ object Resolve:
     LibraryRevision.isRange(dependency.revision.value)
 
   private[resolve] def write(path: Path, lock: DependencyLock): IO[ResolveError, Unit] =
-    Option(path.getParent) match
-      case None         => ZIO.fail(ResolveError.Io(IoFailure(path, IoFault.Write)))
-      case Some(parent) =>
-        ZIO
-          .attemptBlocking(replace(parent, path, DependencyLock.render(lock)))
-          .mapError(_ => ResolveError.Io(IoFailure(path, IoFault.Write)))
+    GuardedCommit.replace(path, DependencyLock.render(lock)).mapError(guarded(path, _))
 
-  private def replace(parent: Path, path: Path, text: String): Unit =
-    Files.createDirectories(parent)
-    val name =
-      Option(path.getFileName).map(_.toString).getOrElse("dependencies.lock")
-    val temp = Files.createTempFile(parent, s".$name.", ".tmp")
-    try
-      Files.writeString(temp, text)
-      try
-        Files.move(
-          temp,
-          path,
-          StandardCopyOption.ATOMIC_MOVE,
-          StandardCopyOption.REPLACE_EXISTING,
-        )
-      catch
-        case _: AtomicMoveNotSupportedException =>
-          Files.move(temp, path, StandardCopyOption.REPLACE_EXISTING)
-    finally Files.deleteIfExists(temp)
+  private[resolve] def revision(path: Path): IO[ResolveError, Option[String]] =
+    GuardedCommit.revision(path).mapError(guarded(path, _))
+
+  private[resolve] def commit(path: Path, expected: Option[String], lock: DependencyLock): IO[ResolveError, Unit] =
+    GuardedCommit.commit(path, expected, DependencyLock.render(lock)).mapError(guarded(path, _))
+
+  private def guarded(path: Path, fault: GuardedFault): ResolveError =
+    fault match
+      case GuardedFault.Stale             => ResolveError.Stale(path)
+      case GuardedFault.AtomicUnavailable => ResolveError.Atomic(path)
+      case GuardedFault.Unreadable        => ResolveError.Io(IoFailure(path, IoFault.Read))
+      case GuardedFault.Unwritable        => ResolveError.Io(IoFailure(path, IoFault.Write))
 end Resolve
