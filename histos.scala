@@ -9,7 +9,7 @@ object build extends HistosBuild:
   def graph =
     val scala3        = scala"3.10.1"
     val nativeNightly = NativeVersion("0.5.13-20261122-fa4437d-SNAPSHOT")
-    val zio           = dep"dev.zio::zio:2.1.27"
+    val zio           = dep"dev.zio::zio:2.1.28"
     val zioTest       = zio.module("zio-test")
     val zioTestSbt    = zio.module("zio-test-sbt")
     val suite         = module("suite", Jvm, Native)(scala3)
@@ -36,7 +36,7 @@ object build extends HistosBuild:
       .libraryDependencies(zio, zioJson)
       .testDependencies(zioTest, zioTestSbt)
       .testDependsOn(suite)
-    val heddle    = dep"rocks.earlyeffect::heddle:0.15.2"
+    val heddle    = dep"rocks.earlyeffect::heddle:0.16.0"
     val heddleMcp = heddle.module("heddle-mcp")
     val central   = module("central", Jvm)(scala3)
       .dependsOn(api, wire)
@@ -50,9 +50,9 @@ object build extends HistosBuild:
     val grpc            = dep"io.grpc:grpc-api:1.86.0"
     val grpcNetty       = grpc.module("grpc-netty-shaded")
     val grpcStub        = grpc.module("grpc-stub")
-    val jacksonCore     = dep"com.fasterxml.jackson.core:jackson-core:2.23.0"
+    val jacksonCore     = dep"com.fasterxml.jackson.core:jackson-core:2.23.1"
     val jacksonDatabind = jacksonCore.module("jackson-databind")
-    val jackson3        = dep"tools.jackson.core:jackson-core:3.3.0"
+    val jackson3        = dep"tools.jackson.core:jackson-core:3.3.1"
     val jackson3Bind    = jackson3.module("jackson-databind")
     val splice          = module("splice", Jvm)(scala3)
       .dependsOn(wire)
@@ -84,7 +84,7 @@ object build extends HistosBuild:
         dep"org.scala-js::scalajs-sbt-test-adapter:1.23.0",
         dep"org.scala-js::scalajs-env-nodejs:1.7.0",
         dep"rocks.earlyeffect::chekhov-jsenv:0.1.3",
-        dep"org.scala-sbt::zinc:2.1.1",
+        dep"org.scala-sbt::zinc:2.1.2",
         dep"org.scala-sbt::sbinary:0.6.0",
         dep"org.scala-lang.modules::scala-parser-combinators:2.5.0",
         dep"io.get-coursier::coursier:2.1.27",
@@ -97,10 +97,10 @@ object build extends HistosBuild:
         dep"com.fasterxml.jackson.core:jackson-annotations:2.23",
         jacksonCore,
         jacksonDatabind,
-        dep"com.fasterxml.jackson.datatype:jackson-datatype-jsr310:2.23.0",
+        dep"com.fasterxml.jackson.datatype:jackson-datatype-jsr310:2.23.1",
         jackson3,
         jackson3Bind,
-        dep"tools.jackson.dataformat:jackson-dataformat-yaml:3.3.0",
+        dep"tools.jackson.dataformat:jackson-dataformat-yaml:3.3.1",
         dep"org.jsoup:jsoup:1.24.1",
         dep"com.google.guava:guava:33.8.0-jre",
         dep"com.typesafe::mima-core:1.2.1",
