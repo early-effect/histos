@@ -34,15 +34,12 @@ object SelectionCiSpec extends HistosSpec:
         given CiBranch      = CiBranch("main")
         Workflow.render(build, NpmLock.Absent)
       lines = body.linesIterator.map(_.trim).toList
-      rawStep <- ZIO
+      step <- ZIO
         .fromOption(lines.collectFirst {
-          case line if line.startsWith("- run: ") && line.contains("needs.affected.outputs.modules") =>
-            line.stripPrefix("- run: ")
+          case line if line.contains("needs.affected.outputs.modules") && line.endsWith(" &") =>
+            line.stripSuffix(" &")
         })
         .orElseFail(CliParseError.Pattern("rendered workflow has no complete test step"))
-      step <- ZIO.fromEither(
-        rawStep.fromJson[String].left.map(_ => CliParseError.Pattern("test step is not quoted text"))
-      )
       rawRows = lines.collect { case line if line.startsWith("command: ") => line.stripPrefix("command: ") }
       rows <- ZIO.foreach(rawRows)(raw =>
         ZIO.fromEither(raw.fromJson[String].left.map(_ => CliParseError.Pattern("row is not quoted text")))
