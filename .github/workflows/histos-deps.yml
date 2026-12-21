@@ -35,13 +35,33 @@ jobs:
           fetch-tags: "true"
           persist-credentials: false
       - run: git remote set-head origin --auto
-      - uses: early-effect/histos/.github/actions/setup@ca3efaca147ea122011c99646f477f5a234403f8 # ca3efaca147ea122011c99646f477f5a234403f8
-      - run: ./histos deps update --yes
-      - run: ./histos resolve --update
-      - run: ./histos workflow --update
-      - run: ./histos deps audit --report
+      - uses: early-effect/histos/.github/actions/setup@96ea01710417be82e7a519f10b53ebe35d65ca9a # 96ea01710417be82e7a519f10b53ebe35d65ca9a
+      - run: |
+          ./histos deps update --yes &
+          pid=$!
+          trap 'kill -TERM $pid >/dev/null 2>&1 || true; ./histos stop >/dev/null 2>&1 || true' INT TERM
+          wait $pid
+      - run: |
+          ./histos resolve --update &
+          pid=$!
+          trap 'kill -TERM $pid >/dev/null 2>&1 || true; ./histos stop >/dev/null 2>&1 || true' INT TERM
+          wait $pid
+      - run: |
+          ./histos workflow --update &
+          pid=$!
+          trap 'kill -TERM $pid >/dev/null 2>&1 || true; ./histos stop >/dev/null 2>&1 || true' INT TERM
+          wait $pid
+      - run: |
+          ./histos deps audit --report &
+          pid=$!
+          trap 'kill -TERM $pid >/dev/null 2>&1 || true; ./histos stop >/dev/null 2>&1 || true' INT TERM
+          wait $pid
       - if: inputs.dry-run != true
-        run: ./histos deps pr
+        run: |
+          ./histos deps pr &
+          pid=$!
+          trap 'kill -TERM $pid >/dev/null 2>&1 || true; ./histos stop >/dev/null 2>&1 || true' INT TERM
+          wait $pid
         env:
           GH_TOKEN: ${{ steps.app.outputs.token }}
           HISTOS_DRY_RUN: ${{ inputs.dry-run }}

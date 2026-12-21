@@ -55,7 +55,7 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           ref: ${{ github.event.workflow_run.head_sha || github.sha }}
-      - uses: early-effect/histos/.github/actions/setup@ca3efaca147ea122011c99646f477f5a234403f8 # ca3efaca147ea122011c99646f477f5a234403f8
+      - uses: early-effect/histos/.github/actions/setup@96ea01710417be82e7a519f10b53ebe35d65ca9a # 96ea01710417be82e7a519f10b53ebe35d65ca9a
       - id: authorized
         env:
           GH_TOKEN: ${{ github.token }}
@@ -79,7 +79,11 @@ jobs:
             if [ -n "$pr" ]; then publish=true; session=pr; fi
           fi
           printf 'publish=%s\nsession=%s\npr=%s\n' "$publish" "$session" "$pr" >> "$GITHUB_OUTPUT"
-      - run: "./histos publish snapshots"
+      - run: |
+          ./histos publish snapshots &
+          pid=$!
+          trap 'kill -TERM $pid >/dev/null 2>&1 || true; ./histos stop >/dev/null 2>&1 || true' INT TERM
+          wait $pid
         if: steps.authorized.outputs.publish == 'true'
         env:
           HISTOS_SESSION: ${{ steps.authorized.outputs.session }}
