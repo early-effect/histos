@@ -8,7 +8,7 @@ import java.nio.file.Files
 import zio.{Scope, ZIO}
 
 final case class BuildInfoPlugin() extends HistosPlugin:
-  val id: PluginId = PluginId("bench.buildinfo")
+  val id: PluginId             = PluginId("bench.buildinfo")
   def contribute: Contribution =
     Contribution(
       List(
@@ -38,4 +38,3 @@ final case class BuildInfoPlugin() extends HistosPlugin:
           }
           .mapError(_ => PluginRunError.Failed(PluginDetail("could not write BuildInfo.scala")))
           .as(PluginOutput("buildinfo", Nil, List(WrittenDirectory(OutputName("generated"), RepoPath("generated")))))
-end BuildInfoPlugin

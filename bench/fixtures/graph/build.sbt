@@ -37,7 +37,7 @@ lazy val web = project
   .enablePlugins(ScalaJSPlugin)
   .dependsOn(core.js(scala3))
   .settings(
-    name := "web",
+    name                            := "web",
     scalaJSUseMainModuleInitializer := true,
     MyVersions.webTest,
     testFrameworks += new TestFramework("zio.test.sbt.ZTestFramework"),
@@ -49,8 +49,8 @@ lazy val idle = project
 
 lazy val root = project
   .in(file("."))
-  .aggregate((core.projectRefs ++ Seq[ProjectReference](service, app, web, idle))*)
+  .aggregate((core.projectRefs ++ Seq[ProjectReference](service, app, web, idle)) *)
   .settings(
-    name := "graph",
+    name          := "graph",
     sourcesInBase := false,
   )

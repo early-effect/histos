@@ -7,7 +7,7 @@ import java.nio.file.Files
 import zio.{Scope, ZIO}
 
 final case class DeployPlugin() extends HistosPlugin:
-  val id: PluginId = PluginId("bench.deploy")
+  val id: PluginId             = PluginId("bench.deploy")
   def contribute: Contribution =
     Contribution(
       List(
@@ -34,4 +34,3 @@ final case class DeployPlugin() extends HistosPlugin:
           }
           .mapError(_ => PluginRunError.Failed(PluginDetail("could not write the deploy stamp")))
           .as(PluginOutput("deployed", List(WrittenFile(OutputName("stamp"), RepoPath("target/deploy/stamp")))))
-end DeployPlugin

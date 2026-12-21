@@ -5,7 +5,7 @@ import histos.plugin.*
 import zio.{Scope, ZIO}
 
 final case class DockerPlugin() extends HistosPlugin:
-  val id: PluginId = PluginId("bench.docker")
+  val id: PluginId             = PluginId("bench.docker")
   def contribute: Contribution =
     Contribution(
       List(
@@ -27,4 +27,3 @@ final case class DockerPlugin() extends HistosPlugin:
       .flatMap: code =>
         if code == 0 then ZIO.succeed(PluginOutput("docker", Nil))
         else ZIO.fail(PluginRunError.Failed(PluginDetail("docker version failed")))
-end DockerPlugin

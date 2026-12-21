@@ -35,7 +35,7 @@ lazy val web = project
   .enablePlugins(ScalaJSPlugin)
   .dependsOn(coreJs)
   .settings(
-    name := "web",
+    name                            := "web",
     scalaJSUseMainModuleInitializer := true,
     libraryDependencies ++= Seq(
       "io.github.cquiroz" % "scala-java-time_sjs1_3" % "2.7.0"  % Test,
@@ -53,6 +53,6 @@ lazy val root = project
   .in(file("."))
   .aggregate(core, coreJs, service, app, web, idle)
   .settings(
-    name := "graph",
+    name          := "graph",
     sourcesInBase := false,
   )

@@ -8,7 +8,7 @@ publishArtifact := false
 lazy val echo = project
   .in(file("echo"))
   .settings(
-    name := "echo",
+    name                             := "echo",
     libraryDependencies += "dev.zio" %% "zio" % "2.1.27",
   )
 
@@ -20,6 +20,6 @@ lazy val root = project
   .in(file("."))
   .aggregate(echo, app)
   .settings(
-    name := "plugin-lab",
+    name          := "plugin-lab",
     sourcesInBase := false,
   )

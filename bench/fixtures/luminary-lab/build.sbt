@@ -5,15 +5,15 @@ ThisBuild / scalaVersion := "3.10.1"
 lazy val lab = project
   .in(file("lab"))
   .settings(
-    name := "lab",
+    name                             := "lab",
     libraryDependencies += "dev.zio" %% "zio" % "2.1.27",
-    excludeFilter := "*Plugin.scala",
+    excludeFilter                    := "*Plugin.scala",
   )
 
 lazy val core = project
   .in(file("core"))
   .settings(
-    name := "core",
+    name               := "core",
     crossScalaVersions := Seq("2.13.18", "3.10.1"),
     scalacOptions ++= {
       if (scalaVersion.value.startsWith("2.13")) Seq("-Xsource:3") else Nil
@@ -36,6 +36,6 @@ lazy val root = project
   .in(file("."))
   .aggregate(lab, core, app)
   .settings(
-    name := "luminary-lab",
+    name          := "luminary-lab",
     sourcesInBase := false,
   )

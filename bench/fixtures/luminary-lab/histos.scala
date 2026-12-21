@@ -5,12 +5,12 @@ import zio.*
 
 object build extends HistosBuild:
   def graph =
-    val scala2  = scala"2.13.18"
-    val scala3  = scala"3.10.1"
-    val zio     = dep"dev.zio::zio:2.1.27"
-    val lab     = module("lab", Jvm)(scala3).libraryDependencies(zio).pluginLibrary
-    val core    = module("core", Jvm)(scala2, scala3).scalac(ScalacFlag.Xsource3)
-    val app     = module("app", Jvm)(scala3).dependsOn(core)
+    val scala2 = scala"2.13.18"
+    val scala3 = scala"3.10.1"
+    val zio    = dep"dev.zio::zio:2.1.27"
+    val lab    = module("lab", Jvm)(scala3).libraryDependencies(zio).pluginLibrary
+    val core   = module("core", Jvm)(scala2, scala3).scalac(ScalacFlag.Xsource3)
+    val app    = module("app", Jvm)(scala3).dependsOn(core)
     Projects
       .organization(organization"rocks.earlyeffect")
       .scalafix(

@@ -6,4 +6,3 @@ object plugins extends HistosPlugins:
     .libraryDependencies(dep"dev.zio::zio:2.1.27")
     .pluginLibrary
   def sources = PluginCatalog(PluginSources.module(gen))
-end plugins

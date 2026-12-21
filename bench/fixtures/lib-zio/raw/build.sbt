@@ -18,6 +18,6 @@ lazy val root = project
   .in(file("."))
   .aggregate(lib)
   .settings(
-    name := "lib-zio",
+    name          := "lib-zio",
     sourcesInBase := false,
   )

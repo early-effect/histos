@@ -8,7 +8,7 @@ import java.nio.file.Files
 import zio.{Scope, ZIO}
 
 final case class GenPlugin() extends HistosPlugin:
-  val id: PluginId = PluginId("bench.gen")
+  val id: PluginId             = PluginId("bench.gen")
   def contribute: Contribution =
     Contribution(
       List(
@@ -31,8 +31,10 @@ final case class GenPlugin() extends HistosPlugin:
         ZIO
           .attemptBlocking {
             Files.createDirectories(path)
-            Files.writeString(path.resolve("Generated.scala"), "package bench\n\nobject Generated:\n  def value: Int = 1\n")
+            Files.writeString(
+              path.resolve("Generated.scala"),
+              "package bench\n\nobject Generated:\n  def value: Int = 1\n",
+            )
           }
           .mapError(_ => PluginRunError.Failed(PluginDetail("could not write Generated.scala")))
           .as(PluginOutput("generated", Nil, List(WrittenDirectory(OutputName("generated"), RepoPath("generated")))))
-end GenPlugin
