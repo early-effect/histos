@@ -17,7 +17,7 @@ object ActionPins:
   val cacheRestore: BuiltIn =
     built("actions/cache/restore", "55cc8345863c7cc4c66a329aec7e433d2d1c52a9", "v6.1.0")
   val appToken: BuiltIn =
-    built("actions/create-github-app-token", "f418cff399f7aef4c2f0ad47e25ca7a6abbdd6fc", "v3.4.0")
+    built("actions/create-github-app-token", "acaece7d8da19e4b5d04e168913c70a76932682e", "v3.5.0")
   val uploadArtifact: BuiltIn =
     built("actions/upload-artifact", "cf430e030ddbb5b0abf93d22962f4752f3646cd9", "v7.0.2")
   val setupJava: BuiltIn =
@@ -29,7 +29,7 @@ object ActionPins:
   val deployPages: BuiltIn =
     built("actions/deploy-pages", "368f82528645a54fb793d4d04e342629a3f51346", "v5.0.1")
   val uploadPages: BuiltIn =
-    built("actions/upload-pages-artifact", "fc324d3547104276b827a68afc52ff2a11cc49c9", "v5.0.0")
+    built("actions/upload-pages-artifact", "184611a949513b20f61dfa428290541c8711cfdf", "v5.0.1")
 
   val all: List[BuiltIn] =
     List(
