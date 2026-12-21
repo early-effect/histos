@@ -422,6 +422,24 @@ object VerifyJobSpec extends HistosSpec:
         },
       )
     },
+    test("verify-client runs after verify") {
+      val launcher = module("launcher", Jvm)(ScalaVersion("3.10.1")).assembly(histos.MainClass("tool.Main"))
+      val client   = module("client", histos.Native)(ScalaVersion("3.10.1"))
+        .clang(histos.ClangMajor(21))
+        .main(histos.MainClass("tool.Client"))
+      val catalog = ships(Ship("tool").next(0, 1, 0)(launcher, client).toolchain(launcher = launcher, client = client))
+      val suite   = VerifyTask.InProcess(JobName("test"), VerifyRun.Tests(TestSelection()))
+      val graph   =
+        Projects.runnerTools(llvm).verify(suite).projectTasksIn(TaskProjection.Together)(catalog, launcher, client)
+      assertTrue(render(graph, NpmLock.Absent).exists { body =>
+        val jar    = slice(body, "verify")
+        val linked = slice(body, "verify-client")
+        jar.contains("needs: [merge-tree]") &&
+        linked.contains("needs: [verify, merge-tree]") &&
+        linked.contains("needs.verify.result == 'success'") &&
+        linked.contains("./histos verify &")
+      })
+    },
     test("a focused test or a suite that is followed by another task keeps the stock jobs") {
       import histos.*
       val selection = TestSelection(platforms = PlatformSelection.only(Jvm))

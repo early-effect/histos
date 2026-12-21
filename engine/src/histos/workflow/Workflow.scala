@@ -1783,7 +1783,8 @@ object Workflow:
           case VerifyClean.Products => histosRun("./histos clean")
           case VerifyClean.Full     => histosRun("./histos clean --full")
       else Nil
-    val needs  = if folded then Nil else "affected" :: (compileGate(graph) ++ job.needs.map(_.value)).distinct
+    val base   = if folded then Nil else "affected" :: (compileGate(graph) ++ job.needs.map(_.value)).distinct
+    val needs  = if client then (base :+ "verify").distinct else base
     val format = if folded && formatJobName(graph).isDefined then script(scalaCliCheck(graph)) else Nil
     val deps   = if folded then coursierStep(graph.resolution) else Nil
     val save   = if folded then foldedStoreSave else Nil

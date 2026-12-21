@@ -250,8 +250,8 @@ jobs:
       - if: always()
         run: ./histos stop
   verify-client:
-    needs: [merge-tree]
-    if: "(github.event_name == 'pull_request' || github.event_name == 'workflow_dispatch' || github.event_name == 'push') && !cancelled() && !(github.event_name == 'push' && github.ref == format('refs/heads/{0}', github.event.repository.default_branch) && needs.merge-tree.result == 'success' && needs.merge-tree.outputs.skip-verify == 'true')"
+    needs: [verify, merge-tree]
+    if: "(github.event_name == 'pull_request' || github.event_name == 'workflow_dispatch' || github.event_name == 'push') && !cancelled() && needs.verify.result == 'success' && !(github.event_name == 'push' && github.ref == format('refs/heads/{0}', github.event.repository.default_branch) && needs.merge-tree.result == 'success' && needs.merge-tree.outputs.skip-verify == 'true')"
     runs-on: ubuntu-26.04
     permissions:
       contents: read
