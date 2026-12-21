@@ -287,7 +287,8 @@ object JobYaml:
       pre.flatMap(action => actionStep(graph.ci, action)) ++
       (if store then Workflow.storeRestore else Nil) ++
       List(s"      - run: ${quote(runOf(plugin, task))}") ++
-      upload.toList.flatMap(uploadStep)
+      upload.toList.flatMap(uploadStep) ++
+      Workflow.stopDaemon
 
   private def pages(graph: ProjectGraph, name: JobName, gate: List[String], onCi: Boolean): List[String] =
     val needs = (List(name.value) ++ gate ++ Option.when(onCi)(Workflow.mergeTree)).distinct
@@ -350,7 +351,7 @@ object JobYaml:
       s"          path: ${quote(job.site.dir.value)}",
       "      - id: deployment",
       s"        uses: ${ActionPins.deployPages.line}",
-    )
+    ) ++ Workflow.stopDaemon
     lines.mkString("\n") + "\n"
 
   private def jobEnv(

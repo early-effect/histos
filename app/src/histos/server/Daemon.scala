@@ -122,6 +122,7 @@ object Record:
           StandardCopyOption.REPLACE_EXISTING,
           StandardCopyOption.ATOMIC_MOVE,
         )
+        Files.writeString(ServerPid.file(repo), ProcessHandle.current().pid().toString)
         ()
       }
       .mapError(_ => ServerError.Io(ServerIo.Save(dest)))
@@ -132,6 +133,7 @@ object Record:
     ZIO.attemptBlocking {
       Files.deleteIfExists(path)
       Files.deleteIfExists(path.resolveSibling("server.json.tmp"))
+      Files.deleteIfExists(ServerPid.file(repo))
       ()
     }.ignore
 
@@ -1496,5 +1498,6 @@ object Daemon:
 
   private def remove(repo: Path, socket: Path): UIO[Unit] =
     ZIO.attemptBlocking(Files.deleteIfExists(Record.file(repo))).ignore *>
+      ZIO.attemptBlocking(Files.deleteIfExists(ServerPid.file(repo))).ignore *>
       ZIO.attemptBlocking(Files.deleteIfExists(socket)).ignore
 end Daemon

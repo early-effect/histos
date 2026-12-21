@@ -367,7 +367,7 @@ object VerifyJobSpec extends HistosSpec:
         val affected = slice(body, "affected")
         val checks   = List("workflow", "supply-chain", "versions", "semver-check", "scaladoc")
         val commands = job.linesIterator.filter(_.contains("./histos ")).map(_.trim).toList
-        commands == List("- run: ./histos verify") &&
+        commands == List("- run: ./histos verify", "run: ./histos stop") &&
         checks.forall(slice(body, _).isEmpty) &&
         waitsForSuccess(job, "affected, compile") && job.contains("actions: read") &&
         job.contains("id: llvm") && job.linesIterator.count(_.contains("id: store")) == 1 &&
@@ -409,6 +409,7 @@ object VerifyJobSpec extends HistosSpec:
           val verify   = slice(body, "verify")
           val commands = verify.linesIterator.filter(_.trim.startsWith("- run: ./histos ")).map(_.trim).toList
           commands == List("- run: ./histos verify") &&
+          verify.contains("if: always()") && verify.contains("./histos stop") &&
           List("format", "affected", "compile", "test", "cache-seed").forall(slice(body, _).isEmpty) &&
           verify.contains("fmt --check") && verify.contains("id: llvm") && verify.contains("id: playwright") &&
           verify.contains("HISTOS_CACHE_MODE") && verify.contains("actions/cache/save@") &&

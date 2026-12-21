@@ -29,6 +29,7 @@ import histos.server.{
   ServerError,
   ServerFile,
   ServerHandoff,
+  ServerPid,
   ServerStamp,
   ServerWait,
   Successor,
@@ -43,7 +44,7 @@ import java.nio.file.{Files, Path, StandardOpenOption}
 import scala.jdk.CollectionConverters.*
 import scala.scalanative.libc.signal
 import scala.scalanative.libc.stdlib
-import scala.scalanative.posix.unistd
+import scala.scalanative.posix.{signal as posixSignal, unistd}
 import scala.scalanative.unsafe.{CInt, Ptr}
 import scala.scalanative.unsigned.*
 
@@ -55,7 +56,7 @@ import zio.{ExitCode, IO, Runtime, Scope, UIO, ZIO, ZIOAppArgs, ZIOAppDefault, Z
   * ZIO never installs its shutdown hook on Scala Native, and nothing there consults `gracefulShutdownTimeout`.
   * Returning from `run` calls `exit`, which can hang while the pool and the GC threads are still up. This process
   * flushes and calls `_exit` after a batch session, after the JVM child returns, and after a fatal error. SIGINT and
-  * SIGTERM do the same.
+  * SIGTERM do the same. SIGTERM also signals the daemon, because this process will not run a shutdown hook.
   */
 object Main extends ZIOAppDefault:
   private val interruptNote: Ptr[Byte] =
@@ -67,6 +68,7 @@ object Main extends ZIOAppDefault:
   @volatile private var pass            = false
   @volatile private var hits            = 0
   @volatile private var wakeWrite: CInt = -1
+  @volatile private var daemonPid: CInt = -1
 
   signal.signal(signal.SIGINT, onSignal(_))
   signal.signal(signal.SIGTERM, onSignal(_))
@@ -81,16 +83,29 @@ object Main extends ZIOAppDefault:
       Runtime.defaultReportFatal(thrown)
 
   /** `SIGTERM` always ends the process. The first `SIGINT` during a run is a frame. The second ends the process. While
-    * this process is waiting on the jar, `SIGINT` belongs to that jar.
+    * this process is waiting on the jar, `SIGINT` belongs to that jar. Ending this process also signals the daemon, so
+    * a cancelled CI step does not leave that JVM for the runner to reap.
     */
   private def onSignal(sig: CInt): Unit =
-    if sig == signal.SIGTERM then unistd._exit((128 + sig).toInt)
+    if sig == signal.SIGTERM then
+      retireDaemon()
+      unistd._exit((128 + sig).toInt)
     else if pass then ()
-    else if !armed || wakeWrite < 0 || interruptNote == null then unistd._exit((128 + sig).toInt)
+    else if !armed || wakeWrite < 0 || interruptNote == null then
+      retireDaemon()
+      unistd._exit((128 + sig).toInt)
     else
       hits += 1
-      if hits >= 2 then unistd._exit(130)
+      if hits >= 2 then
+        retireDaemon()
+        unistd._exit(130)
       else unistd.write(wakeWrite, interruptNote, 1.toCSize)
+
+  /** `kill` is async-signal-safe. The pid is recorded before this process talks to the daemon. */
+  private def retireDaemon(): Unit =
+    val pid = daemonPid
+    if pid > 1 then posixSignal.kill(pid, signal.SIGTERM)
+    daemonPid = -1
 
   /** The stdin relay calls these around a program run. A signal handler only writes the interrupt byte. */
   private[client] def arm(fd: CInt): Unit =
@@ -264,7 +279,7 @@ object Main extends ZIOAppDefault:
       .foldZIO(
         error => ZIO.succeed(leave(CliExit.Failed.code, Some(error.message))),
         repo =>
-          body(repo, appearance).foldZIO(
+          remember(repo) *> body(repo, appearance).foldZIO(
             error => ZIO.succeed(leave(CliExit.Failed.code, Some(error.message))),
             code => ZIO.succeed(leave(code, None)),
           ),
@@ -296,7 +311,7 @@ object Main extends ZIOAppDefault:
           }
 
   private def stop(repo: Path, appearance: Appearance): ZIO[Scope, ServerError, Int] =
-    listeningCall(repo, Call.Stop, appearance, None).map(_.getOrElse(0))
+    listeningCall(repo, Call.Stop, appearance, None).map(_.getOrElse(0)).ensuring(ZIO.succeed { daemonPid = -1 })
 
   /** `reload` fails when no server is listening. */
   private def reload(repo: Path, appearance: Appearance): ZIO[Scope, ServerError, Int] =
@@ -544,7 +559,9 @@ object Main extends ZIOAppDefault:
             }
           case None => startChild(repo, socket, log, before)
         },
-        lost = watching(log)(untilUp(socket) *> awaitWritten(repo, socket, before) *> agreed(repo, socket)),
+        lost = watching(log)(
+          untilUp(socket) *> awaitWritten(repo, socket, before) *> agreed(repo, socket) <* remember(repo)
+        ),
       )
     }
 
@@ -615,8 +632,22 @@ object Main extends ZIOAppDefault:
           session.close(); true,
       )
 
+  private def remember(repo: Path): UIO[Unit] =
+    ZIO.attemptBlocking(ServerPid.read(repo)).orElseSucceed(None).map {
+      case Some(pid) => daemonPid = pid
+      case None      => ()
+    }
+
+  private def notePid(process: Process): Unit =
+    val pid = process.pid()
+    if pid > 1 && pid <= Int.MaxValue then daemonPid = pid.toInt
+
   private def clear(repo: Path): UIO[Unit] =
-    ZIO.attemptBlocking(Files.deleteIfExists(ServerStamp.file(repo))).ignore
+    ZIO.attemptBlocking {
+      Files.deleteIfExists(ServerStamp.file(repo))
+      Files.deleteIfExists(ServerPid.file(repo))
+      daemonPid = -1
+    }.ignore
 
   private def readRecord(repo: Path): IO[ServerError, Option[ServerFile]] =
     val file = repo.resolve(".histos").resolve("server.json")
@@ -649,7 +680,7 @@ object Main extends ZIOAppDefault:
       .flatMap: before =>
         held(home, gate)(
           won = startChild(repo, socket, log, before),
-          lost = watching(log)(untilUp(socket) *> awaitWritten(repo, socket, before).as(socket)),
+          lost = watching(log)(untilUp(socket) *> awaitWritten(repo, socket, before).as(socket) <* remember(repo)),
         )
 
   private def held[R](home: Path, gate: Path)(
@@ -689,6 +720,7 @@ object Main extends ZIOAppDefault:
           1200,
         )
         _ <- awaitWritten(repo, socket, before)
+        _ <- remember(repo)
       yield socket
 
   /** Print `compiling <file>` lines appended while `wait` runs. */
@@ -725,6 +757,7 @@ object Main extends ZIOAppDefault:
                 .start()
             }
             .mapError(_ => missing)
+            .tap(process => ZIO.succeed(notePid(process)))
 
   private def logMark(log: Path): UIO[Long] =
     ZIO.attemptBlocking(if Files.isRegularFile(log) then Files.size(log) else 0L).orDie
