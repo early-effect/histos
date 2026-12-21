@@ -1,5 +1,7 @@
 package histos.bench
 
+import histos.workspace.{ManagedRoots, Workspace}
+
 import java.nio.charset.StandardCharsets
 import java.nio.file.{Files, Path, StandardCopyOption}
 import java.util.concurrent.TimeUnit
@@ -469,10 +471,7 @@ object Clock:
       .mapError(err => BenchError.Io(checkout, err.getClass.getName))
 
   private def deleteTree(dir: Path): Unit =
-    if Files.exists(dir) then
-      val walk = Files.walk(dir)
-      try walk.sorted(java.util.Comparator.reverseOrder()).forEach(path => Files.deleteIfExists(path))
-      finally walk.close()
+    if Files.exists(dir) then Workspace.deleteSync(dir)
 
   private def write(repo: Path, report: ClockReport): IO[BenchError, Unit] =
     val results = repo.resolve("bench").resolve("results")
@@ -579,7 +578,7 @@ object Toolchain:
       .attemptBlocking:
         if !Files.isDirectory(root) then None
         else
-          val walk = Files.walk(root)
+          val walk = ManagedRoots.walkDirectory(ManagedRoots.Origin.BuildProducts, root)
           try
             walk
               .iterator()

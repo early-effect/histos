@@ -1,6 +1,7 @@
 package histos.scaffold
 
 import histos.jdk.Sha256
+import histos.workspace.ManagedRoots
 import histos.ProjectName
 
 import java.nio.file.{Files, Path}
@@ -128,7 +129,7 @@ object Fresh:
       .attemptBlocking:
         if !Files.isDirectory(dir) then Nil
         else
-          val children = Files.list(dir)
+          val children = ManagedRoots.listDirectory(ManagedRoots.Origin.Scaffold, dir)
           try
             val names = children.iterator.asScala.toList.flatMap: child =>
               val name = child.getFileName.toString

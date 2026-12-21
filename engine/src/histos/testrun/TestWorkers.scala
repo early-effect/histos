@@ -1,6 +1,7 @@
 package histos.testrun
 
 import histos.process.{ChildError, ChildEvent, ChildProcess, ChildRequest, ProcessExit}
+import histos.workspace.ManagedRoots
 
 import java.nio.charset.StandardCharsets
 import java.nio.file.{Files, Path}
@@ -118,7 +119,7 @@ private[histos] object TestWorkers:
         s"${path}:${attrs.size}:${attrs.lastModifiedTime.toMillis}"
 
   private def directory(root: Path): String =
-    val walk = Files.walk(root)
+    val walk = ManagedRoots.walkDirectory(ManagedRoots.Origin.Classpath, root)
     try
       val lines = walk.iterator.asScala
         .filter(path => Files.isRegularFile(path))

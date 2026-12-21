@@ -1,5 +1,7 @@
 package histos.bench
 
+import histos.workspace.ManagedRoots
+
 import java.nio.file.{Files, Path, StandardCopyOption}
 
 import zio.{IO, ZIO}
@@ -9,7 +11,7 @@ object Copy:
     ZIO
       .attemptBlocking:
         Files.createDirectories(to)
-        val walk = Files.walk(from)
+        val walk = ManagedRoots.walkDirectory(ManagedRoots.Origin.Fixture, from)
         try
           walk.forEach: source =>
             val relative = from.relativize(source)

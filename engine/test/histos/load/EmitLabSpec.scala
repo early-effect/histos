@@ -74,7 +74,7 @@ object EmitLabSpec extends HistosSpec:
 
   private def copy(from: Path, to: Path): ZIO[Any, Nothing, Unit] =
     ZIO.attemptBlocking {
-      val walk = Files.walk(from)
+      val walk = ManagedRoots.walkDirectory(ManagedRoots.Origin.Fixture, from)
       try
         walk.iterator.asScala.foreach { source =>
           val relative = from.relativize(source)
