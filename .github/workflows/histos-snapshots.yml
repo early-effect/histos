@@ -55,7 +55,7 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           ref: ${{ github.event.workflow_run.head_sha || github.sha }}
-      - uses: early-effect/histos/.github/actions/setup@96ea01710417be82e7a519f10b53ebe35d65ca9a # 96ea01710417be82e7a519f10b53ebe35d65ca9a
+      - uses: early-effect/histos/.github/actions/setup@d3ce2991662ef415ded83b3e320d53be125b682d # d3ce2991662ef415ded83b3e320d53be125b682d
       - id: authorized
         env:
           GH_TOKEN: ${{ github.token }}
