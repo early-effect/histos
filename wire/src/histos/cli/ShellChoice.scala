@@ -1,7 +1,5 @@
 package histos.cli
 
-import scala.jdk.OptionConverters.*
-
 import zio.{IO, System, ZIO}
 
 /** The shell a completion script is written for. */
@@ -86,13 +84,9 @@ object ShellChoice:
     for
       recorded <- System.env("HISTOS_SHELL").orElseSucceed(None)
       shell    <- System.env("SHELL").orElseSucceed(None)
-      parent   <- ZIO.succeed(parentCommand)
+      parent   <- ZIO.succeed(ParentCommand.current)
       kind     <- ZIO.fromEither(decide(explicit, recorded, parent, shell))
     yield kind
-
-  private def parentCommand: Option[String] =
-    try ProcessHandle.current().parent().toScala.flatMap(_.info().command().toScala)
-    catch case _: Throwable => None
 
   private def named(raw: Option[String]): Option[String] =
     raw.map(_.trim).filter(_.nonEmpty)

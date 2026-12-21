@@ -1,11 +1,11 @@
 package histos.scaffold
 
 import histos.jdk.Sha256
+import histos.plugin.Digests
 import histos.workspace.ManagedRoots
 import histos.ProjectName
 
 import java.nio.file.{Files, Path}
-import java.security.MessageDigest
 
 import scala.jdk.CollectionConverters.*
 
@@ -103,9 +103,7 @@ object Fresh:
         }
         val shim = home.resolve("bin").resolve("histos")
         if !Files.isRegularFile(shim) then None
-        else
-          val digest = MessageDigest.getInstance("SHA-256").digest(Files.readAllBytes(shim))
-          Some(Sha256.fromDigest(digest))
+        else Sha256.from(Digests.sha256(Files.readAllBytes(shim))).toOption
       }
       .mapError(_ => SkeletonError.Shim.message)
 
