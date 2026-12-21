@@ -286,7 +286,7 @@ object JobYaml:
       SupplyYaml.preflight(graph, name.value) ++
       pre.flatMap(action => actionStep(graph.ci, action)) ++
       (if store then Workflow.storeRestore else Nil) ++
-      List(s"      - run: ${quote(runOf(plugin, task))}") ++
+      Workflow.histosRun(runOf(plugin, task)) ++
       upload.toList.flatMap(uploadStep) ++
       Workflow.stopDaemon
 
@@ -320,7 +320,6 @@ object JobYaml:
     )
 
   private[workflow] def dispatch(graph: ProjectGraph, plugin: PluginId, job: SiteArrange)(using RenderingShip): String =
-    val run   = quote(runOf(plugin, job.task))
     val lines = List(
       "name: pages",
       "on:",
@@ -344,8 +343,9 @@ object JobYaml:
       "      pages: write",
       "    steps:",
       s"      - uses: $Checkout",
-    ) ++ CiInstall.steps(graph) ++ SupplyYaml.preflight(graph, "pages") ++ List(
-      s"      - run: $run",
+    ) ++ CiInstall.steps(graph) ++ SupplyYaml.preflight(graph, "pages") ++ Workflow.histosRun(
+      runOf(plugin, job.task)
+    ) ++ List(
       s"      - uses: ${ActionPins.uploadPages.line}",
       "        with:",
       s"          path: ${quote(job.site.dir.value)}",

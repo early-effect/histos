@@ -74,8 +74,8 @@ object VerifyJobSpec extends HistosSpec:
         .verifyClean(VerifyClean.Full)(api)
       assertTrue(render(graph, NpmLock.Absent).exists { body =>
         val verify = slice(body, "verify")
-        val at     = verify.indexOf("      - run: ./histos clean --full")
-        at >= 0 && verify.indexOf("      - run: ./histos verify", at) > at
+        val at     = verify.indexOf("./histos clean --full")
+        at >= 0 && verify.indexOf("./histos verify", at) > at
       })
     },
     test("merge-tree runs only on a default-branch push with three read grants") {
@@ -142,7 +142,7 @@ object VerifyJobSpec extends HistosSpec:
         waitsForSuccess(slice(body, "typed-tests"), prerequisites) &&
         waitsForSuccess(slice(body, "compile"), "affected, format") &&
         waitsForSuccess(slice(body, "verify-checks"), prerequisites) &&
-        slice(body, "verify-checks").contains("run: ./histos verify --job verify-checks") &&
+        slice(body, "verify-checks").contains("./histos verify --job verify-checks") &&
         slice(body, "verify").contains("needs: [verify-checks, browser-check, typed-tests, merge-tree]") &&
         slice(body, "verify").contains("needs.typed-tests.result == 'success'") &&
         waitsForSuccess(browser, prerequisites) && browser.contains("./histos verify --job browser-check") &&
@@ -204,9 +204,10 @@ object VerifyJobSpec extends HistosSpec:
           job.linesIterator.count(_.contains(s"needs.$source.outputs.")) >= 2 && job.contains("HISTOS_HANDOFF_SHA_0")
       assertTrue(
         together.exists(body =>
-          slice(body, "verify").linesIterator.exists(_.trim == "- run: ./histos verify") && !body.contains(
-            "task-imports"
-          )
+          slice(body, "verify").contains("./histos verify") && slice(body, "verify").contains("trap ") && !body
+            .contains(
+              "task-imports"
+            )
         ),
         split.exists(body =>
           exports(slice(body, "verify-core-classes"), 1) && exports(slice(body, "verify-gate"), 1) &&
@@ -367,13 +368,14 @@ object VerifyJobSpec extends HistosSpec:
         val affected = slice(body, "affected")
         val checks   = List("workflow", "supply-chain", "versions", "semver-check", "scaladoc")
         val commands = job.linesIterator.filter(_.contains("./histos ")).map(_.trim).toList
-        commands == List("- run: ./histos verify", "run: ./histos stop") &&
+        commands.contains("./histos verify &") && commands.contains("run: ./histos stop") &&
+        job.contains("trap ") && job.contains("wait $pid") &&
         checks.forall(slice(body, _).isEmpty) &&
         waitsForSuccess(job, "affected, compile") && job.contains("actions: read") &&
         job.contains("id: llvm") && job.linesIterator.count(_.contains("id: store")) == 1 &&
         job.linesIterator.count(_.contains(".github/actions/setup@")) == 1 && job.contains("PR_BASE") &&
         !job.contains("HISTOS_CACHE_MODE") && !job.contains("actions/cache/save@") &&
-        affected.contains("./histos affected ||") && !body.contains("git merge-base"))
+        affected.contains("./histos affected") && affected.contains("trap ") && !body.contains("git merge-base"))
     },
     test("custom checks share verify and removed defaults drop their setup") {
       val node       = RunnerTools.empty.copy(node = Some(NodeFloor(25)))
@@ -386,7 +388,7 @@ object VerifyJobSpec extends HistosSpec:
       val text = render(configured, NpmLock.Present)
       assertTrue(text.exists: body =>
         val job = slice(body, "verify")
-        job.contains("run: ./histos verify") && job.contains("setup-node") && job.contains("npm ci") &&
+        job.contains("./histos verify") && job.contains("setup-node") && job.contains("npm ci") &&
         slice(body, "web-tests").isEmpty &&
         !job.contains("histos-osv-") && !job.contains("GH_TOKEN") && !job.contains("actions: read") &&
         !job.contains("PR_BASE"))
@@ -407,9 +409,9 @@ object VerifyJobSpec extends HistosSpec:
         graph.map(Workflow.requiredJobs) == Right(List("verify")),
         render(graph, NpmLock.Absent).exists { body =>
           val verify   = slice(body, "verify")
-          val commands = verify.linesIterator.filter(_.trim.startsWith("- run: ./histos ")).map(_.trim).toList
-          commands == List("- run: ./histos verify") &&
-          verify.contains("if: always()") && verify.contains("./histos stop") &&
+          val commands = verify.linesIterator.filter(_.contains("./histos ")).map(_.trim).toList
+          commands.contains("./histos verify &") &&
+          verify.contains("if: always()") && verify.contains("./histos stop") && verify.contains("trap ") &&
           List("format", "affected", "compile", "test", "cache-seed").forall(slice(body, _).isEmpty) &&
           verify.contains("fmt --check") && verify.contains("id: llvm") && verify.contains("id: playwright") &&
           verify.contains("HISTOS_CACHE_MODE") && verify.contains("actions/cache/save@") &&

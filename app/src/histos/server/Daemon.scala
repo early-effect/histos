@@ -502,6 +502,7 @@ object Daemon:
           life = Lifecycle(armed, stopping, relaunch)
           fingerprint <- Fingerprint.read(repo, graph.resolution)
           _           <- Record.write(repo, version, fingerprint, socket, None)
+          _           <- reapChildren
           held        <- Scope.make
           _           <- held.addFinalizer(plugins.retire)
           uses        <- Ref.make[Uses](Uses.Live(0))
@@ -1218,8 +1219,32 @@ object Daemon:
       _ <- life.armed.set(false)
       _ <- remove(repo, bound)
       _ <- life.stopping.succeed(())
+      _ <- destroyChildren
       _ <- ZIO.attemptBlocking(server.close()).ignore
     yield ()
+
+  /** Compile and test children sit in their own process groups. A cancelled CI job must not leave them for the runner.
+    */
+  private val reapArmed = java.util.concurrent.atomic.AtomicBoolean(false)
+
+  private val reapChildren: UIO[Unit] =
+    ZIO.succeed {
+      if reapArmed.compareAndSet(false, true) then
+        java.lang.Runtime.getRuntime.addShutdownHook(
+          new Thread(() => destroyChildrenNow())
+        )
+    }
+
+  private def destroyChildren: UIO[Unit] =
+    ZIO.succeed(destroyChildrenNow())
+
+  private def destroyChildrenNow(): Unit =
+    ProcessHandle
+      .current()
+      .descendants()
+      .forEach: handle =>
+        handle.destroyForcibly()
+        ()
 
   private def bsp(
       repo: Path,

@@ -527,8 +527,7 @@ object Workflow:
       "          ref: ${{ github.event.workflow_run.head_sha || github.sha }}",
     ) ++ coursierCli(graph, "snapshots") ++ List(
       "      - id: authorized"
-    ) ++ snapshotAuthorization ++ List(
-      s"      - run: ${quote("./histos publish snapshots")}",
+    ) ++ snapshotAuthorization ++ histosRun("./histos publish snapshots") ++ List(
       "        if: steps.authorized.outputs.publish == 'true'",
       "        env:",
       "          HISTOS_SESSION: ${{ steps.authorized.outputs.session }}",
@@ -592,8 +591,7 @@ object Workflow:
       "    steps:",
       s"      - uses: $Checkout",
     ) ++ coursierCli(graph, s"release-$name")
-    val publish = List(
-      s"      - run: ${quote(s"./histos publish release $name")}",
+    val publish = histosRun(s"./histos publish release $name") ++ List(
       "        env:",
       "          HISTOS_SESSION: release",
     ) ++ sona.secretNames.map(secret)
@@ -842,8 +840,8 @@ object Workflow:
     ) ++ jobLimit(graph) ++ List(
       "    steps:",
       s"      - uses: $Checkout",
-    ) ++ coursierCli(graph, "promote") ++ List(
-      "      - run: \"./histos publish promote ${{ inputs.deployment }}\""
+    ) ++ coursierCli(graph, "promote") ++ histosRun(
+      "./histos publish promote ${{ inputs.deployment }}"
     ) ++ secretEnv(promoteSecrets) ++ stopDaemon
     lines.mkString("\n") + "\n"
 
@@ -1308,7 +1306,14 @@ object Workflow:
       "    steps:",
     ) ++ fullGitCheckout() ++ CiInstall.prepare(graph) ++ SupplyYaml.preflight(graph, "affected") ++ List(
       "      - id: affected"
-    ) ++ diffBaseEnv ++ List("        run: |", script) ++ stopDaemon).mkString("\n")
+    ) ++ diffBaseEnv ++ List(
+      "        run: |",
+      """          ./histos affected > "$RUNNER_TEMP/histos-affected" &""",
+      "          pid=$!",
+      "          trap 'kill -TERM $pid >/dev/null 2>&1 || true; ./histos stop >/dev/null 2>&1 || true' INT TERM",
+      """          if wait $pid; then modules=$(cat "$RUNNER_TEMP/histos-affected"); else modules='["all"]'; fi""",
+      """          echo "modules=$modules" >> "$GITHUB_OUTPUT"""",
+    ) ++ stopDaemon).mkString("\n")
 
   /** A push to the default branch fills `main` and saves the store. Rebuild compiles. CopyIndex copies the pull-request
     * index alongside required main verification.
@@ -1540,8 +1545,7 @@ object Workflow:
 
   /** A writing step. The namespace is the caller's and the mode is write. */
   private def cacheWrite(namespace: String, command: String): List[String] =
-    List(
-      s"      - run: ${quote(command)}",
+    histosRun(command) ++ List(
       "        env:",
       s"          ${CacheNamespace.Key}: ${quote(namespace)}",
       s"          ${CacheConfig.ModeKey}: ${quote("write")}",
@@ -1561,6 +1565,20 @@ object Workflow:
     List(
       "      - if: always()",
       "        run: ./histos stop",
+    )
+
+  /** GitHub signals the step shell. Bash waiting on `./histos` does not pass that signal on, and a cancelled job skips
+    * later steps, including `histos stop`. The trap ends the command and the daemon so orphan cleanup can finish.
+    */
+  private[workflow] def histosRun(command: String): List[String] =
+    List("      - run: |") ++ histosBody(command)
+
+  private[workflow] def histosBody(command: String): List[String] =
+    List(
+      s"          $command &",
+      "          pid=$!",
+      "          trap 'kill -TERM $pid >/dev/null 2>&1 || true; ./histos stop >/dev/null 2>&1 || true' INT TERM",
+      "          wait $pid",
     )
 
   /** `timeout-minutes` for one job. Unbounded emits nothing. An out-of-range count emits nothing and [[limits]] fails
@@ -1655,9 +1673,7 @@ object Workflow:
       "      contents: read",
       "    steps:",
       s"      - uses: $Checkout",
-    ) ++ coursierCli(graph, "coverage") ++ prepare ++ storeRestore ++ List(
-      s"      - run: ${quote(command)}"
-    ) ++ stopDaemon
+    ) ++ coursierCli(graph, "coverage") ++ prepare ++ storeRestore ++ histosRun(command) ++ stopDaemon
     lines.mkString("\n")
 
   /** Affected needs format even on events that do not run verification. */
@@ -1764,8 +1780,8 @@ object Workflow:
       if plan.together then
         graph.verifyClean match
           case VerifyClean.Off      => Nil
-          case VerifyClean.Products => List("      - run: ./histos clean")
-          case VerifyClean.Full     => List("      - run: ./histos clean --full")
+          case VerifyClean.Products => histosRun("./histos clean")
+          case VerifyClean.Full     => histosRun("./histos clean --full")
       else Nil
     val needs  = if folded then Nil else "affected" :: (compileGate(graph) ++ job.needs.map(_.value)).distinct
     val format = if folded && formatJobName(graph).isDefined then script(scalaCliCheck(graph)) else Nil
@@ -1784,7 +1800,7 @@ object Workflow:
       verifyTools(graph, job, testStages, lock) ++ deps ++ store ++ prepare ++ imports.flatMap(
         HandoffYaml.download
       ) ++
-      clean ++ List(s"      - run: $cli") ++ HandoffYaml.step(exports) ++
+      clean ++ histosRun(cli) ++ HandoffYaml.step(exports) ++
       (if env.nonEmpty then "        env:" :: env else Nil) ++ proof ++ exports.flatMap(HandoffYaml.upload) ++ save ++
       stopDaemon).mkString("\n")
 

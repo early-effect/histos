@@ -658,7 +658,9 @@ server is running, it starts one. Use it after `histos update`, or when
 `histos stop` retires the running server and starts none. This is the command for an
 old or unwanted daemon. `histos clean --full` deletes products and forgets this repo
 in the content store. It does not stop the daemon. `SIGTERM` of the native client
-also signals the daemon recorded in `.histos/server.pid`.
+also signals the daemon recorded in `.histos/server.pid`. A generated job traps
+cancel, ends `./histos`, and stops the daemon so the runner can finish orphan
+cleanup.
 """,
       exampleValue {
         histos.cli.Help.entries.find(_.name == "stop").map(_.about).getOrElse("")
