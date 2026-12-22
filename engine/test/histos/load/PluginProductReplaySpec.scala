@@ -24,7 +24,7 @@ object PluginProductReplaySpec extends HistosSpec:
       ProductFixture.use: fixture =>
         for
           store       <- ZIO.service[ContentStore]
-          environment <- (ZLayer.succeed(Parallelism(1, 1, 1)) >>> Histos.live).build
+          environment <- Histos.of(Parallelism(1)).build
           scheduler = Scheduler(environment.get[Histos], ContentStore.actions(store), RemoteCache.unconfigured)
           action <- ZIO
             .fromEither(ActionId.from("site"))
@@ -73,7 +73,7 @@ object PluginProductReplaySpec extends HistosSpec:
           store <- ZIO.service[ContentStore]
           reads <- Ref.make(0)
           tracked = counting(store, reads)
-          environment <- (ZLayer.succeed(Parallelism(1, 1, 1)) >>> Histos.live).build
+          environment <- Histos.of(Parallelism(1)).build
           scheduler = Scheduler(environment.get[Histos], ContentStore.actions(tracked), RemoteCache.unconfigured)
           action <- ZIO
             .fromEither(ActionId.from("leased"))
@@ -115,7 +115,7 @@ object PluginProductReplaySpec extends HistosSpec:
       ProductFixture.use: fixture =>
         for
           store       <- ZIO.service[ContentStore]
-          environment <- (ZLayer.succeed(Parallelism(1, 1, 1)) >>> Histos.live).build
+          environment <- Histos.of(Parallelism(1)).build
           cache     = ContentStore.actions(store)
           scheduler = Scheduler(environment.get[Histos], cache, RemoteCache.unconfigured)
           committed <- fixture.produce("old")
@@ -146,7 +146,7 @@ object PluginProductReplaySpec extends HistosSpec:
       ProductFixture.use: fixture =>
         for
           store       <- ZIO.service[ContentStore]
-          environment <- (ZLayer.succeed(Parallelism(1, 1, 1)) >>> Histos.live).build
+          environment <- Histos.of(Parallelism(1)).build
           cache     = ContentStore.actions(store)
           scheduler = Scheduler(environment.get[Histos], cache, RemoteCache.unconfigured)
           _      <- fixture.produce("old")

@@ -12,8 +12,8 @@ import histos.build.{
 }
 import histos.cache.{ContentStore, LinkerStarts}
 import histos.jdk.{Machine, ToolchainError}
-import histos.resolve.{LockedTools, ResolutionService, Resolve, ResolveError}
-import histos.schedule.{ActionCache, Histos, Parallelism, RemoteCache}
+import histos.resolve.{CachedResolve, LockedTools, ResolutionService, Resolve, ResolveError}
+import histos.schedule.{ActionCache, Histos, Parallelism, Pool, RemoteCache}
 import histos.toolchain.Runtimes
 import histos.workspace.{IoFailure, IoFault, Workspace}
 import histos.zinc.{CompileMemo, CompileSession, CompilerStarts, Compilers, GraphCompile, GraphCompileError}
@@ -25,7 +25,7 @@ import zio.{Scope, System, ZIO, ZLayer}
 private[histos] object TestExecutionFixtures:
   val version = ScalaVersion("3.10.1")
   val nightly = NativeVersion("0.5.13-20261122-fa4437d-SNAPSHOT")
-  type Env = BuildEnv & LinkerStarts & LockedTools & ProviderInstall & TestWorkers
+  type Env = BuildEnv & LinkerStarts & LockedTools & ProviderInstall & TestWorkers & Pool
 
   final case class Fixture(
       repo: Path,
@@ -55,7 +55,7 @@ private[histos] object TestExecutionFixtures:
 
   def withGraph[E, A](
       graph: ProjectGraph,
-      resolve: ZLayer[Any, Nothing, Resolve] = Resolve.coursier,
+      resolve: ZLayer[Any, Nothing, Resolve] = CachedResolve.layer,
   )(use: Fixture => ZIO[Env & Scope, E, A]): ZIO[
     Compilers,
     E | IoFailure | ToolchainError | ResolveError | GraphCompileError,
@@ -73,7 +73,8 @@ private[histos] object TestExecutionFixtures:
         store      <- Workspace.createDirectories(repo.resolve("cas"))
         provider   <- ProviderInstall.make
         workers    <- TestWorkers.make
-        scheduler  <- Histos.live.build.provideSomeLayer[Scope](ZLayer.succeed(Parallelism.default)).map(_.get[Histos])
+        pool       <- Pool.make(Parallelism.default.width)
+        scheduler  <- Histos.live.build.provideSomeLayer[Scope](ZLayer.succeed(pool)).map(_.get[Histos])
         leaves = ExecutionLeaves[Env, ExecutionError](
           GraphCompile.stage,
           TestCompile.stage,
@@ -92,6 +93,7 @@ private[histos] object TestExecutionFixtures:
           ZLayer.succeed(tools),
           ZLayer.succeed(provider),
           ZLayer.succeed(workers),
+          ZLayer.succeed(pool),
           ZLayer.succeed(ContentStore.in(store)),
           ZLayer.succeed(ActionCache.miss),
           RemoteCache.off,

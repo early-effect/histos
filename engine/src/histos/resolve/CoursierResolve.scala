@@ -457,7 +457,7 @@ private[resolve] final class CoursierResolve(
 
   private def toCoursier(repository: Repository): IO[ResolveError, coursier.core.Repository] =
     repository match
-      case Repository.Central                 => ZIO.succeed(coursier.Repositories.central)
+      case Repository.Central                 => ZIO.succeed(coursier.MavenRepository(MavenCentral.root))
       case Repository.IvyLocal                => ZIO.succeed(coursier.LocalRepositories.ivy2Local)
       case Repository.Maven(url, credentials) =>
         val key = url.value.stripSuffix("/")

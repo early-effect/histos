@@ -3,7 +3,7 @@ package histos.load
 import histos.*
 import histos.cache.ContentStore
 import histos.plugin.*
-import histos.resolve.{Resolve, ResolutionService}
+import histos.resolve.{CachedResolve, Resolve, ResolutionService}
 import histos.schedule.{ActionCache, RemoteCache}
 import histos.suite.HistosSpec
 import histos.workspace.Workspace
@@ -118,7 +118,7 @@ object PluginScopedCompileSpec extends HistosSpec:
             ),
           )
         }
-        .provide(Resolve.coursier, PluginProducts.live)
+        .provide(CachedResolve.layer, PluginProducts.live)
     },
     test("actual coverage runs a generated JVM source/resource producer without broadening requested suites") {
       for

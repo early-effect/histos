@@ -1269,29 +1269,36 @@ object Cli:
                   )
                   .flatMap: desk =>
                     val width = loaded match
-                      case Right(Some(have)) => Parallelism.of(have.graph.parallelism).cpu
-                      case _                 => Parallelism.default.cpu
+                      case Right(Some(have)) => Parallelism.of(have.graph.parallelism).width
+                      case _                 => Parallelism.default.width
+                    val pool =
+                      loaded match
+                        case Right(Some(have)) => ZIO.succeed(have.plugins.pool)
+                        case _                 => histos.schedule.Pool.make(width)
                     val ran = (relay: histos.process.RunRelay) =>
-                      histos.zinc.CompileMemo.provide(
-                        histos.zinc.Compilers.provide(width)(
-                          Perform
-                            .run(
-                              repo,
-                              apiJar,
-                              loaded,
-                              machine,
-                              runs,
-                              track = false,
-                              shown,
-                              call,
-                              say,
-                              cliEdges(repo, say),
-                              desk,
-                              relay,
-                            )
-                            .provideSomeLayer(zio.ZLayer.succeed(report) ++ histos.format.Formatters.live)
+                      pool.flatMap: held =>
+                        histos.zinc.CompileMemo.provide(
+                          histos.zinc.Compilers.provide(width)(
+                            Perform
+                              .run(
+                                repo,
+                                apiJar,
+                                loaded,
+                                machine,
+                                runs,
+                                track = false,
+                                shown,
+                                call,
+                                say,
+                                cliEdges(repo, say),
+                                desk,
+                                relay,
+                              )
+                              .provideSomeLayer(
+                                zio.ZLayer.succeed(report) ++ histos.format.Formatters.live ++ zio.ZLayer.succeed(held)
+                              )
+                          )
                         )
-                      )
                     Build.relay(histos.process.Terminal.Owned, call)(ran)
               }
           }
@@ -2739,8 +2746,10 @@ object Cli:
                                   histos.zinc.CompileMemo
                                     .provide(
                                       histos.zinc.Compilers
-                                        .provide(Parallelism.of(loaded.graph.parallelism).cpu)(
-                                          speak(session, sink).provideSomeLayer(zio.ZLayer.succeed(report))
+                                        .provide(Parallelism.of(loaded.graph.parallelism).width)(
+                                          speak(session, sink).provideSomeLayer(
+                                            zio.ZLayer.succeed(report) ++ zio.ZLayer.succeed(loaded.plugins.pool)
+                                          )
                                         )
                                     )
                                 }

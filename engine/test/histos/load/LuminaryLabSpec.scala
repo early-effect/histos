@@ -2,7 +2,7 @@ package histos.load
 
 import histos.cache.ContentStore
 import histos.plugin.{Need, PluginArgs, PluginId, PluginTaskId, TaskName}
-import histos.resolve.{ResolutionService, Resolve}
+import histos.resolve.{CachedResolve, ResolutionService, Resolve}
 import histos.schedule.ActionCache
 import histos.suite.HistosSpec
 import histos.workspace.{ManagedRoots, Workspace}
@@ -55,7 +55,7 @@ object LuminaryLabSpec extends HistosSpec:
         )
       }
     }
-  ).provide(Resolve.coursier) @@ TestAspect.withLiveClock @@ TestAspect.timeout(10.minutes)
+  ).provide(CachedResolve.layer) @@ TestAspect.withLiveClock @@ TestAspect.timeout(10.minutes)
 
   private def run(
       loaded: LoadedBuild,

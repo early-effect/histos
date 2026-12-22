@@ -161,6 +161,7 @@ object ScalaReleaseSpec extends HistosSpec:
         for
           repo  <- temp("histos-scala-release-repo")
           maven <- temp("histos-scala-release-maven")
+          cache <- temp("histos-scala-release-cache")
           _     <- publish(maven, "org.scala-lang", "scala3-tasty-inspector_3", "3.9.0", None)
           _     <- publish(maven, "org.scala-lang", "scala3-tasty-inspector_3", version.value, None)
           _     <- publish(
@@ -172,7 +173,7 @@ object ScalaReleaseSpec extends HistosSpec:
           )
           service <- ResolutionService
             .open(repo, graph(Resolution.Solve))
-            .provide(Resolve.coursier)
+            .provide(Resolve.retained(cache))
           classpath <- service.module(coursierCell(maven, carrier))
         yield assertTrue(revision(classpath).contains(version.value))
     },
@@ -181,11 +182,12 @@ object ScalaReleaseSpec extends HistosSpec:
         for
           repo    <- temp("histos-scala-release-plain-repo")
           maven   <- temp("histos-scala-release-plain-maven")
+          cache   <- temp("histos-scala-release-plain-cache")
           _       <- publish(maven, "org.scala-lang", "scala3-tasty-inspector_3", version.value, None)
           _       <- publish(maven, "dev.earlyeffect.histos.test", "plain_3", "1.0.0", None)
           service <- ResolutionService
             .open(repo, graph(Resolution.Solve))
-            .provide(Resolve.coursier)
+            .provide(Resolve.retained(cache))
           classpath <- service.module(coursierCell(maven, Dep("dev.earlyeffect.histos.test:plain_3:1.0.0")))
         yield assertTrue(revision(classpath).isEmpty)
     },

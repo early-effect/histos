@@ -5,6 +5,7 @@ import histos.jdk.{Machine, Sha256Digest}
 import histos.plugin.PluginCoordinate
 import histos.resolve.{
   BuildResolvers,
+  CachedResolve,
   Classpath,
   ClasspathScope,
   DependencyLock,
@@ -84,7 +85,7 @@ object ApiPinSpec extends HistosSpec:
                 pinned == List(host),
               )
         }
-        .provide(Resolve.coursier, store, RemoteCache.off)
+        .provide(CachedResolve.layer, store, RemoteCache.off)
     },
     test("a declared histos-api coordinate is the host jar") {
       ZIO
@@ -129,7 +130,7 @@ object ApiPinSpec extends HistosSpec:
                 pinned == List(host),
               )
         }
-        .provide(Resolve.coursier)
+        .provide(CachedResolve.layer)
     },
     test("a module named as a plugin compiles against the host jar") {
       ZIO
@@ -171,7 +172,7 @@ object ApiPinSpec extends HistosSpec:
                 pinned == List(host),
               )
         }
-        .provide(Resolve.coursier)
+        .provide(CachedResolve.layer)
     },
     test("plugin load keeps the boundary jar when histos-api is declared") {
       ZIO
@@ -216,7 +217,7 @@ object ApiPinSpec extends HistosSpec:
                 exit.exists(paths => !paths.contains(jar)),
               )
         }
-        .provide(Resolve.coursier)
+        .provide(CachedResolve.layer)
     },
     test("a module that declares histos-api keeps the resolved jar") {
       ZIO
@@ -260,7 +261,7 @@ object ApiPinSpec extends HistosSpec:
                 hits == 1,
               )
         }
-        .provide(Resolve.coursier)
+        .provide(CachedResolve.layer)
     },
   ) @@ TestAspect.withLiveClock @@ TestAspect.timeout(8.minutes)
 

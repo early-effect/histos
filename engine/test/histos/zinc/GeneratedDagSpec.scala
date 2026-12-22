@@ -20,7 +20,7 @@ import histos.js.{JsLink, JsLinkRequest, JsLinked}
 import histos.load.{PluginCompileSupport, PluginFault}
 import histos.native.NativeOrigin
 import histos.plugin.*
-import histos.resolve.{LockedTools, Resolve, ResolutionService}
+import histos.resolve.{CachedResolve, LockedTools, Resolve, ResolutionService}
 import histos.schedule.{ActionCache, Histos, Parallelism, RemoteCache}
 import histos.suite.HistosSpec
 import histos.toolchain.RuntimeIdentity
@@ -139,7 +139,7 @@ object GeneratedDagSpec extends HistosSpec:
             results.forall(result => jars.contains(result._4)),
           )
         }
-        .provideSomeLayer[Compilers](Resolve.coursier)
+        .provideSomeLayer[Compilers](CachedResolve.layer)
     },
     test("module Text and File resources overlay the conventional classpath entry") {
       ZIO
@@ -169,7 +169,7 @@ object GeneratedDagSpec extends HistosSpec:
           }
         }
         .map(_.foldLeft(assertTrue(true))(_ && _))
-        .provideSomeLayer[Compilers](Resolve.coursier)
+        .provideSomeLayer[Compilers](CachedResolve.layer)
     },
     test("a cold named consumer builds its host File producer after linking the relay") {
       ZIO
@@ -228,7 +228,7 @@ object GeneratedDagSpec extends HistosSpec:
             },
           )
         }
-        .provideSomeLayer[Compilers](Resolve.coursier)
+        .provideSomeLayer[Compilers](CachedResolve.layer)
     },
     test("the docs diamond shares a File producer and Main ignores broken Test sources") {
       ZIO
@@ -292,7 +292,7 @@ object GeneratedDagSpec extends HistosSpec:
             ),
           )
         }
-        .provideSomeLayer[Compilers](Resolve.coursier)
+        .provideSomeLayer[Compilers](CachedResolve.layer)
     },
     test("Main resources are copied after class restore and stale owned entries disappear on a warm hit") {
       ZIO
@@ -342,7 +342,7 @@ object GeneratedDagSpec extends HistosSpec:
             removed,
           )
         }
-        .provideSomeLayer[Compilers](Resolve.coursier)
+        .provideSomeLayer[Compilers](CachedResolve.layer)
     },
     test("legacy Compile is test-complete and a broken Test source prevents its task from running") {
       ZIO
@@ -391,7 +391,7 @@ object GeneratedDagSpec extends HistosSpec:
             calls == 0,
           )
         }
-        .provideSomeLayer[Compilers](Resolve.coursier)
+        .provideSomeLayer[Compilers](CachedResolve.layer)
     },
     test("generated read leases outlive node staging and close with the caller's scope") {
       ZIO
@@ -448,7 +448,7 @@ object GeneratedDagSpec extends HistosSpec:
             closed <- readClosed.isDone
           yield assertTrue(observed == ("leased", true, false, true), closed)
         }
-        .provideSomeLayer[Compilers](Resolve.coursier)
+        .provideSomeLayer[Compilers](CachedResolve.layer)
     },
     test("a source-free Native aggregate has an actual empty Main product, not fabricated member cells") {
       ZIO
@@ -481,7 +481,7 @@ object GeneratedDagSpec extends HistosSpec:
               ),
           )
         }
-        .provideSomeLayer[Compilers](Resolve.coursier)
+        .provideSomeLayer[Compilers](CachedResolve.layer)
     },
     test("interrupting an invocation closes its running producer scope") {
       ZIO
@@ -506,7 +506,7 @@ object GeneratedDagSpec extends HistosSpec:
             closed <- released.isDone
           yield assertTrue(exit.isInterrupted, closed)
         }
-        .provideSomeLayer[Compilers](Resolve.coursier)
+        .provideSomeLayer[Compilers](CachedResolve.layer)
     },
     test("an indirect compile/link/generate cycle is refused before a leaf can run") {
       for
@@ -577,7 +577,7 @@ object GeneratedDagSpec extends HistosSpec:
       home  = Path.of(sys.props.getOrElse("java.home", "."))
       floor = JdkVersion.trusted("25", JdkMajor.trusted(25))
       jdk = JdkRuntime(home, floor, RuntimeIdentity.Local(home, Sha256Digest.of(Chunk.fromArray(floor.value.getBytes))))
-      scheduler <- Histos.live.build.provideSomeLayer[Scope](ZLayer.succeed(Parallelism.default)).map(_.get[Histos])
+      scheduler <- Histos.of(Parallelism.default).build.map(_.get[Histos])
       leaves = ExecutionLeaves[Env, ExecutionError](mainLeaf, testLeaf, producer, linkLeaf)
       products <- new BuildExecution(leaves, scheduler)
         .ensure(

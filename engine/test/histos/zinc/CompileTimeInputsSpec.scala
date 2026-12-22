@@ -5,7 +5,7 @@ import histos.cache.ContentStore
 import histos.jdk.{JdkMajor, JdkRuntime, JdkVersion, Sha256Digest}
 import histos.load.{PluginCompileError, PluginCompileSupport}
 import histos.native.NativeOrigin
-import histos.resolve.{LockedTools, Resolve, ResolutionService}
+import histos.resolve.{CachedResolve, LockedTools, Resolve, ResolutionService}
 import histos.schedule.RemoteCache
 import histos.suite.HistosSpec
 import histos.toolchain.RuntimeIdentity
@@ -82,7 +82,7 @@ object CompileTimeInputsSpec extends HistosSpec:
             third.filter(_.module == ProjectName("consumer")).forall(!_.changed),
           )
         }
-        .provide(Resolve.coursier)
+        .provide(CachedResolve.layer)
     },
     test("Main compilation accepts a scoped module diamond without inspecting broken Test code") {
       ZIO
@@ -124,7 +124,7 @@ object CompileTimeInputsSpec extends HistosSpec:
             result.forall(_.classFiles > 0),
           )
         }
-        .provide(Resolve.coursier)
+        .provide(CachedResolve.layer)
     },
   )
 

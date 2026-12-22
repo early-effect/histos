@@ -4,7 +4,7 @@ import histos.*
 import histos.cache.{ContentStore, CacheProject}
 import histos.jdk.Toolchain
 import histos.plugin.*
-import histos.resolve.{ResolutionService, Resolve}
+import histos.resolve.{CachedResolve, ResolutionService, Resolve}
 import histos.schedule.{ActionCache, RemoteCache, RemoteMode, RemoteError, Digest, PluginManifest}
 import histos.suite.HistosSpec
 import zio.Chunk
@@ -600,7 +600,7 @@ object PluginRuntimeProductsSpec extends HistosSpec:
           )
         yield result
       }
-      .provide(Resolve.coursier, ZLayer.fromZIO(PluginProducts.make(publication)))
+      .provide(CachedResolve.layer, ZLayer.fromZIO(PluginProducts.make(publication)))
 
   private def counting(store: ContentStore, reads: Ref[Int]): ContentStore = new ContentStore:
     export store.{root, put, remove, list, replace, retain, kept, clean, forget}

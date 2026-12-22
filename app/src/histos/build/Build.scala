@@ -111,45 +111,53 @@ object Build:
                 .mapError(ServerError.Resolve(_))
                 .flatMap { report =>
                   val width = loaded match
-                    case Right(Some(have)) => Parallelism.of(have.graph.parallelism).cpu
-                    case _                 => Parallelism.default.cpu
-                  histos.zinc.CompileMemo.provide(
-                    histos.zinc.Compilers.provide(width)(
-                      relay(terminal, call)(stdin =>
-                        envelope(call).flatMap: ready =>
-                          // This process is the session. The daemon desk is not in scope.
-                          ConsentDesk
-                            .open(
-                              repo,
-                              ConsentDesk.strategy(ready.context.execution, ready.lock),
-                              ConsentDesk.command,
-                              ConsentDesk.preparer(repo),
-                              ConsentDesk.feed(say),
-                            )
-                            .flatMap: desk =>
-                              Perform
-                                .run(
-                                  repo,
-                                  apiJar,
-                                  loaded,
-                                  machine,
-                                  runs,
-                                  track,
-                                  version,
-                                  call,
-                                  say,
-                                  edges(say),
-                                  desk,
-                                  stdin,
-                                  caller = Some(ready.context),
-                                  lock = ready.lock,
-                                )
-                                .provideSomeLayer(zio.ZLayer.succeed(report) ++ histos.format.Formatters.live)
+                    case Right(Some(have)) => Parallelism.of(have.graph.parallelism).width
+                    case _                 => Parallelism.default.width
+                  val pool =
+                    loaded match
+                      case Right(Some(have)) => ZIO.succeed(have.plugins.pool)
+                      case _                 => histos.schedule.Pool.make(width)
+                  pool.flatMap: held =>
+                    histos.zinc.CompileMemo.provide(
+                      histos.zinc.Compilers.provide(width)(
+                        relay(terminal, call)(stdin =>
+                          envelope(call).flatMap: ready =>
+                            // This process is the session. The daemon desk is not in scope.
+                            ConsentDesk
+                              .open(
+                                repo,
+                                ConsentDesk.strategy(ready.context.execution, ready.lock),
+                                ConsentDesk.command,
+                                ConsentDesk.preparer(repo),
+                                ConsentDesk.feed(say),
+                              )
+                              .flatMap: desk =>
+                                Perform
+                                  .run(
+                                    repo,
+                                    apiJar,
+                                    loaded,
+                                    machine,
+                                    runs,
+                                    track,
+                                    version,
+                                    call,
+                                    say,
+                                    edges(say),
+                                    desk,
+                                    stdin,
+                                    caller = Some(ready.context),
+                                    lock = ready.lock,
+                                  )
+                                  .provideSomeLayer(
+                                    zio.ZLayer.succeed(report) ++ histos.format.Formatters.live ++ zio.ZLayer
+                                      .succeed(held)
+                                  )
+                        )
                       )
-                    )
-                  ) *> ((terminal, loaded) match
-                    case (Terminal.Owned, Right(Some(build))) => build.plugins.awaitResources
-                    case (Terminal.Owned, Left(_) | Right(None)) | (Terminal.Detached, _) => ZIO.unit)
+                    ) *> ((terminal, loaded) match
+                      case (Terminal.Owned, Right(Some(build))) => build.plugins.awaitResources
+                      case (Terminal.Owned, Left(_) | Right(None)) | (Terminal.Detached, _) => ZIO.unit)
                 }
             }
             beats <- heard.get

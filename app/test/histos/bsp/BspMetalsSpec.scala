@@ -724,6 +724,12 @@ object BspMetalsSpec extends HistosSpec:
       def previewDirectory(id: histos.plugin.PluginTaskId, name: histos.plugin.OutputName) =
         ZIO.dieMessage("preview")
       def cleanProducts(id: histos.plugin.PluginTaskId) = ZIO.dieMessage("clean")
+      private[histos] def pool: histos.schedule.Pool    =
+        new histos.schedule.Pool:
+          def width: Int                                                                            = 1
+          def withPermit[R, E, A](effect: zio.ZIO[R, E, A]): zio.ZIO[R, E, A]                       = effect
+          def stream[R, E, A](underlying: zio.stream.ZStream[R, E, A]): zio.stream.ZStream[R, E, A] =
+            underlying
 
   private def services(repo: Path, lock: DependencyLock) =
     val base =

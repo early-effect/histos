@@ -57,7 +57,7 @@ private[histos] object Compilers:
     (Scala3Compilers.layer(width) ++ Scala213Compilers.layer(width)) >>> route
 
   def live: ZLayer[Scope, Nothing, Compilers] =
-    live(Parallelism.default.cpu)
+    live(Parallelism.default.width)
 
   /** Owns the scope `live` requires, so one pool stays open for the layer's lifetime. */
   def owned: ZLayer[Any, Nothing, Compilers] =

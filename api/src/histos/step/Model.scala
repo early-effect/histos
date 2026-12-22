@@ -37,13 +37,14 @@ enum InputValue:
 
 final case class Input(name: InputName, value: InputValue)
 
-/** A resource class. The executor bounds parallelism per need. */
+/** The kind of work a step does. The executor draws every metered step from one pool. */
 enum Need:
   case Cpu, Io, Process
 
-/** What identifies the work. The digest is these inputs plus the content hash of each upstream value.
+/** What identifies the work. The digest is these inputs plus the content hash of each upstream value. An unmetered step
+  * is orchestration: it starts other steps that take the permits.
   */
-final case class StepInfo(id: StepId, inputs: Chunk[Input], needs: Set[Need])
+final case class StepInfo(id: StepId, inputs: Chunk[Input], needs: Set[Need], metered: Boolean = true)
 
 final case class OutputFile(relative: String)
 

@@ -30,6 +30,7 @@ import histos.plugin.{
 }
 import histos.resolve.{
   BuildResolvers,
+  CachedResolve,
   Classpath,
   ClasspathScope,
   LockedArtifact,
@@ -342,7 +343,7 @@ object PluginPublicationSpec extends HistosSpec:
                     json.exists(text => runtimeIds.forall(item => text.contains(item.digest.value))),
                   )
                 compiled.provideSome[zio.Scope](
-                  Resolve.coursier >>> ZLayer.fromFunction(counting(fetches)),
+                  CachedResolve.layer >>> ZLayer.fromFunction(counting(fetches)),
                   ZLayer.succeed(ContentStore.in(repo.resolve("store"))),
                   RemoteCache.off,
                   histos.zinc.Compilers.live,

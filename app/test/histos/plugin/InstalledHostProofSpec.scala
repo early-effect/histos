@@ -1163,7 +1163,7 @@ object InstalledHostProofSpec extends HistosSpec:
                 .mapError(LoadError.HostCompiler(_))
             )
         }
-        .provideSome[Scope](Resolve.coursier)
+        .provideSome[Scope](Resolve.offline(coursier.cache.CacheDefaults.location.toPath))
     yield files
 
   private def payloadJar(

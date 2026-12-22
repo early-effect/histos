@@ -163,12 +163,12 @@ val core = module("core", Jvm, Native)(scala"3.8.1")
     ),
     section("How many steps run at once")(
       md"""
-Compile, publish, and forked programs each have their own pool. A pool has one permit
-per core, so a compile does not wait on a publish, and a small machine does not start
-more of one class than it has cores.
+Compile, publish, forked programs, and test groups share one pool. The pool has one
+permit per core, so a compile waits when a publish already holds the last permit, and a
+small machine does not start more work than it has cores.
 
-`Projects.parallelism` sets a ceiling on every pool. `Projects.parallelism(2)` runs at
-most two of each, and one of each on a machine with a single core. Leaving it out keeps
+`Projects.parallelism` sets a ceiling on that pool. `Projects.parallelism(2)` runs at
+most two units of work, and one on a machine with a single core. Leaving it out keeps
 the core count. A second call replaces the ceiling. Zero and a negative number fail
 when the graph is built.
 

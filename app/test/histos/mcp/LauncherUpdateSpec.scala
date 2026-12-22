@@ -94,7 +94,7 @@ object LauncherUpdateSpec extends HistosSpec:
             )
             .provideSome[Scope](
               Loader.durable,
-              Resolve.coursier,
+              Resolve.offline(coursier.cache.CacheDefaults.location.toPath),
               ZLayer.succeed(ContentStore.in(cache)),
               IvyRoot.ivy2Local,
               DoctorSurface.reads,

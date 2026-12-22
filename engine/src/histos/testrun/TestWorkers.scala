@@ -15,7 +15,7 @@ import zio.{Exit, IO, Queue, Ref, Scope, Semaphore, UIO, ZIO, ZLayer}
 import zio.stream.{Take, ZPipeline, ZStream}
 
 /** Resident JVM test workers. A warm worker skips the JVM start a one-shot child pays on every full test. The pool
-  * stays inside the process parallelism so a finished suite does not keep a JVM for every module.
+  * stays inside the shared pool so a finished suite does not keep a JVM for every module.
   */
 private[histos] trait TestWorkers:
   def run(request: ChildRequest, note: ProviderNote): ZStream[Any, ChildError, ChildEvent]
@@ -29,7 +29,7 @@ private[histos] object TestWorkers:
     ZLayer.scoped(make(limit))
 
   def make: ZIO[Scope, Nothing, TestWorkers] =
-    make(Parallelism.default.process)
+    make(Parallelism.default.width)
 
   def make(limit: Int): ZIO[Scope, Nothing, TestWorkers] =
     ZIO.scopeWith: scope =>
@@ -43,7 +43,7 @@ private[histos] object TestWorkers:
       yield Live(scope, held, start, freed, limit.max(1))
 
   def provide[R, E, A](effect: ZIO[R & TestWorkers, E, A]): ZIO[R, E, A] =
-    provide(Parallelism.default.process)(effect)
+    provide(Parallelism.default.width)(effect)
 
   def provide[R, E, A](limit: Int)(effect: ZIO[R & TestWorkers, E, A]): ZIO[R, E, A] =
     ZIO.scoped(

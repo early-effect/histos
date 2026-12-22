@@ -27,9 +27,7 @@ import histos.workspace.{IoFailure, IoFault, Workspace}
 import histos.zinc.{CompilerStarts, Compilers}
 import histos.{Dep, DepKind, ProjectName, ScalaVersion}
 
-import java.net.URI
 import java.net.URLClassLoader
-import java.net.http.{HttpClient, HttpRequest, HttpResponse}
 import java.nio.charset.StandardCharsets
 import java.nio.file.{Files, Path, StandardCopyOption}
 import java.util.zip.{ZipEntry, ZipOutputStream}
@@ -214,7 +212,7 @@ object PluginCompileSupport:
         val dest = root.resolve("bootstrap/compiler").resolve(name)
         ZIO
           .attemptBlocking {
-            copyOrFetch(pinned, source, dest).map { _ =>
+            copyOrFetch(source, dest).map { _ =>
               val bytes = Files.readAllBytes(dest)
               HostToolEntry(
                 pinned.role,
@@ -228,43 +226,20 @@ object PluginCompileSupport:
           .flatMap(ZIO.fromEither)
       }
 
-  /** The coursier cache when it already has the jar. Maven Central otherwise. */
-  private def copyOrFetch(pinned: Pinned, source: Path, dest: Path): Either[HostCompilerError, Unit] =
+  /** The host Coursier cache. A missing jar fails the test. */
+  private def copyOrFetch(source: Path, dest: Path): Either[HostCompilerError, Unit] =
     Files.createDirectories(dest.getParent)
     if Files.isRegularFile(source) then
       Files.copy(source, dest, StandardCopyOption.REPLACE_EXISTING)
       Right(())
-    else fetch(pinned, dest)
-
-  private def fetch(pinned: Pinned, dest: Path): Either[HostCompilerError, Unit] =
-    val group = pinned.organization.replace('.', '/')
-    val uri   = URI.create(
-      s"https://repo1.maven.org/maven2/$group/${pinned.name}/${pinned.revision}/${pinned.name}-${pinned.revision}.jar"
-    )
-    val client   = HttpClient.newBuilder().followRedirects(HttpClient.Redirect.NORMAL).build()
-    val response = client.send(
-      HttpRequest.newBuilder(uri).header("User-Agent", "histos-test").GET().build(),
-      HttpResponse.BodyHandlers.ofInputStream(),
-    )
-    val body = response.body()
-    try
-      if response.statusCode() == 200 then
-        val partial = dest.resolveSibling(dest.getFileName.toString + ".part")
-        Files.copy(body, partial, StandardCopyOption.REPLACE_EXISTING)
-        Files.move(partial, dest, StandardCopyOption.REPLACE_EXISTING)
-        Right(())
-      else Left(HostCompilerError.Io(IoFailure(dest, IoFault.Read)))
-    finally body.close()
+    else Left(HostCompilerError.Io(IoFailure(source, IoFault.Read)))
 
   private def maven(organization: String, name: String, revision: String): Path =
     val group = organization.replace('.', '/')
     cacheRoot.resolve(s"$group/$name/$revision/$name-$revision.jar")
 
   private def cacheRoot: Path =
-    val home = Path.of(sys.props.getOrElse("user.home", "."))
-    val mac  = home.resolve("Library/Caches/Coursier/v1/https/repo1.maven.org/maven2")
-    val nix  = home.resolve(".cache/coursier/v1/https/repo1.maven.org/maven2")
-    if Files.isDirectory(mac) then mac else nix
+    coursier.cache.CacheDefaults.location.toPath.resolve("https/repo1.maven.org/maven2")
 
   /** A stale class file throws inside `invoke`, and reflection wraps that in `InvocationTargetException`. The linkage
     * error is the failure. Anything else is a fixture that could not be read.

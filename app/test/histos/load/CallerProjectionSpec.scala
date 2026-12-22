@@ -332,5 +332,5 @@ object CallerProjectionSpec extends HistosSpec:
         )
       yield result
     }
-    ZIO.withSystem(zio.System.SystemLive)(effect).provide(Resolve.coursier)
+    ZIO.withSystem(zio.System.SystemLive)(effect).provide(Resolve.offline(coursier.cache.CacheDefaults.location.toPath))
 end CallerProjectionSpec

@@ -86,24 +86,24 @@ object DaemonScratchSpec extends HistosSpec:
       log: Path,
       command: List[String] = List("server"),
       toolchain: String = version,
-  ): ZIO[Any, Throwable, Process] =
-    ZIO.attemptBlocking:
-      val java = Path.of(System.getProperty("java.home"), "bin", "java")
-      val args = List(
-        java.toString,
-        Toolchain.NativeAccess,
-        s"-Djava.io.tmpdir=$temporary",
-        "-cp",
-        System.getProperty("java.class.path"),
-        "histos.cli.Main",
-      ) ++ command
-      val builder =
-        new ProcessBuilder(args*).directory(repo.toFile).redirectErrorStream(true).redirectOutput(log.toFile)
-      val env = builder.environment()
-      val _   = env.put("HISTOS_VERSION", toolchain)
-      val _   = env.put("XDG_CACHE_HOME", repo.resolve("cache").toString)
-      val _   = env.remove("HISTOS_CACHE_URI")
-      builder.start()
+  ): ZIO[zio.Scope, Throwable, Process] =
+    MavenStub.open.flatMap: stub =>
+      ZIO.attemptBlocking:
+        val java = Path.of(System.getProperty("java.home"), "bin", "java")
+        val args = List(
+          java.toString,
+          Toolchain.NativeAccess,
+          s"-Djava.io.tmpdir=$temporary",
+          "-cp",
+          System.getProperty("java.class.path"),
+          "histos.cli.Main",
+        ) ++ command
+        val builder =
+          new ProcessBuilder(args*).directory(repo.toFile).redirectErrorStream(true).redirectOutput(log.toFile)
+        val env = builder.environment()
+        val _   = env.put("HISTOS_VERSION", toolchain)
+        stub.isolate(env, repo.resolve("cache"))
+        builder.start()
 
   private def compile(socket: Path, call: Call): IO[IOException, Unit] =
     Client

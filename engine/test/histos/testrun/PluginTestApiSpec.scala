@@ -5,6 +5,7 @@ import histos.build.{BuildNode, ExecutionError}
 import histos.jdk.Sha256Digest
 import histos.plugin.SourceSet
 import histos.resolve.{
+  CachedResolve,
   Classpath,
   ClasspathScope,
   Repositories,
@@ -121,7 +122,7 @@ object PluginTestApiSpec extends HistosSpec:
   private def oldApi(path: Path): Boolean =
     Option(path.getFileName).exists(_.toString == "histos-api-old.jar")
 
-  private val resolver: ZLayer[Any, Nothing, Resolve] = Resolve.coursier >>> ZLayer.scoped:
+  private val resolver: ZLayer[Any, Nothing, Resolve] = CachedResolve.layer >>> ZLayer.scoped:
     for
       repo <- Workspace.work("old-test-api").catchAll(error => ZIO.dieMessage(error.message))
       host <- ScalacClasspath.hostApi(repo).catchAll(error => ZIO.dieMessage(error.message))

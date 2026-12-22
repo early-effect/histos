@@ -375,28 +375,35 @@ object Session:
             )
             .flatMap: consent =>
               val width = loaded match
-                case Right(Some(have)) => Parallelism.of(have.graph.parallelism).cpu
-                case _                 => Parallelism.default.cpu
-              histos.zinc.CompileMemo.provide(
-                histos.zinc.Compilers.provide(width)(
-                  Perform
-                    .run(
-                      repo,
-                      apiJar,
-                      loaded,
-                      machine,
-                      desk.runs,
-                      track = true,
-                      shown,
-                      call,
-                      say,
-                      sessionEdges(repo, apiJar, machine, desk)(say),
-                      consent,
-                      lock = choice.mode,
-                    )
-                    .provideSomeLayer(zio.ZLayer.succeed(report) ++ histos.format.Formatters.live)
+                case Right(Some(have)) => Parallelism.of(have.graph.parallelism).width
+                case _                 => Parallelism.default.width
+              val pool =
+                loaded match
+                  case Right(Some(have)) => ZIO.succeed(have.plugins.pool)
+                  case _                 => histos.schedule.Pool.make(width)
+              pool.flatMap: held =>
+                histos.zinc.CompileMemo.provide(
+                  histos.zinc.Compilers.provide(width)(
+                    Perform
+                      .run(
+                        repo,
+                        apiJar,
+                        loaded,
+                        machine,
+                        desk.runs,
+                        track = true,
+                        shown,
+                        call,
+                        say,
+                        sessionEdges(repo, apiJar, machine, desk)(say),
+                        consent,
+                        lock = choice.mode,
+                      )
+                      .provideSomeLayer(
+                        zio.ZLayer.succeed(report) ++ histos.format.Formatters.live ++ zio.ZLayer.succeed(held)
+                      )
+                  )
                 )
-              )
         }
     }
 

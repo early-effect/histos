@@ -1,6 +1,6 @@
 package histos.scalafix
 
-import histos.resolve.{ResolutionService, Resolve}
+import histos.resolve.{CachedResolve, ResolutionService, Resolve}
 import histos.scalafix.ScalafixError
 import histos.suite.HistosSpec
 import histos.workspace.Workspace
@@ -19,7 +19,7 @@ object ScalafixRunSpec extends HistosSpec:
         for
           repo <- Workspace.work("histos-scalafix-off").foldZIO(failure => ZIO.dieMessage(failure.message), ZIO.succeed)
           built <- ZIO.fromEither(graph).mapError(_.toString)
-          exit  <- ScalafixRun.run(repo, built, check = true).provide(Resolve.coursier).either
+          exit  <- ScalafixRun.run(repo, built, check = true).provide(CachedResolve.layer).either
         yield assertTrue(exit == Left(ScalafixError.NotDeclared))
       }
     },
@@ -39,8 +39,8 @@ object ScalafixRunSpec extends HistosSpec:
             Files.writeString(repo.resolve("histos.scala"), "unused\n")
           }.orDie
           built <- ZIO.fromEither(graph).mapError(_.toString)
-          _     <- ResolutionService.open(repo, built).provide(Resolve.coursier).mapError(_.message)
-          text  <- ScalafixRun.run(repo, built, check = true).provide(Resolve.coursier).mapError(_.message)
+          _     <- ResolutionService.open(repo, built).provide(CachedResolve.layer).mapError(_.message)
+          text  <- ScalafixRun.run(repo, built, check = true).provide(CachedResolve.layer).mapError(_.message)
         yield assertTrue(text == "scalafix check passed")
       }
     },

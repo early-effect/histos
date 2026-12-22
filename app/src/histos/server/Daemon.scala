@@ -532,9 +532,9 @@ object Daemon:
             )
             .unit
           width = Parallelism.of(graph.parallelism)
-          _ <- histos.testrun.TestWorkers.provide(width.process)(
+          _ <- histos.testrun.TestWorkers.provide(width.width)(
             histos.zinc.CompileMemo.provide(
-              histos.zinc.Compilers.provide(width.cpu)(
+              histos.zinc.Compilers.provide(width.width)(
                 accept(
                   channel,
                   repo,
@@ -548,7 +548,7 @@ object Daemon:
                   runs,
                   machine,
                   build,
-                ).provideSomeLayer(ZLayer.succeed(report))
+                ).provideSomeLayer(ZLayer.succeed(report) ++ ZLayer.succeed(plugins.pool))
               )
             )
           )

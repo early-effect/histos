@@ -17,8 +17,8 @@ final case class Repositories(first: Repository, rest: List[Repository]):
 object BuildResolvers:
   /** Central's snapshot repository. A trailing slash is the same repository.
     */
-  private[histos] val snapshots: Repository =
-    Repository.Maven(RepoUrl.trusted("https://central.sonatype.com/repository/maven-snapshots/"))
+  private[histos] def snapshots: Repository =
+    Repository.Maven(RepoUrl.trusted(MavenCentral.snapshots))
 
   /** Ivy local, then the resolvers this build listed, then Sonatype snapshots, then Central. A repository already
     * present keeps the earlier place.

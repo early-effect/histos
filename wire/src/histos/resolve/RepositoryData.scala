@@ -46,7 +46,9 @@ object Repository:
   def serves(repository: Repository, url: String): Boolean =
     repository match
       case Central =>
-        canonical(url).startsWith("https://repo1.maven.org/maven2/")
+        val artifact = canonical(url)
+        artifact.startsWith(canonical(MavenCentral.published) + "/") ||
+        artifact.startsWith(canonical(MavenCentral.root) + "/")
       case IvyLocal =>
         canonical(url).contains("/.ivy2/local/")
       case Maven(root, _) =>

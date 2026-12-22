@@ -4,7 +4,15 @@ import histos.cache.{ContentStore, LinkerStarts}
 import histos.jdk.{JdkRuntime, Machine, Sha256, Toolchain, ToolchainError}
 import histos.pack.MainClass
 import histos.process.{ChildError, ChildProcess, ChildRequest}
-import histos.resolve.{DependencyLock, LockedTools, Repositories, ResolutionService, Resolve, ResolveError}
+import histos.resolve.{
+  CachedResolve,
+  DependencyLock,
+  LockedTools,
+  Repositories,
+  ResolutionService,
+  Resolve,
+  ResolveError,
+}
 import histos.schedule.{CacheError, RemoteCache}
 import histos.suite.HistosSpec
 import histos.workspace.{IoFailure, IoFault, ManagedRoots, Workspace}
@@ -539,7 +547,7 @@ object JsProductsSpec extends HistosSpec:
               ZLayer.succeed(LinkerStarts(starts)) ++ RemoteCache.off
           )
         yield result
-      .provideSomeLayer[histos.zinc.Compilers](Resolve.coursier)
+      .provideSomeLayer[histos.zinc.Compilers](CachedResolve.layer)
 
   private def compile(
       root: Path,

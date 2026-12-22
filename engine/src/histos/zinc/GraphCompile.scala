@@ -25,7 +25,7 @@ import histos.resolve.{
   Resolve,
   ToolInput,
 }
-import histos.schedule.{Histos, Outcome, Parallelism, RemoteCache, StepFailure}
+import histos.schedule.{Histos, Outcome, Parallelism, Pool, RemoteCache, StepFailure}
 import histos.workspace.{IoFailure, IoFault}
 import histos.{Module, Platform, ProjectGraph, ProjectName, ScalaVersion}
 
@@ -151,7 +151,7 @@ object GraphCompile:
       names: List[ProjectName],
       platform: Option[Platform],
   ): ZStream[Resolve & ContentStore & ResolutionService & RemoteCache, GraphCompileError, CompileFeed] =
-    fresh(Parallelism.of(session.graph.parallelism).cpu)(
+    fresh(Parallelism.of(session.graph.parallelism).width)(
       watch(
         session.repo,
         session.graph,
@@ -243,7 +243,7 @@ object GraphCompile:
       platform: Option[Platform],
   ): ZStream[Resolve & ContentStore & RemoteCache, GraphCompileError, CompileFeed] =
     fresh[Resolve & ContentStore & CompilerStarts & RemoteCache, CompileFeed](
-      Parallelism.of(graph.parallelism).cpu
+      Parallelism.of(graph.parallelism).width
     )(
       consoleCounted(repo, graph, names, jdk, native, platform, _ => ZIO.unit)
     ).provideSomeLayer(CompilerStarts.live)
@@ -344,7 +344,7 @@ object GraphCompile:
         .open(repo, graph)
         .mapError(GraphCompileError.Lock(_))
         .map: report =>
-          fresh(Parallelism.of(graph.parallelism).cpu)(
+          fresh(Parallelism.of(graph.parallelism).width)(
             watch(
               repo,
               graph,
@@ -479,7 +479,7 @@ object GraphCompile:
               jdk,
               native,
               hold,
-              Parallelism(64, 64, 64),
+              Parallelism(64),
               inside = inside,
             ).provideSomeLayer(CompilerStarts.live ++ ZLayer.succeed(report))
           )
@@ -557,13 +557,16 @@ object GraphCompile:
                 offer,
                 after,
               )
-              ZIO
-                .serviceWithZIO[Histos](_.start(goal))
-                .provideSome[Fed & zio.Scope](
-                  ZLayer.succeed(parallelism),
-                  Histos.live,
-                )
-                .flatMap(_.outcome)
+              Pool
+                .resident(parallelism)
+                .flatMap: pool =>
+                  ZIO
+                    .serviceWithZIO[Histos](_.start(goal))
+                    .provideSome[Fed & zio.Scope](
+                      ZLayer.succeed(pool),
+                      Histos.live,
+                    )
+                    .flatMap(_.outcome)
             _ <- outcome match
               case Outcome.Done(_)          => end(emit, None)
               case Outcome.Failed(failures) =>
@@ -631,8 +634,8 @@ object GraphCompile:
   private[zinc] def compileCell(
       run: CellRun
   ): ZIO[Fed, GraphCompileError, String] =
-    val CellRun(plan, module, version, platform, upstreams, hold, offer, released) = run
-    def tell(feed: CompileFeed): UIO[Unit]                                         =
+    val CellRun(plan, module, version, platform, upstreams, hold, offer) = run
+    def tell(feed: CompileFeed): UIO[Unit]                               =
       ZIO.attemptBlockingInterrupt(offer(feed)).orDie
     val hear  = (problem: CompileProblem) => offer(CompileFeed.Diagnostic(module.name, version, platform, problem))
     val pulse = (step: CompilePulse) => offer(CompileFeed.Pulse(module.name, version, platform, step))
@@ -661,7 +664,7 @@ object GraphCompile:
                 tell(CompileFeed.Miss(module.name, version, platform, change))
               case None => ZIO.unit
             tell(CompileFeed.Cache(module.name, version, platform, result.note)) *> noted *>
-              tell(CompileFeed.Done(result.cell)) *> released.as(ScheduleCells.render(paths)),
+              tell(CompileFeed.Done(result.cell)).as(ScheduleCells.render(paths)),
         )
 
   private def reported(

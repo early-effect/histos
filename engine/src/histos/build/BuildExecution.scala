@@ -248,7 +248,9 @@ final class BuildExecution[R, E](leaves: ExecutionLeaves[R, E], scheduler: Histo
       case BuildNode.Generate(task)   => StepId.Plugin(task)
       case BuildNode.Link(cell, mode) =>
         StepId.Work(s"link ${cell.module.value} ${cell.version.value} ${cell.platform.token} $mode")
-    StepInfo(id, Chunk.empty, Set(Need.Cpu))
+    node match
+      case BuildNode.Generate(_) => StepInfo(id, Chunk.empty, Set(Need.Cpu), metered = false)
+      case _                     => StepInfo(id, Chunk.empty, Set(Need.Cpu))
 end BuildExecution
 
 object BuildExecution:

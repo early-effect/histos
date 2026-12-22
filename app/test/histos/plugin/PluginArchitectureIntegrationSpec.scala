@@ -202,7 +202,7 @@ object PluginArchitectureIntegrationSpec extends HistosSpec:
                 .mapError(LoadError.HostCompiler(_))
             )
         )
-        .provideSome[Scope](Resolve.coursier)
+        .provideSome[Scope](Resolve.offline(coursier.cache.CacheDefaults.location.toPath))
     yield files
 
   /** A zip `BuildClasspath.distribution` accepts: program class, nested api jar, and the packaged compiler entries. */

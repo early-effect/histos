@@ -392,7 +392,7 @@ object Projects:
     */
   def jobTimeout(value: JobTimeout): Organized = Organized.empty.jobTimeout(value)
 
-  /** Caps each resource class. Omission is one permit per core. A second call replaces the ceiling. `max` is at least 1.
+  /** Caps the shared pool. Omission is one permit per core. A second call replaces the ceiling. `max` is at least 1.
     */
   def parallelism(max: Int): Organized = Organized.empty.parallelism(max)
 
@@ -1250,7 +1250,7 @@ final class Organized private (settings: Organized.Settings):
   def jobTimeout(value: JobTimeout): Organized =
     ci(settings.ci.copy(timeout = value))
 
-  /** Caps each resource class at `max`. A second call replaces the ceiling. `max` is at least 1. */
+  /** Caps the shared pool at `max`. A second call replaces the ceiling. `max` is at least 1. */
   def parallelism(max: Int): Organized =
     Organized(settings.copy(parallelism = Some(max)))
 

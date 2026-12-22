@@ -389,23 +389,25 @@ object Program:
         Set(Need.Process),
       )
       execute(
+        Parallelism.of(run.graph.parallelism),
         Step.local[Unit](info)(
           one(run)
             .runForeach(emit)
             .provideSome[Resolve & RemoteCache](
               zio.ZLayer.succeed(tools)
             )
-        )
+        ),
       )
 
   private def execute[A](
-      goal: Step[Resolve & RemoteCache, ProgramError, A]
+      parallelism: Parallelism,
+      goal: Step[Resolve & RemoteCache, ProgramError, A],
   ): ZIO[Resolve & RemoteCache, ProgramError, A] =
     ZIO.scoped:
       ZIO
         .serviceWithZIO[Histos](_.start(goal))
         .flatMap(_.outcome)
-        .provideSome[Resolve & RemoteCache & zio.Scope](Parallelism.live >>> Histos.live)
+        .provideSome[Resolve & RemoteCache & zio.Scope](Histos.resident(parallelism))
         .flatMap:
           case Outcome.Done(value)      => ZIO.succeed(value)
           case Outcome.Failed(failures) =>

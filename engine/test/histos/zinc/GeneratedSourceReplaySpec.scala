@@ -16,7 +16,7 @@ import histos.jdk.{JdkMajor, JdkRuntime, JdkVersion, Sha256, Sha256Digest}
 import histos.load.{CommittedOutputs, PluginCompileSupport, PluginProducts, ProductError, ProductRequest, RestoreResult}
 import histos.native.NativeOrigin
 import histos.plugin.*
-import histos.resolve.{Resolve, ResolutionService}
+import histos.resolve.{CachedResolve, Resolve, ResolutionService}
 import histos.schedule.{ActionCache, Histos, Parallelism, RemoteCache}
 import histos.suite.HistosSpec
 import histos.toolchain.RuntimeIdentity
@@ -75,9 +75,7 @@ object GeneratedSourceReplaySpec extends HistosSpec:
             lock       <- resolution.current
             starts     <- Ref.make(0)
             services   <- (Compilers.live ++ CompileMemo.live).build
-            scheduler  <- Histos.live.build
-              .provideSomeLayer[Scope](ZLayer.succeed(Parallelism.default))
-              .map(_.get[Histos])
+            scheduler  <- Histos.of(Parallelism.default).build.map(_.get[Histos])
             home  = Path.of(sys.props.getOrElse("java.home", "."))
             floor = JdkVersion.trusted("25", JdkMajor.trusted(25))
             jdk   = JdkRuntime(
@@ -177,7 +175,7 @@ object GeneratedSourceReplaySpec extends HistosSpec:
             reusedStarts == 2,
           )
         }
-        .provide(Resolve.coursier)
+        .provide(CachedResolve.layer)
     }
   )
 

@@ -5,7 +5,7 @@ import histos.js.{JsLinkRequest, JsProducts}
 import histos.load.{PluginFault, PluginRuntime, TaskInvocation}
 import histos.plugin.{PluginArgs, PluginEvents, SourceSet}
 import histos.resolve.{LockedTools, ResolutionService, Resolve}
-import histos.schedule.{ActionCache, Histos, Parallelism, RemoteCache}
+import histos.schedule.{ActionCache, Histos, Parallelism, Pool, RemoteCache}
 import histos.testrun.{ModuleTest, ModuleTestError, SessionFeed, TestCompile, TestFailures, TestRun, TestWorkers}
 import histos.zinc.{CompileMemo, CompilerStarts, Compilers, GraphCompile}
 import histos.{CompilationStage, Module}
@@ -47,7 +47,7 @@ final class BuildRuntime private (
 end BuildRuntime
 
 object BuildRuntime:
-  private[build] type Env = GraphCompile.Fed & ActionCache & LinkerStarts & TestWorkers
+  private[build] type Env = GraphCompile.Fed & ActionCache & LinkerStarts & TestWorkers & Pool
 
   def compileRoots(
       graph: histos.ProjectGraph,
@@ -110,7 +110,7 @@ object BuildRuntime:
     val linker    = ambient.getDynamic[LinkerStarts]
     val compilers = (pool, memo) match
       case (Some(found), Some(remembered)) => ZLayer.succeed(found) ++ ZLayer.succeed(remembered)
-      case _                               => Compilers.live(parallelism.cpu) ++ CompileMemo.live
+      case _                               => Compilers.live(parallelism.width) ++ CompileMemo.live
     val counted = starts match
       case Some(found) => ZLayer.succeed(found)
       case None        => CompilerStarts.live
@@ -134,15 +134,16 @@ object BuildRuntime:
       compilers  <- resident(ambient, parallelism).build
       workers    <- ambient.getDynamic[TestWorkers] match
         case Some(found) => ZIO.succeed(found)
-        case None        => TestWorkers.make(parallelism.process)
-      scheduler <- (ZLayer.succeed(parallelism) >>> Histos.live).build
+        case None        => TestWorkers.make(parallelism.width)
+      pool      <- Pool.resident(parallelism)
+      scheduler <- (ZLayer.succeed(pool) >>> Histos.live).build
       services = ZEnvironment(
         resolve,
         store,
         resolution,
         remote,
         cache.getOrElse(ContentStore.actions(store)),
-      ) ++ ZEnvironment(workers) ++ compilers
+      ) ++ ZEnvironment(workers) ++ ZEnvironment(pool) ++ compilers
       leaves = ExecutionLeaves[Env, ExecutionError](
         GraphCompile.stage,
         TestCompile.stage,

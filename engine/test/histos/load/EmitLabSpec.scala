@@ -2,7 +2,7 @@ package histos.load
 
 import histos.cache.ContentStore
 import histos.plugin.{PluginArgs, PluginId, PluginTaskId, TaskDep, TaskName}
-import histos.resolve.{ResolutionService, Resolve}
+import histos.resolve.{CachedResolve, ResolutionService, Resolve}
 import histos.schedule.ActionCache
 import histos.suite.HistosSpec
 import histos.workspace.{ManagedRoots, Workspace}
@@ -51,7 +51,7 @@ object EmitLabSpec extends HistosSpec:
         )
       }
     }
-  ).provide(Resolve.coursier) @@ TestAspect.withLiveClock @@ TestAspect.timeout(10.minutes)
+  ).provide(CachedResolve.layer) @@ TestAspect.withLiveClock @@ TestAspect.timeout(10.minutes)
 
   private def hostFacts: zio.UIO[Unit] =
     ZIO.foreachDiscard(List("user.home", "os.name", "os.arch", "java.home")): key =>

@@ -1,6 +1,6 @@
 package histos.schedule
 
-import histos.step.{Need, Step, StepId, StepInfo, StepKind, StepVisitor, Stored, StoredError}
+import histos.step.{Step, StepId, StepInfo, StepKind, StepVisitor, Stored, StoredError}
 
 import zio.{
   Cause,
@@ -13,8 +13,9 @@ import zio.{
   Queue,
   Ref,
   Scope,
-  Semaphore,
+  Tag,
   UIO,
+  ULayer,
   URIO,
   ZIO,
   ZLayer,
@@ -50,12 +51,23 @@ trait Histos:
 end Histos
 
 object Histos:
-  val live: ZLayer[Parallelism, Nothing, Histos] =
-    ZLayer.scoped[Parallelism]:
+  val live: ZLayer[Pool, Nothing, Histos] =
+    ZLayer.scoped:
       for
-        parallelism <- ZIO.service[Parallelism]
-        source      <- FiberRef.make(Source.Ran)
-      yield HistosLive(parallelism, source)
+        pool   <- ZIO.service[Pool]
+        source <- FiberRef.make(Source.Ran)
+      yield HistosLive(pool, source)
+
+  def of(parallelism: Parallelism): ULayer[Histos] =
+    Pool.layer(parallelism) >>> live
+
+  /** Reuse the process pool when one is already in the environment. A miss opens a pool of `parallelism`. */
+  def resident(parallelism: Parallelism)(using Tag[Pool]): ZLayer[Any, Nothing, Histos] =
+    ZLayer.scoped:
+      for
+        pool  <- Pool.resident(parallelism)
+        built <- (ZLayer.succeed(pool) >>> live).build
+      yield built.get[Histos]
 
   /** Scheduler actions carry text. The codec is the cache's text form. */
   given Stored[String] with
@@ -70,7 +82,7 @@ object Histos:
 end Histos
 
 private final class HistosLive(
-    parallelism: Parallelism,
+    pool: Pool,
     source: FiberRef[Source],
 ) extends Histos:
   private[schedule] def note(origin: Source): UIO[Unit] =
@@ -78,15 +90,11 @@ private final class HistosLive(
 
   def start[R, E, A](goal: Step[R, E, A]): URIO[R & Scope, Running[E, A]] =
     for
-      cpu     <- Semaphore.make(parallelism.cpu.max(1))
-      io      <- Semaphore.make(parallelism.io.max(1))
-      process <- Semaphore.make(parallelism.process.max(1))
-      limits = Limits(cpu, io, process)
       gates  <- Ref.make(Map.empty[StepId, Promise[StepFailure[E], Chunk[Byte]]])
       events <- Queue.unbounded[StepEvent[E]]
       done   <- Promise.make[Nothing, Outcome[E, A]]
       _      <- ZIO.addFinalizer(events.shutdown)
-      _      <- eval(goal, limits, gates, events)
+      _      <- eval(goal, gates, events)
         .foldCauseZIO(
           cause =>
             if cause.isInterrupted then ZIO.failCause(cause)
@@ -112,7 +120,6 @@ private final class HistosLive(
 
   private def eval[R, E, A](
       step: Step[R, E, A],
-      limits: Limits,
       gates: Ref[Map[StepId, Promise[StepFailure[E], Chunk[Byte]]]],
       events: Queue[StepEvent[E]],
   ): ZIO[R, StepFailure[E], A] =
@@ -122,15 +129,15 @@ private final class HistosLive(
       ): ZIO[R, StepFailure[E], B] =
         leaf.stored match
           case Some(codec) =>
-            shared(leaf.info.id, codec, runLeaf(leaf, limits, events), gates)
-          case None => runLeaf(leaf, limits, events)
+            shared(leaf.info.id, codec, runLeaf(leaf, events), gates)
+          case None => runLeaf(leaf, events)
       def onZip[B, C, K <: StepKind](
           left: Step.Of[R, E, B, K],
           right: Step.Of[R, E, C, K],
       ): ZIO[R, StepFailure[E], (B, C)] =
         for
-          leftFiber  <- eval(left, limits, gates, events).exit.fork
-          rightFiber <- eval(right, limits, gates, events).exit.fork
+          leftFiber  <- eval(left, gates, events).exit.fork
+          rightFiber <- eval(right, gates, events).exit.fork
           first      <- leftFiber.join
           second     <- rightFiber.join
           result     <- (first, second) match
@@ -143,24 +150,23 @@ private final class HistosLive(
           inner: Step.Of[R, E, B, K],
           f: B => C,
       ): ZIO[R, StepFailure[E], C] =
-        eval(inner, limits, gates, events).map(f)
+        eval(inner, gates, events).map(f)
       def onThen[B, C](
           chain: Step.Then[R, E, B, C]
       ): ZIO[R, StepFailure[E], C] =
         shared(
           chain.info.id,
           chain.storedOut,
-          runThen(chain, limits, gates, events),
+          runThen(chain, gates, events),
           gates,
         ))
 
   private def runThen[R, E, A, B](
       step: Step.Then[R, E, A, B],
-      limits: Limits,
       gates: Ref[Map[StepId, Promise[StepFailure[E], Chunk[Byte]]]],
       events: Queue[StepEvent[E]],
   ): ZIO[R, StepFailure[E], B] =
-    eval(step.upstream, limits, gates, events).foldCauseZIO(
+    eval(step.upstream, gates, events).foldCauseZIO(
       cause =>
         val upstream =
           identityOf(step.upstream).getOrElse(StepId.Work("upstream"))
@@ -171,7 +177,7 @@ private final class HistosLive(
         val started = java.lang.System.nanoTime()
         source.set(Source.Ran) *>
           events.offer(StepEvent.Started(step.info.id)).ignore *>
-          limited(step.info, limits)(
+          limited(step.info)(
             step
               .next(value)
               .mapError(error => StepFailure.Failed(step.info.id, Cause.fail(error)))
@@ -193,13 +199,12 @@ private final class HistosLive(
 
   private def runLeaf[R, E, A](
       leaf: Step.Leaf[R, E, A, ?],
-      limits: Limits,
       events: Queue[StepEvent[E]],
   ): ZIO[R, StepFailure[E], A] =
     val started = java.lang.System.nanoTime()
     source.set(Source.Ran) *>
       events.offer(StepEvent.Started(leaf.info.id)).ignore *>
-      limited(leaf.info, limits)(
+      limited(leaf.info)(
         leaf.run.mapError(error => StepFailure.Failed(leaf.info.id, Cause.fail(error)))
       ).tapBoth(
         failure => events.offer(StepEvent.Stopped(failure)).ignore,
@@ -244,13 +249,10 @@ private final class HistosLive(
                 value => mine.succeed(codec.encode(value)).as(value),
               )
 
-  private def limited[R, E, A](info: StepInfo, limits: Limits)(
+  private def limited[R, E, A](info: StepInfo)(
       body: ZIO[R, E, A]
   ): ZIO[R, E, A] =
-    val order = List(Need.Cpu, Need.Io, Need.Process).filter(need =>
-      info.needs.contains(need) || (info.needs.isEmpty && need == Need.Cpu)
-    )
-    order.foldLeft(body)((effect, need) => limits.of(need).withPermit(effect))
+    if info.metered then pool.withPermit(body) else body
 
   private def identityOf[R, E, A](step: Step[R, E, A]): Option[StepId] =
     step.visit(new StepVisitor[R, E, [X] =>> Option[StepId]]:
@@ -268,14 +270,3 @@ private final class HistosLive(
       def onThen[B, C](chain: Step.Then[R, E, B, C]): Option[StepId] =
         Some(chain.info.id))
 end HistosLive
-
-private final case class Limits(
-    cpu: Semaphore,
-    io: Semaphore,
-    process: Semaphore,
-):
-  def of(need: Need): Semaphore =
-    need match
-      case Need.Cpu     => cpu
-      case Need.Io      => io
-      case Need.Process => process

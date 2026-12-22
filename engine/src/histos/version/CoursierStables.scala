@@ -2,7 +2,7 @@ package histos.version
 
 import histos.central.MavenModule
 import histos.format.FormatError
-import histos.resolve.{BuildResolvers, Repository, ResolveError}
+import histos.resolve.{BuildResolvers, MavenCentral, Repository, ResolveError}
 import histos.Resolver
 
 import zio.{IO, ZIO}
@@ -107,7 +107,7 @@ object CoursierStables:
 
   private def toCoursier(repository: Repository): IO[BumpFault, coursier.core.Repository] =
     repository match
-      case Repository.Central                 => ZIO.succeed(coursier.Repositories.central)
+      case Repository.Central                 => ZIO.succeed(coursier.MavenRepository(MavenCentral.root))
       case Repository.IvyLocal                => ZIO.succeed(coursier.LocalRepositories.ivy2Local)
       case Repository.Maven(url, credentials) =>
         credentials match

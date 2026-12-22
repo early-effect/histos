@@ -2,7 +2,7 @@ package histos
 
 import _root_.scala.annotation.publicInBinary
 
-/** A ceiling on how many steps of one resource class may run at once. The core count is the other bound. */
+/** A ceiling on how many units of work may run at once. The core count is the other bound. */
 opaque type ParallelismMax = Int
 
 object ParallelismMax:
