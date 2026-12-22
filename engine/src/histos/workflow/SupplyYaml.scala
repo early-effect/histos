@@ -40,7 +40,7 @@ object SupplyYaml:
         Some(
           (List(
             s"  $name:"
-          ) ++ Workflow.afterVerify(upstream, Workflow.onDefaultPush) ++ List(
+          ) ++ Workflow.afterVerify(graph, upstream, Workflow.onDefaultPush) ++ List(
             s"    runs-on: ${Workflow.runner}"
           ) ++ Workflow.jobLimit(graph) ++ List(
             "    permissions:"

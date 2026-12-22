@@ -423,7 +423,7 @@ object VerifyJobSpec extends HistosSpec:
         },
       )
     },
-    test("verify-client runs beside verify") {
+    test("a toolchain ship runs verify-client and omits the jar verify job") {
       val launcher = module("launcher", Jvm)(ScalaVersion("3.10.1")).assembly(histos.MainClass("tool.Main"))
       val client   = module("client", histos.Native)(ScalaVersion("3.10.1"))
         .clang(histos.ClangMajor(21))
@@ -432,14 +432,18 @@ object VerifyJobSpec extends HistosSpec:
       val suite   = VerifyTask.InProcess(JobName("test"), VerifyRun.Tests(TestSelection()))
       val graph   =
         Projects.runnerTools(llvm).verify(suite).projectTasksIn(TaskProjection.Together)(catalog, launcher, client)
-      assertTrue(render(graph, NpmLock.Absent).exists { body =>
-        val jar    = slice(body, "verify")
-        val linked = slice(body, "verify-client")
-        jar.contains("needs: [merge-tree]") &&
-        linked.contains("needs: [merge-tree]") &&
-        !linked.contains("needs.verify") &&
-        linked.contains("./histos verify") && !linked.contains("verify &")
-      })
+      assertTrue(
+        graph.map(Workflow.requiredJobs) == Right(List("verify-client")),
+        render(graph, NpmLock.Absent).exists { body =>
+          val linked = slice(body, "verify-client")
+          slice(body, "verify").isEmpty &&
+          linked.contains("needs: [merge-tree]") &&
+          !linked.contains("client: \"false\"") &&
+          linked.contains("./histos verify") && !linked.contains("verify &") &&
+          linked.contains("Record the verified pull request tree") &&
+          slice(body, "merge-tree").contains("check_name=verify-client")
+        },
+      )
     },
     test("a focused test or a suite that is followed by another task keeps the stock jobs") {
       import histos.*
@@ -727,7 +731,7 @@ object VerifyJobSpec extends HistosSpec:
                     |    *) return 2 ;;
                     |  esac
                     |}""".stripMargin
-    runBash(s"$fixture\n${Workflow.mergeTreeScript}", scenario).map { case (code, text) =>
+    runBash(s"$fixture\n${Workflow.mergeTreeScript()}", scenario).map { case (code, text) =>
       assertTrue(code == 0, text.trim == s"skip-verify=$skip")
     }
 

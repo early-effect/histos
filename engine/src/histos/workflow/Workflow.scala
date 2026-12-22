@@ -253,16 +253,19 @@ object Workflow:
       planned  <- JobYaml.render(graph, branch.name)
       _        <- linkedVerifyTasks(graph)
       folded = taskPlan.foldsSuite(graph)
-      jobs   <- if folded then Right(Nil) else plan(graph, CiEvent.Other)
-      verify <- taskPlan.jobs.foldLeft[Either[histos.testrun.TestSelectionError, List[String]]](Right(Nil)) {
-        (acc, job) =>
-          for
-            previous <- acc
-            stages   <- verifyTestStages(graph, job)
-          yield previous :+ verifyJob(graph, taskPlan, job, stages, lock, client = false)
-      }
+      jobs <- if folded then Right(Nil) else plan(graph, CiEvent.Other)
+      client = folded && graph.catalog.ships.exists(_.toolchain.isDefined)
+      verify <-
+        if client then Right(Nil)
+        else
+          taskPlan.jobs.foldLeft[Either[histos.testrun.TestSelectionError, List[String]]](Right(Nil)) { (acc, job) =>
+            for
+              previous <- acc
+              stages   <- verifyTestStages(graph, job)
+            yield previous :+ verifyJob(graph, taskPlan, job, stages, lock, client = false)
+          }
       clientVerify <-
-        if folded && graph.catalog.ships.exists(_.toolchain.isDefined) then
+        if client then
           taskPlan.jobs.foldLeft[Either[histos.testrun.TestSelectionError, List[String]]](Right(Nil)): (acc, job) =>
             acc.flatMap: previous =>
               verifyTestStages(graph, job)
@@ -891,8 +894,13 @@ object Workflow:
 
   private val SkipVerify = s"needs.$mergeTree.result == 'success' && needs.$mergeTree.outputs.skip-verify == 'true'"
 
-  private[workflow] def verified: String =
-    s"(needs.verify.result == 'success' || ($OnDefaultPush && needs.verify.result == 'skipped' && $SkipVerify))"
+  private[workflow] def verifyJobName(graph: ProjectGraph): String =
+    if ProjectTaskPlan.foldsSuite(graph) && graph.catalog.ships.exists(_.toolchain.isDefined) then "verify-client"
+    else "verify"
+
+  private[workflow] def verified(graph: ProjectGraph): String =
+    val job = verifyJobName(graph)
+    s"(needs.$job.result == 'success' || ($OnDefaultPush && needs.$job.result == 'skipped' && $SkipVerify))"
 
   private[workflow] def succeeded(names: List[String]): String =
     ("!cancelled()" :: names.distinct.map(name => s"needs.$name.result == 'success'")).mkString(" && ")
@@ -905,9 +913,9 @@ object Workflow:
       s"    if: ${quote(s"($OnVerify) && ${succeeded(upstream)} && !($OnDefaultPush && $SkipVerify)")}"
     )
 
-  private[workflow] def afterVerify(upstream: List[String], event: String): List[String] =
-    needsLine(upstream ++ List("verify", mergeTree)) ++ List(
-      s"    if: ${quote(s"($event) && ${succeeded(upstream)} && $verified")}"
+  private[workflow] def afterVerify(graph: ProjectGraph, upstream: List[String], event: String): List[String] =
+    needsLine(upstream ++ List(verifyJobName(graph), mergeTree)) ++ List(
+      s"    if: ${quote(s"($event) && ${succeeded(upstream)} && ${verified(graph)}")}"
     )
 
   private val TreeNotice = "Histos verified tree"
@@ -943,10 +951,10 @@ object Workflow:
       "          FORCED_PUSH: ${{ github.event.forced }}",
       s"          TREE_NOTICE: ${quote(TreeNotice)}",
       "        run: |",
-      runScript(mergeTreeScript),
+      runScript(mergeTreeScript(verifyJobName(graph))),
     )).mkString("\n")
 
-  private[workflow] val mergeTreeScript: String =
+  private[workflow] def mergeTreeScript(check: String = "verify"): String =
     """export GH_PROMPT_DISABLED=1
       |can_reuse_verify() {
       |  [[ "$FORCED_PUSH" == false ]] || return 1
@@ -973,6 +981,8 @@ object Workflow:
       |skip=false
       |if can_reuse_verify; then skip=true; fi
       |printf 'skip-verify=%s\n' "$skip" >> "$GITHUB_OUTPUT"""".stripMargin
+      .replace("check_name=verify", s"check_name=$check")
+      .replace(".name == \"verify\"", s".name == \"$check\"")
 
   /** GitHub attaches the check to the head SHA, but checkout tests the pull request's synthetic merge commit. */
   private def recordVerifyTree: List[String] = List(
@@ -1325,7 +1335,7 @@ object Workflow:
     val prepare = steps(graph.runnerTools, graph.resolution, any, MatrixScope.Whole, NpmInstall.Off)
     (List(
       "  cache-seed:"
-    ) ++ afterVerify("affected" :: compileGate(graph), OnDefaultPush) ++ List(
+    ) ++ afterVerify(graph, "affected" :: compileGate(graph), OnDefaultPush) ++ List(
       s"    runs-on: $Runner"
     ) ++ jobLimit(graph) ++ List(
       "    permissions:",
@@ -1351,7 +1361,7 @@ object Workflow:
       case aggregate :: Nil =>
         List(
           "  test:"
-        ) ++ afterVerify("affected" :: compileGate(graph), OnVerify) ++ List(
+        ) ++ afterVerify(graph, "affected" :: compileGate(graph), OnVerify) ++ List(
           s"    runs-on: $Runner"
         ) ++ jobLimit(graph) ++ List(
           "    permissions:",
@@ -1364,7 +1374,7 @@ object Workflow:
       case _ =>
         List(
           "  test:"
-        ) ++ afterVerify("affected" :: compileGate(graph), OnVerify) ++ List(
+        ) ++ afterVerify(graph, "affected" :: compileGate(graph), OnVerify) ++ List(
           s"    runs-on: $Runner"
         ) ++ jobLimit(graph) ++ List(
           "    permissions:",
@@ -1650,7 +1660,7 @@ object Workflow:
       )
     val lines = List(
       "  coverage:"
-    ) ++ (if ProjectTaskPlan.foldsSuite(graph) then afterVerify(Nil, OnVerify)
+    ) ++ (if ProjectTaskPlan.foldsSuite(graph) then afterVerify(graph, Nil, OnVerify)
           else afterCompile(graph) ++ verifyNeeds) ++ List(
       s"    runs-on: $Runner"
     ) ++ jobLimit(graph) ++ List(
@@ -1773,7 +1783,7 @@ object Workflow:
     val format = if folded && formatJobName(graph).isDefined then script(scalaCliCheck(graph)) else Nil
     val deps   = if folded then coursierStep(graph.resolution) else Nil
     val save   = if folded then foldedStoreSave else Nil
-    val proof  = if plan.together && !client then recordVerifyTree else Nil
+    val proof  = if plan.together then recordVerifyTree else Nil
     val named  = if client then "verify-client" else job.name.value
     val setup  =
       if !client && graph.catalog.ships.exists(_.toolchain.isDefined) then CiInstall.jarSteps(graph)
@@ -1816,9 +1826,7 @@ object Workflow:
       )
 
   def requiredJobs(graph: ProjectGraph): List[String] =
-    if ProjectTaskPlan.foldsSuite(graph) then
-      val client = if graph.catalog.ships.exists(_.toolchain.isDefined) then List("verify-client") else Nil
-      List("verify") ++ client ++ coverageJobNames(graph)
+    if ProjectTaskPlan.foldsSuite(graph) then List(verifyJobName(graph)) ++ coverageJobNames(graph)
     else separateRequiredJobs(graph)
 
   private def separateRequiredJobs(graph: ProjectGraph): List[String] =
@@ -1850,9 +1858,7 @@ object Workflow:
 
   /** Format, then compile. Empty when this graph has neither. */
   private[workflow] def buildGate(graph: ProjectGraph): List[String] =
-    if ProjectTaskPlan.foldsSuite(graph) then
-      val client = if graph.catalog.ships.exists(_.toolchain.isDefined) then List("verify-client") else Nil
-      List("verify") ++ client
+    if ProjectTaskPlan.foldsSuite(graph) then List(verifyJobName(graph))
     else compileGate(graph)
 
   private def compileGate(graph: ProjectGraph): List[String] =

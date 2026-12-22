@@ -53,11 +53,11 @@ A generated job installs the Histos named by `histos.version` in `build.properti
 The setup action reads that pin and runs `toolchain install --client`, so the job
 uses `histos-client` when that binary is available. `--no-client` keeps `java -jar`.
 CI does not pack this checkout and hand that jar to the next job. There is no
-generated `publish` job. A toolchain ship also runs `verify-client` beside the jar
-`verify` job. BSP stays a JVM process. After `histos update`, reboot the daemon.
+generated `publish` job. A toolchain ship runs `verify-client` with the native
+client. BSP stays a JVM process. After `histos update`, reboot the daemon.
 
-The `verify` job runs `./histos verify` in the foreground. Setup starts the
-daemon. When the job ends, the runner signals that JVM and it exits. The job
+The verify job runs `./histos verify` in the foreground. Setup starts the
+daemon. When the job ends, the runner signals that process and it exits. The job
 restores the compile store
 once and prepares tools selected by the checks. A build that sets
 `verifyClean(VerifyClean.Full)` forgets that restored store before it compiles.
@@ -66,8 +66,10 @@ With separate jobs, `compile` saves the compile store key.
 
 The default checks are `supply-chain` and `workflow`; a catalog with ships adds
 `versions` and `semver-check`, and `docCheck` adds `scaladoc`. `SupplyChain.checkName`
-sets the name reported for the supply-chain check. Use `verify` in required status
-checks and plugin job dependencies that previously named one of the merged jobs.
+sets the name reported for the supply-chain check. Use the verify job named by
+`Workflow.requiredJobs` in required status checks and plugin job dependencies that
+previously named one of the merged jobs. A toolchain ship names that job
+`verify-client`.
 
 Configure the same checks for local runs and CI in `histos.scala`:
 
@@ -92,7 +94,7 @@ not upload artifacts that a runner could install.
       md"""
 On a push to the default branch, `merge-tree` looks for a merged pull request whose
 merge commit is the pushed SHA. It compares the Git tree of that commit with the PR
-head tree and looks for a successful `verify` check on the PR head SHA. GitHub attaches
+head tree and looks for a successful verify check on the PR head SHA. GitHub attaches
 the check to the PR head even when Actions checks out a synthetic merge commit. The
 PR job records its checked-out tree in the check, so the gate can confirm that it
 actually verified the tree being pushed.
@@ -101,8 +103,9 @@ Reuse is automatic. The gate has `contents: read`, `pull-requests: read`, and
 `checks: read`. A direct or forced push, a tree mismatch, a missing or unsuccessful
 check, or an API error falls back to verification. An admin merge follows the same
 rule: review does not change the tree, but a merge that incorporates unverified
-base-branch changes runs `verify`. Pull requests, manual dispatch, and tag pushes run
-verification as before. Keep `verify` as the required PR check.
+base-branch changes runs verification. Pull requests, manual dispatch, and tag pushes run
+verification as before. Keep the verify job named by `Workflow.requiredJobs` as the
+required PR check.
 
 Main-branch Pages, dependency snapshots, cache seeding when emitted, and default-push
 plugin jobs in `ci.yml` accept either successful verification or an explicit tree match

@@ -4,7 +4,7 @@
 
 - The native client is the command path. A release publishes `histos-client` for Linux x86_64, Linux aarch64, and macOS aarch64. `histos stop` retires the daemon. `histos clean --full` leaves it up.
 - A generated CI job runs its Histos command in the foreground. The runner signals the daemon when the job ends. `SIGTERM` of the native client signals the daemon recorded in `.histos/server.pid`.
-- `verify-client` runs beside `verify`.
+- A toolchain ship runs `verify-client` with the native client. The jar `verify` job is omitted.
 - In-tree bench clocks the same graph with sbt 2, sbt 2 plus zipx, and this checkout's Histos. `histos-jar` and `histos-client` are separate gates. Skip honesty fails CI when a skip hides a real change or rebuilds unchanged work. Wall clock is recorded and does not fail CI yet.
 - A plugin is turned on with `BuildServices.plugin`. A build with only `histos.scala` activates those services. `histos new --plugin` writes an in-repo plugin. `plugin-testkit` runs a declared task, an emit, and a hermetic cache hit.
 - Scala 2.13 can name `ScalacFlag.Xsource3`. A Maven resolver can name credential environment variables. A module can name compiler plugins and SemanticDB. `histos scalafix` runs the declared configuration. The ScalaVersion CI axis fans out one row per declared version.
