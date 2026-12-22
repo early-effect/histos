@@ -53,8 +53,8 @@ A generated job installs the Histos named by `histos.version` in `build.properti
 The setup action reads that pin and runs `toolchain install --client`, so the job
 uses `histos-client` when that binary is available. `--no-client` keeps `java -jar`.
 CI does not pack this checkout and hand that jar to the next job. There is no
-generated `publish` job. A toolchain ship also runs `verify-client` after the jar
-`verify` job, so the two do not take runners at the same time. BSP stays a JVM process. After `histos update`, reboot the daemon.
+generated `publish` job. A toolchain ship also runs `verify-client` beside the jar
+`verify` job. BSP stays a JVM process. After `histos update`, reboot the daemon.
 
 The `verify` job runs `./histos verify` in the foreground, then `./histos stop`
 with `if: always()`. Setup starts the daemon. The stop step retires it when

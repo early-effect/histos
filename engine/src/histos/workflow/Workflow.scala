@@ -1779,7 +1779,6 @@ object Workflow:
           case VerifyClean.Full     => histosRun("./histos clean --full")
       else Nil
     val base   = if folded then Nil else "affected" :: (compileGate(graph) ++ job.needs.map(_.value)).distinct
-    val needs  = if client then (base :+ "verify").distinct else base
     val format = if folded && formatJobName(graph).isDefined then script(scalaCliCheck(graph)) else Nil
     val deps   = if folded then coursierStep(graph.resolution) else Nil
     val save   = if folded then foldedStoreSave else Nil
@@ -1788,7 +1787,7 @@ object Workflow:
     val setup  =
       if !client && graph.catalog.ships.exists(_.toolchain.isDefined) then CiInstall.jarSteps(graph)
       else CiInstall.steps(graph)
-    (List(s"  $named:") ++ gatedVerify(needs) ++ List(s"    runs-on: $Runner") ++ jobLimit(graph) ++
+    (List(s"  $named:") ++ gatedVerify(base) ++ List(s"    runs-on: $Runner") ++ jobLimit(graph) ++
       HandoffYaml.outputs(exports) ++ List(
         "    permissions:",
         "      contents: read",

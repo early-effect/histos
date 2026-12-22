@@ -423,7 +423,7 @@ object VerifyJobSpec extends HistosSpec:
         },
       )
     },
-    test("verify-client runs after verify") {
+    test("verify-client runs beside verify") {
       val launcher = module("launcher", Jvm)(ScalaVersion("3.10.1")).assembly(histos.MainClass("tool.Main"))
       val client   = module("client", histos.Native)(ScalaVersion("3.10.1"))
         .clang(histos.ClangMajor(21))
@@ -436,8 +436,8 @@ object VerifyJobSpec extends HistosSpec:
         val jar    = slice(body, "verify")
         val linked = slice(body, "verify-client")
         jar.contains("needs: [merge-tree]") &&
-        linked.contains("needs: [verify, merge-tree]") &&
-        linked.contains("needs.verify.result == 'success'") &&
+        linked.contains("needs: [merge-tree]") &&
+        !linked.contains("needs.verify") &&
         linked.contains("./histos verify") && !linked.contains("verify &")
       })
     },
