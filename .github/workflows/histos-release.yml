@@ -30,8 +30,6 @@ jobs:
           name: shim
           path: install/histos
           if-no-files-found: error
-      - if: always()
-        run: ./histos stop
   client-linux-x86_64:
     needs: [release-histos]
     runs-on: ubuntu-26.04
@@ -79,8 +77,6 @@ jobs:
           name: client-linux-x86_64
           path: histos-client-linux-x86_64
           if-no-files-found: error
-      - if: always()
-        run: ./histos stop
   client-linux-aarch64:
     needs: [release-histos]
     runs-on: ubuntu-26.04-arm
@@ -128,8 +124,6 @@ jobs:
           name: client-linux-aarch64
           path: histos-client-linux-aarch64
           if-no-files-found: error
-      - if: always()
-        run: ./histos stop
   client-macos-aarch64:
     needs: [release-histos]
     runs-on: macos-15
@@ -177,8 +171,6 @@ jobs:
           name: client-macos-aarch64
           path: histos-client-macos-aarch64
           if-no-files-found: error
-      - if: always()
-        run: ./histos stop
   install:
     needs: [release-histos, client-linux-x86_64, client-linux-aarch64, client-macos-aarch64]
     runs-on: ubuntu-26.04
@@ -233,5 +225,3 @@ jobs:
           gh release upload dist "$version-manifest.json" "$version-client-kit.zip" "$version-histos-client-linux-x86_64" "$version-histos-client-linux-aarch64" "$version-histos-client-macos-aarch64" "shim-$shim_sha" shim shim.sha256 --clobber --repo "$GITHUB_REPOSITORY"
         env:
           GH_TOKEN: ${{ github.token }}
-      - if: always()
-        run: ./histos stop

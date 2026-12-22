@@ -53,7 +53,7 @@ object SupplyYaml:
           ) ++ List(
             "        env:",
             "          GH_TOKEN: ${{ github.token }}",
-          ) ++ Workflow.stopDaemon).mkString("\n")
+          )).mkString("\n")
         )
 
   private def deps(graph: ProjectGraph)(using RenderingShip): String =
@@ -100,7 +100,7 @@ object SupplyYaml:
         "        env:",
         commitToken(policy.author),
         "          HISTOS_DRY_RUN: ${{ inputs.dry-run }}",
-      ) ++ Workflow.stopDaemon).mkString("\n") + "\n"
+      )).mkString("\n") + "\n"
 
   /** The Actions token is the job token, so the workflow has to grant the writes `createCommitOnBranch` needs. It does
     * not grant `workflows`, so a slipped workflow file is still refused.
@@ -160,7 +160,7 @@ object SupplyYaml:
         ) ++ CiInstall.steps(graph) ++ preflight(graph, "audit") ++ List(
           "      - id: audit",
           "        run: |",
-        ) ++ Workflow.histosBody("./histos deps audit") ++ Workflow.stopDaemon ++ security
+        ) ++ Workflow.histosBody("./histos deps audit") ++ security
         Some(RenderedWorkflow(auditName, body.mkString("\n") + "\n"))
 
   private def securityJob(graph: ProjectGraph)(using RenderingShip): List[String] =
@@ -181,7 +181,7 @@ object SupplyYaml:
     ) ++ Workflow.histosRun("./histos deps pr --security") ++ List(
       "        env:",
       commitToken(author),
-    ) ++ Workflow.stopDaemon
+    )
 
   def verifyCredentials(author: PrAuthor): List[String] = mint(author)
 

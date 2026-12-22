@@ -538,7 +538,7 @@ object Workflow:
       "          SONATYPE_PASSWORD: ${{ secrets.SONATYPE_PASSWORD }}",
       "          GITHUB_TOKEN: ${{ github.token }}",
       "          GITHUB_REPOSITORY: ${{ github.repository }}",
-    ) ++ stopDaemon
+    )
     lines.mkString("\n") + "\n"
 
   /** Promote follows a release file. An empty catalog emits neither, so update deletes a stale copy. */
@@ -598,7 +598,7 @@ object Workflow:
     val tail = shape match
       case ReleaseShape.Publish     => Nil
       case ReleaseShape.WithInstall => kitArtifact ++ shimArtifact
-    Right(head ++ publish ++ tail ++ stopDaemon)
+    Right(head ++ publish ++ tail)
 
   private def clientJobs(graph: ProjectGraph, install: Install)(using RenderingShip): Either[CiError, List[String]] =
     graph.runnerTools.llvm match
@@ -677,7 +677,7 @@ object Workflow:
       s"          name: client-$name",
       s"          path: histos-client-$name",
       "          if-no-files-found: error",
-    ) ++ stopDaemon
+    )
 
   /** `upload-artifact` writes through the Actions API. A permissions block that omits `actions` sets it to none. */
   private def releasePermissions(shape: ReleaseShape): List[String] =
@@ -816,7 +816,7 @@ object Workflow:
       "          gh release upload dist \"$version-manifest.json\" \"$version-client-kit.zip\" \"$version-histos-client-linux-x86_64\" \"$version-histos-client-linux-aarch64\" \"$version-histos-client-macos-aarch64\" \"shim-$shim_sha\" shim shim.sha256 --clobber --repo \"$GITHUB_REPOSITORY\"",
       "        env:",
       "          GH_TOKEN: ${{ github.token }}",
-    ) ++ stopDaemon
+    )
 
   /** Promote does not sign, so this file does not list `secretNames`. */
   private val promoteSecrets: List[String] =
@@ -842,7 +842,7 @@ object Workflow:
       s"      - uses: $Checkout",
     ) ++ coursierCli(graph, "promote") ++ histosRun(
       "./histos publish promote ${{ inputs.deployment }}"
-    ) ++ secretEnv(promoteSecrets) ++ stopDaemon
+    ) ++ secretEnv(promoteSecrets)
     lines.mkString("\n") + "\n"
 
   private def secretEnv(names: List[String]): List[String] =
@@ -1314,7 +1314,7 @@ object Workflow:
       """            modules='["all"]'""",
       """          fi""",
       """          echo "modules=$modules" >> "$GITHUB_OUTPUT"""",
-    ) ++ stopDaemon).mkString("\n")
+    )).mkString("\n")
 
   /** A push to the default branch fills `main` and saves the store. Rebuild compiles. CopyIndex copies the pull-request
     * index alongside required main verification.
@@ -1336,7 +1336,7 @@ object Workflow:
     ) ++ coursierCli(graph, "cache-seed") ++ prepare ++ storeRestore ++ cacheWrite(
       "main",
       seedCommand(graph.promote),
-    ) ++ storeSave ++ stopDaemon).mkString("\n")
+    ) ++ storeSave).mkString("\n")
 
   private def testJob(jobs: List[TestJob], graph: ProjectGraph, lock: NpmLock)(using RenderingShip): List[String] =
     val needs     = jobs.map(job => toolNeed(graph, stagesOf(job), graph.runnerTools))
@@ -1360,7 +1360,7 @@ object Workflow:
           s"      - uses: $Checkout",
         ) ++ installed ++ prepare ++ storeRestore ++ testRun(
           shellArgv(argv(aggregate))
-        ) ++ stopDaemon
+        )
       case _ =>
         List(
           "  test:"
@@ -1376,7 +1376,7 @@ object Workflow:
         ) ++ jobs.flatMap(job => include(job, graph, columns, install)) ++ List(
           "    steps:",
           s"      - uses: $Checkout",
-        ) ++ installed ++ prepare ++ storeRestore ++ testRun("${{ matrix.command }}") ++ stopDaemon
+        ) ++ installed ++ prepare ++ storeRestore ++ testRun("${{ matrix.command }}")
 
   private def include(
       job: TestJob,
@@ -1559,15 +1559,6 @@ object Workflow:
   /** Pinned image. `ubuntu-latest` moves, and this render should not move with it. */
   private val Runner = "ubuntu-26.04"
 
-  /** Setup starts the daemon. The job retires it even when an earlier step failed, so the runner is not left to reap
-    * that JVM.
-    */
-  private[workflow] val stopDaemon: List[String] =
-    List(
-      "      - if: always()",
-      "        run: ./histos stop",
-    )
-
   /** One foreground command. Backgrounding it makes GitHub signal the shell and leave the command running. */
   private[workflow] def histosRun(command: String): List[String] =
     List(s"      - run: ${quote(command)}")
@@ -1668,7 +1659,7 @@ object Workflow:
       "      contents: read",
       "    steps:",
       s"      - uses: $Checkout",
-    ) ++ coursierCli(graph, "coverage") ++ prepare ++ storeRestore ++ histosRun(command) ++ stopDaemon
+    ) ++ coursierCli(graph, "coverage") ++ prepare ++ storeRestore ++ histosRun(command)
     lines.mkString("\n")
 
   /** Affected needs format even on events that do not run verification. */
@@ -1740,7 +1731,7 @@ object Workflow:
     ) ++ coursierCli(graph, compileJobName) ++ prepare ++ storeRestore ++ cacheWrite(
       cacheNamespace,
       "./histos compile --tests",
-    ) ++ storeSave ++ stopDaemon).mkString("\n")
+    ) ++ storeSave).mkString("\n")
 
   private def verifyJob(
       graph: ProjectGraph,
@@ -1796,8 +1787,8 @@ object Workflow:
         HandoffYaml.download
       ) ++
       clean ++ histosRun(cli) ++ HandoffYaml.step(exports) ++
-      (if env.nonEmpty then "        env:" :: env else Nil) ++ proof ++ exports.flatMap(HandoffYaml.upload) ++ save ++
-      stopDaemon).mkString("\n")
+      (if env.nonEmpty then "        env:" :: env else Nil) ++ proof ++ exports.flatMap(HandoffYaml.upload) ++ save)
+      .mkString("\n")
 
   private def aggregateVerify(plan: ProjectTaskPlan): List[String] =
     if plan.together then Nil

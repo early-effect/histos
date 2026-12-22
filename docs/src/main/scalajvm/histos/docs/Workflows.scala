@@ -56,9 +56,9 @@ CI does not pack this checkout and hand that jar to the next job. There is no
 generated `publish` job. A toolchain ship also runs `verify-client` beside the jar
 `verify` job. BSP stays a JVM process. After `histos update`, reboot the daemon.
 
-The `verify` job runs `./histos verify` in the foreground, then `./histos stop`
-with `if: always()`. Setup starts the daemon. The stop step retires it when
-verify failed. The job restores the compile store
+The `verify` job runs `./histos verify` in the foreground. Setup starts the
+daemon. When the job ends, the runner signals that JVM and it exits. The job
+restores the compile store
 once and prepares tools selected by the checks. A build that sets
 `verifyClean(VerifyClean.Full)` forgets that restored store before it compiles.
 The command loads the build once and reports each check by name as it finishes.
