@@ -91,7 +91,7 @@ jobs:
           chmod +x "$dir/scala-cli"
           "$dir/scala-cli" fmt --check .
       - run: git remote set-head origin --auto
-      - uses: early-effect/histos/.github/actions/setup@d3ce2991662ef415ded83b3e320d53be125b682d # d3ce2991662ef415ded83b3e320d53be125b682d
+      - uses: early-effect/histos/.github/actions/setup@26fdc87d73a1c3831cf3b1bd7fe4b36317350fca # 26fdc87d73a1c3831cf3b1bd7fe4b36317350fca
         with:
           client: "false"
       - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
@@ -212,11 +212,7 @@ jobs:
           permission-contents: write
           permission-pull-requests: write
           permission-workflows: write
-      - run: |
-          ./histos verify &
-          pid=$!
-          trap 'kill -TERM $pid >/dev/null 2>&1 || true; ./histos stop >/dev/null 2>&1 || true' INT TERM
-          wait $pid
+      - run: "./histos verify"
         env:
           GH_TOKEN: ${{ github.token }}
           HISTOS_SECRET_PRESENT_HISTOS_APP_ID: ${{ secrets.HISTOS_APP_ID != '' }}
@@ -279,7 +275,7 @@ jobs:
           chmod +x "$dir/scala-cli"
           "$dir/scala-cli" fmt --check .
       - run: git remote set-head origin --auto
-      - uses: early-effect/histos/.github/actions/setup@d3ce2991662ef415ded83b3e320d53be125b682d # d3ce2991662ef415ded83b3e320d53be125b682d
+      - uses: early-effect/histos/.github/actions/setup@26fdc87d73a1c3831cf3b1bd7fe4b36317350fca # 26fdc87d73a1c3831cf3b1bd7fe4b36317350fca
       - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
           node-version: "25"
@@ -398,11 +394,7 @@ jobs:
           permission-contents: write
           permission-pull-requests: write
           permission-workflows: write
-      - run: |
-          ./histos verify &
-          pid=$!
-          trap 'kill -TERM $pid >/dev/null 2>&1 || true; ./histos stop >/dev/null 2>&1 || true' INT TERM
-          wait $pid
+      - run: "./histos verify"
         env:
           GH_TOKEN: ${{ github.token }}
           HISTOS_SECRET_PRESENT_HISTOS_APP_ID: ${{ secrets.HISTOS_APP_ID != '' }}
@@ -436,17 +428,13 @@ jobs:
       actions: write
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-      - uses: early-effect/histos/.github/actions/setup@d3ce2991662ef415ded83b3e320d53be125b682d # d3ce2991662ef415ded83b3e320d53be125b682d
+      - uses: early-effect/histos/.github/actions/setup@26fdc87d73a1c3831cf3b1bd7fe4b36317350fca # 26fdc87d73a1c3831cf3b1bd7fe4b36317350fca
       - uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         id: store
         with:
           path: "~/.cache/histos"
           key: "histos-store-${{ case(github.event_name == 'pull_request', format('pr-{0}', github.event.pull_request.number), 'main') }}-${{ runner.os }}-${{ runner.arch }}"
-      - run: |
-          ./histos run dev.earlyeffect.specular/site &
-          pid=$!
-          trap 'kill -TERM $pid >/dev/null 2>&1 || true; ./histos stop >/dev/null 2>&1 || true' INT TERM
-          wait $pid
+      - run: "./histos run dev.earlyeffect.specular/site"
       - if: "github.event_name == 'push' && github.ref == format('refs/heads/{0}', github.event.repository.default_branch)"
         uses: actions/upload-pages-artifact@fc324d3547104276b827a68afc52ff2a11cc49c9 # v5.0.0
         with:
@@ -479,12 +467,8 @@ jobs:
       contents: write
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-      - uses: early-effect/histos/.github/actions/setup@d3ce2991662ef415ded83b3e320d53be125b682d # d3ce2991662ef415ded83b3e320d53be125b682d
-      - run: |
-          ./histos deps snapshot --submit &
-          pid=$!
-          trap 'kill -TERM $pid >/dev/null 2>&1 || true; ./histos stop >/dev/null 2>&1 || true' INT TERM
-          wait $pid
+      - uses: early-effect/histos/.github/actions/setup@26fdc87d73a1c3831cf3b1bd7fe4b36317350fca # 26fdc87d73a1c3831cf3b1bd7fe4b36317350fca
+      - run: "./histos deps snapshot --submit"
         env:
           GH_TOKEN: ${{ github.token }}
       - if: always()

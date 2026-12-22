@@ -35,33 +35,14 @@ jobs:
           fetch-tags: "true"
           persist-credentials: false
       - run: git remote set-head origin --auto
-      - uses: early-effect/histos/.github/actions/setup@d3ce2991662ef415ded83b3e320d53be125b682d # d3ce2991662ef415ded83b3e320d53be125b682d
-      - run: |
-          ./histos deps update --yes &
-          pid=$!
-          trap 'kill -TERM $pid >/dev/null 2>&1 || true; ./histos stop >/dev/null 2>&1 || true' INT TERM
-          wait $pid
-      - run: |
-          ./histos resolve --update &
-          pid=$!
-          trap 'kill -TERM $pid >/dev/null 2>&1 || true; ./histos stop >/dev/null 2>&1 || true' INT TERM
-          wait $pid
-      - run: |
-          ./histos workflow --update &
-          pid=$!
-          trap 'kill -TERM $pid >/dev/null 2>&1 || true; ./histos stop >/dev/null 2>&1 || true' INT TERM
-          wait $pid
-      - run: |
-          ./histos deps audit --report &
-          pid=$!
-          trap 'kill -TERM $pid >/dev/null 2>&1 || true; ./histos stop >/dev/null 2>&1 || true' INT TERM
-          wait $pid
+      - uses: early-effect/histos/.github/actions/setup@26fdc87d73a1c3831cf3b1bd7fe4b36317350fca # 26fdc87d73a1c3831cf3b1bd7fe4b36317350fca
+      - run: "./histos deps update --yes"
+      - run: "./histos resolve --update"
+      - run: "./histos workflow --update"
+      - run: "./histos deps audit --report"
       - if: inputs.dry-run != true
         run: |
-          ./histos deps pr &
-          pid=$!
-          trap 'kill -TERM $pid >/dev/null 2>&1 || true; ./histos stop >/dev/null 2>&1 || true' INT TERM
-          wait $pid
+          ./histos deps pr
         env:
           GH_TOKEN: ${{ steps.app.outputs.token }}
           HISTOS_DRY_RUN: ${{ inputs.dry-run }}
