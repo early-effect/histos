@@ -35,7 +35,7 @@ jobs:
           fetch-tags: "true"
           persist-credentials: false
       - run: git remote set-head origin --auto
-      - uses: early-effect/histos/.github/actions/setup@26fdc87d73a1c3831cf3b1bd7fe4b36317350fca # 26fdc87d73a1c3831cf3b1bd7fe4b36317350fca
+      - uses: early-effect/histos/.github/actions/setup@e7f8f20aaae1de628fd17194e8374eca205a1d13 # e7f8f20aaae1de628fd17194e8374eca205a1d13
       - run: "./histos deps update --yes"
       - run: "./histos resolve --update"
       - run: "./histos workflow --update"

@@ -91,7 +91,7 @@ jobs:
           chmod +x "$dir/scala-cli"
           "$dir/scala-cli" fmt --check .
       - run: git remote set-head origin --auto
-      - uses: early-effect/histos/.github/actions/setup@26fdc87d73a1c3831cf3b1bd7fe4b36317350fca # 26fdc87d73a1c3831cf3b1bd7fe4b36317350fca
+      - uses: early-effect/histos/.github/actions/setup@e7f8f20aaae1de628fd17194e8374eca205a1d13 # e7f8f20aaae1de628fd17194e8374eca205a1d13
         with:
           client: "false"
       - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
@@ -246,8 +246,8 @@ jobs:
       - if: always()
         run: ./histos stop
   verify-client:
-    needs: [verify, merge-tree]
-    if: "(github.event_name == 'pull_request' || github.event_name == 'workflow_dispatch' || github.event_name == 'push') && !cancelled() && needs.verify.result == 'success' && !(github.event_name == 'push' && github.ref == format('refs/heads/{0}', github.event.repository.default_branch) && needs.merge-tree.result == 'success' && needs.merge-tree.outputs.skip-verify == 'true')"
+    needs: [merge-tree]
+    if: "(github.event_name == 'pull_request' || github.event_name == 'workflow_dispatch' || github.event_name == 'push') && !cancelled() && !(github.event_name == 'push' && github.ref == format('refs/heads/{0}', github.event.repository.default_branch) && needs.merge-tree.result == 'success' && needs.merge-tree.outputs.skip-verify == 'true')"
     runs-on: ubuntu-26.04
     permissions:
       contents: read
@@ -275,7 +275,7 @@ jobs:
           chmod +x "$dir/scala-cli"
           "$dir/scala-cli" fmt --check .
       - run: git remote set-head origin --auto
-      - uses: early-effect/histos/.github/actions/setup@26fdc87d73a1c3831cf3b1bd7fe4b36317350fca # 26fdc87d73a1c3831cf3b1bd7fe4b36317350fca
+      - uses: early-effect/histos/.github/actions/setup@e7f8f20aaae1de628fd17194e8374eca205a1d13 # e7f8f20aaae1de628fd17194e8374eca205a1d13
       - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
           node-version: "25"
@@ -428,7 +428,7 @@ jobs:
       actions: write
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-      - uses: early-effect/histos/.github/actions/setup@26fdc87d73a1c3831cf3b1bd7fe4b36317350fca # 26fdc87d73a1c3831cf3b1bd7fe4b36317350fca
+      - uses: early-effect/histos/.github/actions/setup@e7f8f20aaae1de628fd17194e8374eca205a1d13 # e7f8f20aaae1de628fd17194e8374eca205a1d13
       - uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         id: store
         with:
@@ -467,7 +467,7 @@ jobs:
       contents: write
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-      - uses: early-effect/histos/.github/actions/setup@26fdc87d73a1c3831cf3b1bd7fe4b36317350fca # 26fdc87d73a1c3831cf3b1bd7fe4b36317350fca
+      - uses: early-effect/histos/.github/actions/setup@e7f8f20aaae1de628fd17194e8374eca205a1d13 # e7f8f20aaae1de628fd17194e8374eca205a1d13
       - run: "./histos deps snapshot --submit"
         env:
           GH_TOKEN: ${{ github.token }}
