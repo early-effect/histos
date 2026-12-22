@@ -82,8 +82,9 @@ object SessionClaim:
         none.copy(generation = Some(Access.Exclusive))
       case Call.Watch(inner, _) =>
         of(inner)
+      // The session stays open for the editor lifetime. Compiles take bspCompile themselves.
       case Call.Bsp =>
-        readGeneration
+        none
       case Call.PreviewCompile(_, _, _) | Call.PreviewTest(_, _, _, _) | Call.PreviewPublishLocal(_) |
           Call.PreviewPublishSnapshots(_) | Call.PreviewClean(_, _) | Call.PreviewRun(_, _, _, _) =>
         readGeneration

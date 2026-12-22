@@ -59,6 +59,18 @@ object SessionGateSpec extends HistosSpec:
         seen   <- order.get
       yield assertTrue(seen == List("compile", "reload"))
     },
+    test("stop does not wait for an idle BSP session") {
+      for
+        gate    <- SessionGate.make
+        entered <- Promise.make[Nothing, Unit]
+        release <- Promise.make[Nothing, Unit]
+        bsp     <- gate.hold(SessionClaim.of(Call.Bsp))(entered.succeed(()) *> release.await).fork
+        _       <- entered.await
+        stopped <- gate.hold(SessionClaim.of(Call.Stop))(ZIO.succeed(true)).timeout(2.seconds)
+        _       <- release.succeed(())
+        _       <- bsp.join
+      yield assertTrue(stopped.contains(true))
+    },
     test("compile and resolve update do not overlap") {
       for
         gate    <- SessionGate.make

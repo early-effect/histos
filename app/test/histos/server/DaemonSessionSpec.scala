@@ -1,17 +1,24 @@
 package histos.server
 
+import histos.bsp.{Frame, FrameQueue}
+import histos.client.CallerFacts
 import histos.jdk.Toolchain
+import histos.lock.InvocationEnvelope
 import histos.process.ProcessTree
 import histos.report.CallResult
+import histos.report.WireJson.given
 import histos.server.ResolveAction
 import histos.suite.HistosSpec
 import histos.workspace.Workspace
 import histos.ProjectName
 
 import java.io.IOException
+import java.net.UnixDomainSocketAddress
+import java.nio.channels.{Channels, SocketChannel}
 import java.nio.file.{Files, Path}
 
-import zio.{IO, ZIO, durationInt}
+import zio.json.*
+import zio.{IO, Scope, ZIO, durationInt}
 import zio.test.*
 
 object DaemonSessionSpec extends HistosSpec:
@@ -247,6 +254,29 @@ object DaemonSessionSpec extends HistosSpec:
           live   <- ZIO.succeed(server.isAlive)
         yield assertTrue(ran, record.isEmpty, !live)
     },
+    test("stop finishes while a BSP session is open") {
+      ZIO.scoped:
+        for
+          repo <- Workspace.work("histos-session-stop-bsp-").orDieWith(error => new IOException(error.message))
+          log = repo.resolve("server.log")
+          _      <- write(repo.resolve("build.properties"), "histos.version=0.7.3\n")
+          _      <- write(repo.resolve("histos.scala"), build)
+          _      <- write(repo.resolve("app/src/Main.scala"), "object Main { def marker = 1 }\n")
+          server <- ZIO.acquireRelease(start(repo, log))(process => ProcessTree.of(process).flatMap(_.destroy))
+          socket <- Attach
+            .await(repo, version)
+            .mapError(error => new IOException(error.message))
+            .tapError(_ => show(log))
+          _ <- holdBsp(socket)
+          _ <- Attach
+            .stop(repo, socket)
+            .mapError(error => new IOException(error.message))
+            .timeoutFail(new IOException("stop did not finish while BSP was open"))(10.seconds)
+          record <- Record.read(repo)
+          _      <- ZIO.attemptBlocking(server.waitFor()).timeout(10.seconds)
+          live   <- ZIO.succeed(server.isAlive)
+        yield assertTrue(record.isEmpty, !live)
+    },
   ) @@ TestAspect.withLiveClock @@ TestAspect.withLiveSystem @@ TestAspect.timeout(3.minutes)
 
   private def write(path: Path, contents: String): IO[IOException, Unit] =
@@ -286,6 +316,27 @@ object DaemonSessionSpec extends HistosSpec:
       val _   = env.put("XDG_CACHE_HOME", repo.resolve("cache").toString)
       val _   = env.remove("HISTOS_CACHE_URI")
       builder.start()
+
+  /** Hold a daemon BSP session open after Ready. Metals keeps this connection for the editor lifetime. */
+  private def holdBsp(socket: Path): ZIO[Scope, IOException, Unit] =
+    for
+      channel <- ZIO.acquireRelease(
+        ZIO
+          .attemptBlocking(SocketChannel.open(UnixDomainSocketAddress.of(socket)))
+          .mapError(error => new IOException(error.getMessage))
+      )(opened => ZIO.attempt(opened.close()).ignore)
+      input  = Channels.newInputStream(channel)
+      output = Channels.newOutputStream(channel)
+      sink   <- FrameQueue.open(output)
+      posted <- CallerFacts.bsp(Call.Bsp)
+      _      <- sink
+        .offer(posted.toJson)
+        .mapError(error => new IOException(error.message))
+      first <- Frame.read(input).mapError(error => new IOException(error.message))
+      _     <- ZIO
+        .fromEither(CommandFrame.ready(first))
+        .mapError(error => new IOException(error.message))
+    yield ()
 
   private def talk(socket: Path, call: Call): IO[IOException, Boolean] =
     Client
