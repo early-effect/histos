@@ -187,6 +187,7 @@ object PluginCompiler:
       java.toString,
       histos.jdk.Toolchain.NativeAccess,
       histos.jdk.Toolchain.LazyVals,
+      histos.jdk.Toolchain.CompilerStack,
       "-cp",
       classpath,
       "histos.load.PluginCompileWorker",

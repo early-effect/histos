@@ -425,7 +425,7 @@ object Daemon:
     val java    = ProcessHandle.current().info().command().orElse("java")
     val command = toolchainJar match
       case Some(jar) =>
-        java :: "--enable-native-access=ALL-UNNAMED" :: "--sun-misc-unsafe-memory-access=allow" :: "-jar" :: jar.toAbsolutePath.normalize.toString :: "server" :: Nil
+        java :: histos.jdk.Toolchain.NativeAccess :: histos.jdk.Toolchain.LazyVals :: histos.jdk.Toolchain.CompilerStack :: "-jar" :: jar.toAbsolutePath.normalize.toString :: "server" :: Nil
       case None => "./histos" :: "server" :: Nil
     new ProcessBuilder(command*)
       .directory(repo.toFile)

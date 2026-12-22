@@ -138,6 +138,9 @@ object Toolchain:
     */
   val LazyVals: String = "--sun-misc-unsafe-memory-access=allow"
 
+  /** Scalac runs in the toolchain JVM. The Linux default thread stack overflows in CrossStageSafety. */
+  val CompilerStack: String = "-Xss16m"
+
   val CapturedOutput: List[String] = List("-XX:-UsePerfData", "-Xlog:disable", "-Xlog:all=warning:stderr")
 
   def explain(machine: Machine): IO[ToolchainError, JdkSurvey] =
@@ -178,7 +181,7 @@ object Toolchain:
       case JdkRead.Failed(error, _)   => ZIO.fail(error)
 
   def command(javaBin: Path, jar: Path, args: List[String]): List[String] =
-    javaBin.toString :: NativeAccess :: LazyVals :: "-jar" :: jar.toString :: args
+    javaBin.toString :: NativeAccess :: LazyVals :: CompilerStack :: "-jar" :: jar.toString :: args
 
   private def finish(accepted: IO[ToolchainError, JdkRuntime], source: JdkSource): UIO[JdkRead] =
     accepted.fold(
