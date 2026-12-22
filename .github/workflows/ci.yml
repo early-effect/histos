@@ -48,9 +48,9 @@ jobs:
             tree=$(git rev-parse --verify "$GITHUB_SHA^{tree}") || return 1
             head_tree=$(gh api "repos/$GITHUB_REPOSITORY/git/commits/$head" --jq .tree.sha) || return 1
             [[ -n "$tree" && "$tree" == "$head_tree" ]] || return 1
-            checks=$(gh api --paginate --slurp "repos/$GITHUB_REPOSITORY/commits/$head/check-runs?check_name=verify&filter=all") || return 1
+            checks=$(gh api --paginate --slurp "repos/$GITHUB_REPOSITORY/commits/$head/check-runs?check_name=verify-client&filter=all") || return 1
             check=$(jq -er --arg head "$head" --arg merged "$(jq -r .merged_at <<< "$pr")" '
-              [ .[].check_runs[] | select(.name == "verify" and .head_sha == $head and .app.slug == "github-actions"
+              [ .[].check_runs[] | select(.name == "verify-client" and .head_sha == $head and .app.slug == "github-actions"
                 and (.started_at | type == "string") and .started_at <= $merged) ]
               | max_by(.id) | select(.status == "completed" and .conclusion == "success"
                 and (.completed_at | type == "string") and .completed_at <= $merged) | .id' <<< "$checks") || return 1
@@ -61,7 +61,7 @@ jobs:
           skip=false
           if can_reuse_verify; then skip=true; fi
           printf 'skip-verify=%s\n' "$skip" >> "$GITHUB_OUTPUT"
-  verify:
+  verify-client:
     needs: [merge-tree]
     if: "(github.event_name == 'pull_request' || github.event_name == 'workflow_dispatch' || github.event_name == 'push') && !cancelled() && !(github.event_name == 'push' && github.ref == format('refs/heads/{0}', github.event.repository.default_branch) && needs.merge-tree.result == 'success' && needs.merge-tree.outputs.skip-verify == 'true')"
     runs-on: ubuntu-26.04
@@ -91,9 +91,7 @@ jobs:
           chmod +x "$dir/scala-cli"
           "$dir/scala-cli" fmt --check .
       - run: git remote set-head origin --auto
-      - uses: early-effect/histos/.github/actions/setup@eb62ab36c769a4f86fe5fc21bffa92af5d77942c # eb62ab36c769a4f86fe5fc21bffa92af5d77942c
-        with:
-          client: "false"
+      - uses: early-effect/histos/.github/actions/setup@4302b7bdc0649a7b3ec22fd29befbf3399a0d918 # 4302b7bdc0649a7b3ec22fd29befbf3399a0d918
       - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
           node-version: "25"
@@ -243,188 +241,16 @@ jobs:
         with:
           path: "~/.cache/histos"
           key: "histos-store-${{ case(github.event_name == 'pull_request', format('pr-{0}', github.event.pull_request.number), 'main') }}-${{ runner.os }}-${{ runner.arch }}"
-  verify-client:
-    needs: [merge-tree]
-    if: "(github.event_name == 'pull_request' || github.event_name == 'workflow_dispatch' || github.event_name == 'push') && !cancelled() && !(github.event_name == 'push' && github.ref == format('refs/heads/{0}', github.event.repository.default_branch) && needs.merge-tree.result == 'success' && needs.merge-tree.outputs.skip-verify == 'true')"
-    runs-on: ubuntu-26.04
-    permissions:
-      contents: read
-      actions: write
-      issues: write
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          fetch-depth: "0"
-          fetch-tags: "true"
-      - run: |
-          set -euo pipefail
-          case "${{ runner.arch }}" in
-            X64) asset=scala-cli-x86_64-pc-linux; expected=7a55547894ecbc9cbf8682c5b2eb3680df0a305dc490e80a491ab873601baaa7 ;;
-            ARM64) asset=scala-cli-aarch64-pc-linux; expected=cccd7f0226118c5ee84435d5760c58c12c08972f15f70c528592cb638d83c5ee ;;
-            *) echo "scala-cli has no binary for ${{ runner.arch }}" >&2; exit 1 ;;
-          esac
-          dir="${{ runner.temp }}/scala-cli"
-          mkdir -p "$dir"
-          url="https://github.com/VirtusLab/scala-cli/releases/download/v1.14.0/$asset.gz"
-          curl -fsSL "$url" -o "$dir/scala-cli.gz"
-          got=$(openssl dgst -sha256 "$dir/scala-cli.gz" | awk '{print $NF}')
-          [ "$got" = "$expected" ] || { echo "scala-cli checksum mismatch" >&2; exit 1; }
-          gzip -dc "$dir/scala-cli.gz" > "$dir/scala-cli"
-          chmod +x "$dir/scala-cli"
-          "$dir/scala-cli" fmt --check .
-      - run: git remote set-head origin --auto
-      - uses: early-effect/histos/.github/actions/setup@eb62ab36c769a4f86fe5fc21bffa92af5d77942c # eb62ab36c769a4f86fe5fc21bffa92af5d77942c
-      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
-        with:
-          node-version: "25"
-      - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
-        id: llvm
-        with:
-          path: "${{ runner.temp }}/llvm"
-          key: "llvm-21.1.8-${{ runner.os }}-${{ runner.arch }}"
-      - run: |
-          dir="${{ runner.temp }}/llvm"
-          if [ "${{ steps.llvm.outputs.cache-hit }}" != "true" ]; then
-            mkdir -p "$dir"
-            curl -fsSL "https://github.com/llvm/llvm-project/releases/download/llvmorg-21.1.8/LLVM-21.1.8-Linux-X64.tar.xz" -o "$dir/llvm.tar.xz"
-            expected="b3b7f2801d15d50736acea3c73982994d025b01c2f035b91ae3b49d1b575732b"
-            got=$(openssl dgst -sha256 "$dir/llvm.tar.xz" | awk '{print $NF}')
-            [ "$got" = "$expected" ] || { echo "llvm checksum mismatch" >&2; exit 1; }
-            tar -xJf "$dir/llvm.tar.xz" -C "$dir" --strip-components=1
-            rm "$dir/llvm.tar.xz"
-          fi
-          test -x "$dir/bin/clang"
-          echo "$dir/bin" >> "$GITHUB_PATH"
-          if [ -n "$LD_LIBRARY_PATH" ]; then
-            echo "LD_LIBRARY_PATH=$dir/lib:$LD_LIBRARY_PATH" >> "$GITHUB_ENV"
-          else
-            echo "LD_LIBRARY_PATH=$dir/lib" >> "$GITHUB_ENV"
-          fi
-      - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
-        id: playwright
-        with:
-          path: |
-            ~/.cache/chekhov/playwright/1.62.1
-            ~/.cache/ms-playwright
-          key: "playwright-1.62.1-${{ runner.os }}-${{ runner.arch }}"
-      - run: |
-          dir="$HOME/.cache/chekhov/playwright/1.62.1"
-          if [ "${{ steps.playwright.outputs.cache-hit }}" != "true" ]; then
-            mkdir -p "$dir"
-            npm install --prefix "$dir" --no-fund --no-audit --no-progress playwright@1.62.1
-            node "$dir/node_modules/playwright/cli.js" install firefox
-          fi
-          test -d "$dir/node_modules/playwright"
-          
-          apt=$(mktemp -d)
-          trap 'rm -rf "$apt"' EXIT
-          sudo_path=$(command -v sudo)
-          sourceparts=
-          # Playwright elevates only apt. Match its request without executing its shell text as root.
-          cat > "$apt/sudo" <<'SUDO'
-          #!/bin/bash
-          prefix='apt-get update&& apt-get install -y --no-install-recommends '
-          package='[a-z0-9]([a-z0-9.+-]*[a-z0-9])?'
-          if [[ $# != 4 || $1 != -- || $2 != sh || $3 != -c || $4 != "$prefix"* ]]; then
-            echo 'Unexpected Playwright sudo request' >&2
-            exit 1
-          fi
-          names=${4#"$prefix"}
-          if [[ ! $names =~ ^$package(\ $package)*$ ]]; then
-            echo 'Unexpected Playwright apt package list' >&2
-            exit 1
-          fi
-          IFS=' ' read -r -a packages <<< "$names"
-          exec "$HISTOS_PLAYWRIGHT_SUDO" -n -- /usr/bin/timeout --kill-after=5s 180s /bin/bash -c '
-            opts=(-o Acquire::Retries=1 -o Acquire::http::Timeout=10 -o Acquire::https::Timeout=10
-                  -o APT::Update::Error-Mode=any)
-            if [[ -n $1 ]]; then opts+=(-o "Dir::Etc::sourceparts=$1"); fi
-            shift
-            apt-get "${opts[@]}" update && apt-get "${opts[@]}" install -y --no-install-recommends "$@"
-          ' histos-playwright "$HISTOS_PLAYWRIGHT_SOURCEPARTS" "${packages[@]}"
-          SUDO
-          chmod +x "$apt/sudo"
-          install_deps() {
-            PATH="$apt:$PATH" HISTOS_PLAYWRIGHT_SUDO="$sudo_path" HISTOS_PLAYWRIGHT_SOURCEPARTS="$sourceparts" \
-              node "$dir/node_modules/playwright/cli.js" install-deps firefox
-          }
-          if install_deps; then
-            exit 0
-          else
-            status=$?
-          fi
-          
-          # Bypass the runner's mirror list without editing the installed sources or their signing keys.
-          sourceparts="$apt/sources.list.d"
-          cp -R /etc/apt/sources.list.d "$sourceparts"
-          cp "$sourceparts/ubuntu.sources" "$apt/ubuntu.sources"
-          for mirror in azure.archive.ubuntu.com archive.ubuntu.com; do
-            echo "Playwright dependency install exited $status; retrying with https://$mirror/ubuntu" >&2
-            sed -E "/^URIs:/ s#(mirror\+file:/etc/apt/apt-mirrors\.txt|https?://(azure\.archive|archive|security)\.ubuntu\.com/ubuntu/?)([[:space:]]|$)#https://$mirror/ubuntu/\3#g" \
-              "$apt/ubuntu.sources" > "$apt/sources.list.d/ubuntu.sources"
-            if install_deps; then
-              exit 0
-            else
-              status=$?
-            fi
-          done
-          exit "$status"
-      - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
-        with:
-          path: "~/.cache/coursier/v1"
-          key: "coursier-${{ hashFiles('histos.scala') }}-${{ runner.os }}-${{ runner.arch }}"
-      - uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
-        id: store
-        with:
-          path: "~/.cache/histos"
-          key: "histos-store-${{ case(github.event_name == 'pull_request', format('pr-{0}', github.event.pull_request.number), 'main') }}-${{ runner.os }}-${{ runner.arch }}"
-      - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
-        with:
-          path: ~/.cache/histos/advisories
-          key: histos-osv-${{ hashFiles('dependencies.lock') }}-${{ github.run_id }}
-          restore-keys: histos-osv-
-      - id: app
-        continue-on-error: true
-        uses: actions/create-github-app-token@f418cff399f7aef4c2f0ad47e25ca7a6abbdd6fc # v3.4.0
-        with:
-          client-id: ${{ secrets.HISTOS_APP_ID }}
-          private-key: ${{ secrets.HISTOS_APP_PRIVATE_KEY }}
-          permission-contents: write
-          permission-pull-requests: write
-          permission-workflows: write
-      - run: "./histos verify"
-        env:
-          GH_TOKEN: ${{ github.token }}
-          HISTOS_SECRET_PRESENT_HISTOS_APP_ID: ${{ secrets.HISTOS_APP_ID != '' }}
-          HISTOS_SECRET_PRESENT_HISTOS_APP_PRIVATE_KEY: ${{ secrets.HISTOS_APP_PRIVATE_KEY != '' }}
-          HISTOS_STEP_APP: ${{ steps.app.outcome }}
-          HISTOS_VERIFY_DOCTOR_TOKEN: ${{ steps.app.outputs.token }}
-          PR_BASE: ${{ github.event.pull_request.base.sha }}
-          HISTOS_CACHE_NAMESPACE: "${{ case(github.event_name == 'pull_request', format('pr/{0}', github.event.pull_request.number), 'main') }}"
-          HISTOS_CACHE_MODE: "write"
-      - if: "success() && (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository)"
-        env:
-          GH_TOKEN: ${{ github.token }}
-          STORE_KEY: "histos-store-${{ case(github.event_name == 'pull_request', format('pr-{0}', github.event.pull_request.number), 'main') }}-${{ runner.os }}-${{ runner.arch }}"
-        run: |
-          if [ "${{ steps.store.outputs.cache-hit }}" = "true" ]; then
-            gh api --method DELETE /repos/${GITHUB_REPOSITORY}/actions/caches?key=${STORE_KEY}
-          fi
-      - if: "success() && (steps.store.outputs.cache-hit != 'true' || github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository)"
-        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
-        with:
-          path: "~/.cache/histos"
-          key: "histos-store-${{ case(github.event_name == 'pull_request', format('pr-{0}', github.event.pull_request.number), 'main') }}-${{ runner.os }}-${{ runner.arch }}"
   docs:
-    needs: [verify, verify-client, merge-tree]
-    if: "(github.event_name == 'pull_request' || (github.event_name == 'push' && github.ref == format('refs/heads/{0}', github.event.repository.default_branch)) || github.event_name == 'workflow_dispatch') && (!cancelled() && ((needs.verify.result == 'success' || (github.event_name == 'push' && github.ref == format('refs/heads/{0}', github.event.repository.default_branch) && needs.verify.result == 'skipped' && needs.merge-tree.result == 'success' && needs.merge-tree.outputs.skip-verify == 'true')) || (!(github.event_name == 'push' && github.ref == format('refs/heads/{0}', github.event.repository.default_branch)) && needs.verify.result != 'failure')) && needs.verify-client.result != 'failure' && needs.verify-client.result != 'cancelled')"
+    needs: [verify-client, merge-tree]
+    if: "(github.event_name == 'pull_request' || (github.event_name == 'push' && github.ref == format('refs/heads/{0}', github.event.repository.default_branch)) || github.event_name == 'workflow_dispatch') && (!cancelled() && ((needs.verify-client.result == 'success' || (github.event_name == 'push' && github.ref == format('refs/heads/{0}', github.event.repository.default_branch) && needs.verify-client.result == 'skipped' && needs.merge-tree.result == 'success' && needs.merge-tree.outputs.skip-verify == 'true')) || (!(github.event_name == 'push' && github.ref == format('refs/heads/{0}', github.event.repository.default_branch)) && needs.verify-client.result != 'failure')))"
     runs-on: ubuntu-26.04
     permissions:
       contents: read
       actions: write
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-      - uses: early-effect/histos/.github/actions/setup@eb62ab36c769a4f86fe5fc21bffa92af5d77942c # eb62ab36c769a4f86fe5fc21bffa92af5d77942c
+      - uses: early-effect/histos/.github/actions/setup@4302b7bdc0649a7b3ec22fd29befbf3399a0d918 # 4302b7bdc0649a7b3ec22fd29befbf3399a0d918
       - uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         id: store
         with:
@@ -436,8 +262,8 @@ jobs:
         with:
           path: "target/site"
   pages:
-    needs: [docs, verify, verify-client, merge-tree]
-    if: "(github.event_name == 'push' && github.ref == format('refs/heads/{0}', github.event.repository.default_branch)) && !cancelled() && needs.docs.result == 'success' && (needs.verify.result == 'success' || (github.event_name == 'push' && github.ref == format('refs/heads/{0}', github.event.repository.default_branch) && needs.verify.result == 'skipped' && needs.merge-tree.result == 'success' && needs.merge-tree.outputs.skip-verify == 'true')) && needs.verify-client.result != 'failure' && needs.verify-client.result != 'cancelled'"
+    needs: [docs, verify-client, merge-tree]
+    if: "(github.event_name == 'push' && github.ref == format('refs/heads/{0}', github.event.repository.default_branch)) && !cancelled() && needs.docs.result == 'success' && (needs.verify-client.result == 'success' || (github.event_name == 'push' && github.ref == format('refs/heads/{0}', github.event.repository.default_branch) && needs.verify-client.result == 'skipped' && needs.merge-tree.result == 'success' && needs.merge-tree.outputs.skip-verify == 'true'))"
     runs-on: ubuntu-26.04
     environment:
       name: github-pages
@@ -454,14 +280,14 @@ jobs:
       - id: deployment
         uses: actions/deploy-pages@368f82528645a54fb793d4d04e342629a3f51346 # v5.0.1
   dependency-snapshot:
-    needs: [verify, merge-tree]
-    if: "(github.event_name == 'push' && github.ref == format('refs/heads/{0}', github.event.repository.default_branch)) && !cancelled() && (needs.verify.result == 'success' || (github.event_name == 'push' && github.ref == format('refs/heads/{0}', github.event.repository.default_branch) && needs.verify.result == 'skipped' && needs.merge-tree.result == 'success' && needs.merge-tree.outputs.skip-verify == 'true'))"
+    needs: [verify-client, merge-tree]
+    if: "(github.event_name == 'push' && github.ref == format('refs/heads/{0}', github.event.repository.default_branch)) && !cancelled() && (needs.verify-client.result == 'success' || (github.event_name == 'push' && github.ref == format('refs/heads/{0}', github.event.repository.default_branch) && needs.verify-client.result == 'skipped' && needs.merge-tree.result == 'success' && needs.merge-tree.outputs.skip-verify == 'true'))"
     runs-on: ubuntu-26.04
     permissions:
       contents: write
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-      - uses: early-effect/histos/.github/actions/setup@eb62ab36c769a4f86fe5fc21bffa92af5d77942c # eb62ab36c769a4f86fe5fc21bffa92af5d77942c
+      - uses: early-effect/histos/.github/actions/setup@4302b7bdc0649a7b3ec22fd29befbf3399a0d918 # 4302b7bdc0649a7b3ec22fd29befbf3399a0d918
       - run: "./histos deps snapshot --submit"
         env:
           GH_TOKEN: ${{ github.token }}
