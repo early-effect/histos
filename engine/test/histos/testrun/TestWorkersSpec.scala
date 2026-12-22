@@ -1,7 +1,7 @@
 package histos.testrun
 
 import histos.*
-import histos.build.BuildNode
+import histos.build.{BuildNode, ExecutionError}
 import histos.plugin.SourceSet
 import histos.process.ChildRequest
 import histos.resolve.ResolveError
