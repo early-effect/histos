@@ -155,6 +155,25 @@ object DaemonSessionSpec extends HistosSpec:
           record <- Record.read(repo)
         yield assertTrue(code.contains(0), live, record.exists(_.version == version))
     },
+    test("SIGTERM ends the server and drops its record") {
+      ZIO.scoped:
+        for
+          repo <- Workspace.work("histos-session-term-").orDieWith(error => new IOException(error.message))
+          log = repo.resolve("server.log")
+          _      <- write(repo.resolve("build.properties"), "histos.version=0.7.3\n")
+          _      <- write(repo.resolve("histos.scala"), build)
+          server <- ZIO.acquireRelease(start(repo, log))(process => ProcessTree.of(process).flatMap(_.destroy))
+          _      <- Attach
+            .await(repo, version)
+            .mapError(error => new IOException(error.message))
+            .tapError(_ => show(log))
+          _      <- ZIO.attempt(server.destroy())
+          gone   <- ZIO.attemptBlocking(server.waitFor()).timeout(10.seconds)
+          record <- Record.read(repo)
+          pid    <- ZIO.attemptBlocking(ServerPid.read(repo))
+          live   <- ZIO.succeed(server.isAlive)
+        yield assertTrue(gone.contains(143), record.isEmpty, pid.isEmpty, !live)
+    },
     test("stop after a compile leaves no record") {
       ZIO.scoped:
         for

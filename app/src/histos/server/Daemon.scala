@@ -12,7 +12,7 @@ import histos.cache.CacheCleanMode
 import histos.schedule.{CacheNamespace, Parallelism}
 import histos.task.RunId
 import histos.testrun.{SuitePattern, TestMode}
-import histos.process.{LiveInput, RelayCommand, RunRelay, StdinFeed, Terminal}
+import histos.process.{LiveInput, ProcessGroups, RelayCommand, RunRelay, StdinFeed, Terminal}
 import histos.toolchain.Runtimes
 import histos.workflow.WorkflowAction
 import histos.{Platform, ProjectGraph, ProjectName, Resolution}
@@ -1223,7 +1223,8 @@ object Daemon:
       _ <- ZIO.attemptBlocking(server.close()).ignore
     yield ()
 
-  /** Compile and test children sit in their own process groups. A cancelled CI job must not leave them for the runner.
+  /** Compile and test children sit in their own process groups. Termination signals each group, then whatever is still
+    * attached, so a member reparented under its leader is not left behind.
     */
   private val reapArmed = java.util.concurrent.atomic.AtomicBoolean(false)
 
@@ -1239,12 +1240,7 @@ object Daemon:
     ZIO.succeed(destroyChildrenNow())
 
   private def destroyChildrenNow(): Unit =
-    ProcessHandle
-      .current()
-      .descendants()
-      .forEach: handle =>
-        handle.destroyForcibly()
-        ()
+    ProcessGroups.reap()
 
   private def bsp(
       repo: Path,

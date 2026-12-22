@@ -118,7 +118,9 @@ object ChildProcess:
           .mapError(_ => ChildError.Io(IoFailure(request.work, IoFault.Create)))
         entry   <- bootstrap(request.work, compiler)
         scratch <- childScratch
-        process <- ZIO.acquireRelease(start(request, entry, request.temporary.orElse(scratch)))(stop(_, Group.Own))
+        process <- ZIO.acquireRelease(
+          start(request, entry, request.temporary.orElse(scratch)).tap(begun(_, Group.Own))
+        )(stop(_, Group.Own))
       yield Held(process)
 
   /** Streams of a held child. Stdin stays open so the parent can send the next request. */
@@ -218,7 +220,7 @@ object ChildProcess:
   ): ZIO[Scope, ChildError, Child] =
     for
       readers <- ZIO.scopeWith(_.fork)
-      process <- ZIO.acquireRelease(start)(stop(_, group))
+      process <- ZIO.acquireRelease(start.tap(begun(_, group)))(stop(_, group))
       outDone <- Promise.make[Nothing, Unit]
       errDone <- Promise.make[Nothing, Unit]
       output = stdout match
@@ -695,6 +697,13 @@ object ChildProcess:
     * `setpgid` ran before `exec`. That descendant closes its end of the pipe, so a read blocked in this process returns
     * on Linux as well as macOS.
     */
+  private def begun(process: Process, group: Group): UIO[Unit] =
+    ZIO.succeed {
+      group match
+        case Group.Own       => ProcessGroups.own(process.pid())
+        case Group.Inherited => ()
+    }
+
   private def stop(process: Process, group: Group): UIO[Unit] =
     for
       tree <- ProcessTree.of(process)
@@ -706,6 +715,9 @@ object ChildProcess:
         close(process.getInputStream)
         close(process.getErrorStream)
         close(process.getOutputStream)
+        group match
+          case Group.Own       => ProcessGroups.release(process.pid())
+          case Group.Inherited => ()
       }
     yield ()
 
