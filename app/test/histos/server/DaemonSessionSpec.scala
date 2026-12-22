@@ -20,6 +20,17 @@ object DaemonSessionSpec extends HistosSpec:
                         |object build extends HistosBuild:
                         |  def graph = Projects(module("app", Jvm)(scala"3.10.1"))
                         |""".stripMargin
+  private val tested = """import histos.*
+                         |object build extends HistosBuild:
+                         |  def graph =
+                         |    Projects(
+                         |      module("app", Jvm)(scala"3.10.1")
+                         |        .testDependencies(
+                         |          dep"dev.zio::zio-test:2.1.27",
+                         |          dep"dev.zio::zio-test-sbt:2.1.27",
+                         |        )
+                         |    )
+                         |""".stripMargin
 
   def spec = suite("daemon session")(
     test("two compiles both finish, and clean --full leaves the daemon listening") {
@@ -194,17 +205,57 @@ object DaemonSessionSpec extends HistosSpec:
           live   <- ZIO.succeed(server.isAlive)
         yield assertTrue(record.isEmpty, !live)
     },
+    test("stop after a test run retires the daemon while its worker is idle") {
+      ZIO.scoped:
+        for
+          repo <- Workspace.work("histos-session-stop-worker-").orDieWith(error => new IOException(error.message))
+          log = repo.resolve("server.log")
+          _ <- write(repo.resolve("build.properties"), "histos.version=0.7.3\n")
+          _ <- write(repo.resolve("histos.scala"), tested)
+          _ <- write(repo.resolve("app/src/Main.scala"), "object Main { def marker = 1 }\n")
+          _ <- write(
+            repo.resolve("app/src/test/scala/AppSpec.scala"),
+            """import zio.test.*
+              |object AppSpec extends ZIOSpecDefault:
+              |  def spec = suite("app")(test("ok")(assertTrue(true)))
+              |""".stripMargin,
+          )
+          server <- ZIO.acquireRelease(
+            start(
+              repo,
+              log,
+              List(
+                "-Djdk.virtualThreadScheduler.parallelism=1",
+                "-Djdk.virtualThreadScheduler.maxPoolSize=1",
+              ),
+            )
+          )(process => ProcessTree.of(process).flatMap(_.destroy))
+          socket <- Attach
+            .await(repo, version)
+            .mapError(error => new IOException(error.message))
+            .tapError(_ => show(log))
+          ran <- talk(
+            socket,
+            Call.Test(histos.TestSelection(), Nil, histos.testrun.TestMode.Quick, histos.testrun.TestFilter.empty),
+          ).timeoutFail(new IOException("test call did not finish"))(60.seconds)
+          _ <- Attach
+            .stop(repo, socket)
+            .mapError(error => new IOException(error.message))
+            .timeoutFail(new IOException("stop did not finish"))(15.seconds)
+          record <- Record.read(repo)
+          _      <- ZIO.attemptBlocking(server.waitFor()).timeout(10.seconds)
+          live   <- ZIO.succeed(server.isAlive)
+        yield assertTrue(ran, record.isEmpty, !live)
+    },
   ) @@ TestAspect.withLiveClock @@ TestAspect.withLiveSystem @@ TestAspect.timeout(3.minutes)
 
   private def write(path: Path, contents: String): IO[IOException, Unit] =
     Workspace.writeString(path, contents).mapError(error => new IOException(error.message))
 
-  private def start(repo: Path, log: Path): ZIO[Any, Throwable, Process] =
+  private def start(repo: Path, log: Path, flags: List[String] = Nil): ZIO[Any, Throwable, Process] =
     ZIO.attemptBlocking:
       val java = Path.of(System.getProperty("java.home"), "bin", "java")
-      val args = List(
-        java.toString,
-        Toolchain.NativeAccess,
+      val args = List(java.toString, Toolchain.NativeAccess) ++ flags ++ List(
         "-cp",
         System.getProperty("java.class.path"),
         "histos.cli.Main",

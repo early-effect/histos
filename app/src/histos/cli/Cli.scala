@@ -3271,8 +3271,11 @@ object Cli:
 end Cli
 
 object Main extends ZIOAppDefault:
+  /** CPU work runs on virtual threads. Blocking IO stays on platform threads: a native pipe read on a virtual thread
+    * pins its carrier, and an idle test worker then keeps the daemon from answering.
+    */
   override val bootstrap =
-    zio.Runtime.enableLoomBasedExecutor ++ zio.Runtime.enableLoomBasedBlockingExecutor
+    zio.Runtime.enableLoomBasedExecutor
 
   def run =
     ZIO.scoped:
