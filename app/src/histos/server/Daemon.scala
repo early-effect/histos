@@ -531,9 +531,10 @@ object Daemon:
               )
             )
             .unit
-          _ <- histos.testrun.TestWorkers.provide(
+          width = Parallelism.of(graph.parallelism)
+          _ <- histos.testrun.TestWorkers.provide(width.process)(
             histos.zinc.CompileMemo.provide(
-              histos.zinc.Compilers.provide(Parallelism.of(graph.parallelism).cpu)(
+              histos.zinc.Compilers.provide(width.cpu)(
                 accept(
                   channel,
                   repo,

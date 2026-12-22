@@ -1,6 +1,7 @@
 package histos.testrun
 
 import histos.process.{ChildError, ChildEvent, ChildProcess, ChildRequest, ProcessExit}
+import histos.schedule.Parallelism
 import histos.workspace.ManagedRoots
 
 import java.nio.charset.StandardCharsets
@@ -13,27 +14,40 @@ import scala.jdk.CollectionConverters.*
 import zio.{Exit, IO, Queue, Ref, Scope, Semaphore, UIO, ZIO, ZLayer}
 import zio.stream.{Take, ZPipeline, ZStream}
 
-/** Resident JVM test workers. A warm worker skips the JVM start a one-shot child pays on every full test. */
+/** Resident JVM test workers. A warm worker skips the JVM start a one-shot child pays on every full test. The pool
+  * stays inside the process parallelism so a finished suite does not keep a JVM for every module.
+  */
 private[histos] trait TestWorkers:
   def run(request: ChildRequest, note: ProviderNote): ZStream[Any, ChildError, ChildEvent]
+  private[histos] def resident: UIO[Int]
 
 private[histos] object TestWorkers:
   val live: ZLayer[Scope, Nothing, TestWorkers] =
     ZLayer.scoped(make)
 
+  def live(limit: Int): ZLayer[Scope, Nothing, TestWorkers] =
+    ZLayer.scoped(make(limit))
+
   def make: ZIO[Scope, Nothing, TestWorkers] =
+    make(Parallelism.default.process)
+
+  def make(limit: Int): ZIO[Scope, Nothing, TestWorkers] =
     ZIO.scopeWith: scope =>
       for
         held  <- Ref.make(Map.empty[Key, Worker])
         start <- Semaphore.make(1)
+        freed <- Queue.sliding[Unit](1)
         _     <- ZIO.addFinalizer(
           held.get.flatMap(workers => ZIO.foreachDiscard(workers.values)(_.held.kill))
         )
-      yield Live(scope, held, start)
+      yield Live(scope, held, start, freed, limit.max(1))
 
   def provide[R, E, A](effect: ZIO[R & TestWorkers, E, A]): ZIO[R, E, A] =
+    provide(Parallelism.default.process)(effect)
+
+  def provide[R, E, A](limit: Int)(effect: ZIO[R & TestWorkers, E, A]): ZIO[R, E, A] =
     ZIO.scoped(
-      live.build.flatMap(env => effect.provideSomeLayer(ZLayer.succeed(env.get[TestWorkers])))
+      live(limit).build.flatMap(env => effect.provideSomeLayer(ZLayer.succeed(env.get[TestWorkers])))
     )
 
   private final case class Key(java: Path, classpath: List[Path], options: List[String], identity: List[String])
@@ -46,17 +60,29 @@ private[histos] object TestWorkers:
       work: Path,
       identity: List[String],
       inbox: Ref[Option[Session]],
+      users: Ref[Int],
+      used: Ref[Long],
   ):
     def close: UIO[Unit] = held.kill
 
-  private final class Live(scope: Scope, held: Ref[Map[Key, Worker]], startLock: Semaphore) extends TestWorkers:
+  private final class Live(
+      scope: Scope,
+      held: Ref[Map[Key, Worker]],
+      startLock: Semaphore,
+      freed: Queue[Unit],
+      limit: Int,
+  ) extends TestWorkers:
+    def resident: UIO[Int] =
+      held.get.map(_.count((_, worker) => worker.held.alive))
+
     def run(request: ChildRequest, note: ProviderNote): ZStream[Any, ChildError, ChildEvent] =
       ZStream.unwrap:
         identity(request.classpath.entries).flatMap: stamps =>
           val key = Key(request.java, request.classpath.entries, request.jvmOptions.arguments, stamps)
           worker(key, request, stamps).map: found =>
             ZStream.unwrapScoped:
-              found.gate.withPermitScoped *>
+              ZIO.addFinalizer(release(found)) *>
+                found.gate.withPermitScoped *>
                 ZIO.acquireReleaseExit(session(found, note)) {
                   case (_, exit) if exit.isInterrupted => found.held.kill
                   case _                               => ZIO.unit
@@ -64,31 +90,71 @@ private[histos] object TestWorkers:
 
     private def worker(key: Key, request: ChildRequest, stamps: List[String]): ZIO[Any, ChildError, Worker] =
       startLock.withPermit:
-        held.get.flatMap: current =>
+        prune *> held.get.flatMap: current =>
           current.get(key) match
-            case Some(found) if found.held.alive => ZIO.succeed(found)
-            case Some(dead)                      => dead.close *> start(key, request, stamps)
-            case None                            =>
+            case Some(found) if found.held.alive => occupy(found).as(found)
+            case Some(dead)                      =>
+              dead.close *> held.update(_ - key) *> makeRoom *> start(key, request, stamps).tap(occupy)
+            case None =>
               val stale = current.collect:
                 case (found, worker)
                     if found.java == key.java && found.classpath == key.classpath && found.options == key.options =>
                   found -> worker
               ZIO.foreachDiscard(stale.values)(_.close) *>
                 held.update(_ -- stale.keys) *>
-                start(key, request, stamps)
+                makeRoom *>
+                start(key, request, stamps).tap(occupy)
 
     private def start(key: Key, request: ChildRequest, stamps: List[String]): ZIO[Any, ChildError, Worker] =
       for
         process <- scope.extend[Any](ChildProcess.hold(request))
         gate    <- Semaphore.make(1)
         inbox   <- Ref.make(Option.empty[Session])
-        made = Worker(process, gate, request.work, stamps, inbox)
+        users   <- Ref.make(0)
+        used    <- Ref.make(0L)
+        made = Worker(process, gate, request.work, stamps, inbox, users, used)
         _ <- scope.extend[Any](stdout(made).forkScoped.unit)
         _ <- scope.extend[Any](stderr(made).forkScoped.unit)
         // Close kills the process before scoped pump fibers are interrupted. A blocked pipe read ignores interrupt.
         _ <- scope.addFinalizer(made.close)
         _ <- held.update(_.updated(key, made))
       yield made
+
+    private def occupy(worker: Worker): UIO[Unit] =
+      worker.users.update(_ + 1) *> stampUsed(worker)
+
+    private def release(worker: Worker): UIO[Unit] =
+      worker.users.update(n => (n - 1).max(0)) *> stampUsed(worker) *> freed.offer(()).unit
+
+    private def stampUsed(worker: Worker): UIO[Unit] =
+      ZIO.succeed(java.lang.System.nanoTime()).flatMap(worker.used.set)
+
+    private def prune: UIO[Unit] =
+      held.get.flatMap: current =>
+        ZIO.foreachDiscard(current.toList): (key, worker) =>
+          ZIO.when(!worker.held.alive)(worker.close *> held.update(_ - key)).unit
+
+    private def makeRoom: UIO[Unit] =
+      prune *> resident.flatMap: count =>
+        ZIO
+          .when(count >= limit) {
+            idleVictim.flatMap:
+              case Some((key, worker)) => worker.close *> held.update(_ - key)
+              case None                => freed.take *> makeRoom
+          }
+          .unit
+
+    private def idleVictim: UIO[Option[(Key, Worker)]] =
+      held.get.flatMap: current =>
+        ZIO
+          .foreach(current.toList): (key, worker) =>
+            worker.users.get.zip(worker.used.get).map((users, used) => (key, worker, users, used))
+          .map: rows =>
+            rows
+              .collect:
+                case (key, worker, 0, used) if worker.held.alive => (key, worker, used)
+              .minByOption(_._3)
+              .map((key, worker, _) => (key, worker))
 
     private def session(
         worker: Worker,

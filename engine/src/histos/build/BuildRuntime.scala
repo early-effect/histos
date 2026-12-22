@@ -134,7 +134,7 @@ object BuildRuntime:
       compilers  <- resident(ambient, parallelism).build
       workers    <- ambient.getDynamic[TestWorkers] match
         case Some(found) => ZIO.succeed(found)
-        case None        => TestWorkers.make
+        case None        => TestWorkers.make(parallelism.process)
       scheduler <- (ZLayer.succeed(parallelism) >>> Histos.live).build
       services = ZEnvironment(
         resolve,

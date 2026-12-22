@@ -63,7 +63,7 @@ object ModuleTest:
         resolution <- ResolutionService.open(asked.repo, asked.graph).mapError(ModuleTestError.Lock(_))
         width = Parallelism.of(asked.graph.parallelism)
         services <- (Compilers.live(width.cpu) ++ CompileMemo.live).build
-        workers  <- TestWorkers.make
+        workers  <- TestWorkers.make(width.process)
       yield sessionOn(asked, hold).provideSomeLayer[Resolve & ContentStore](
         ZLayer.succeed(resolution) ++ ZLayer.succeed(remote) ++
           ZLayer.succeed(services.get[Compilers]) ++ ZLayer.succeed(services.get[CompileMemo]) ++
