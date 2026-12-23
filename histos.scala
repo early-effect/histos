@@ -3,6 +3,8 @@ import histos.*
 import histos.plugin.{BuildServices, JobName, NoteKey, NoteText, PluginId, SecretName, Site as _, SitePublish}
 import histos.doctor.DoctorPlacement
 import histos.supply.{PrAuthor, SupplyChain, UpdatePolicy}
+import histos.testrun.TagName
+import histos.version.ShipToolchain
 import zio.*
 
 object build extends HistosBuild:
@@ -134,6 +136,7 @@ object build extends HistosBuild:
         dep"org.scala-lang::scala3-tasty-inspector:3.10.1".on(Jvm),
         zio,
       )
+    val jvmTests = TestSelection(platforms = PlatformSelection.only(Jvm))
     Projects
       .organization(organization"rocks.earlyeffect")
       .license(License(license"Apache-2.0", MetadataUri("https://www.apache.org/licenses/LICENSE-2.0.txt")))
@@ -163,7 +166,14 @@ object build extends HistosBuild:
       .coverageExcludes(CoverageExcludes(classlikes = List(".*Macro.*")))
       .scalafmt
       .docCheck
-      .verify(VerifyTask.InProcess(JobName("test"), VerifyRun.Tests(TestSelection())))
+      .verify(VerifyTask.InProcess(JobName("unit"), VerifyRun.RequiredTests(jvmTests, TagName("unit"))))
+      .verify(
+        VerifyTask.InProcess(
+          JobName("prepare-toolchain"),
+          VerifyRun.PrepareToolchain(ShipToolchain(ProjectName("histos"), ProjectName("client"))),
+        )
+      )
+      .verify(VerifyTask.InProcess(JobName("integration"), VerifyRun.RequiredTests(jvmTests, TagName("integration"))))
       .projectTasksIn(TaskProjection.Together)
       .resolvers(
         Resolver.Maven(RepositoryUrl("https://central.sonatype.com/repository/maven-snapshots/")),
