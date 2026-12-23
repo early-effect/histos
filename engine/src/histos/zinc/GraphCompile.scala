@@ -849,7 +849,7 @@ object GraphCompile:
 
   private final case class Probe(draft: Option[CellFreshness.Draft], hit: Option[CellFreshness.Hit])
 
-  /** Stat the freshness record before any jar, class file, or analysis read. */
+  /** Stat the freshness record before any jar or analysis read. A hit also requires the recorded products. */
   private def probe(work: CellWork, files: StageFiles): ZIO[Fed, GraphCompileError, Probe] =
     val CellWork(plan, module, version, platform, _, done) = work
     val chain                                              = Module.chain(module, plan.modules, platform)
@@ -885,7 +885,18 @@ object GraphCompile:
       )
       hit <- jars match
         case None    => ZIO.none
-        case Some(_) => CellFreshness.matches(draft)
+        case Some(_) =>
+          CellFreshness
+            .matches(draft)
+            .flatMap:
+              case None        => ZIO.none
+              case Some(found) =>
+                ZIO
+                  .attemptBlocking(
+                    ProductDigest.kept(draft.analysis, draft.classes, draft.checkout, Some(found.classFiles))
+                  )
+                  .orElseSucceed(false)
+                  .map(held => Option.when(held)(found))
     yield Probe(jars.map(_ => draft), hit)
 
   /** Lock checksums, or nothing when this cone declares no libraries. An unlocked library cell is not guessed. */

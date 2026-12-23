@@ -91,6 +91,27 @@ object ProductDigest:
         Right(digest)
       catch case _: IOException => Left(CompileError.Io(IoFailure(path, IoFault.Write)))
 
+  /** The recorded digest and product count still describe the classes directory. A missing record is not a match. */
+  def kept(analysis: Path, classes: Path, checkout: Path, expected: Option[Int]): Boolean =
+    (read(analysis), ofDirectory(classes, checkout), count(classes)) match
+      case (Right(recorded), Right(live), Some(found)) =>
+        recorded == live && expected.forall(_ == found)
+      case _ => false
+
+  def count(root: Path): Option[Int] =
+    if !Files.isDirectory(root) then None
+    else
+      ManagedRoots
+        .directory(Origin.BuildProducts, root)
+        .toOption
+        .flatMap: managed =>
+          managed
+            .walkEntries()
+            .toOption
+            .map: entries =>
+              entries.count: entry =>
+                entry.attributes.isRegularFile && productName(entry.path)
+
   private def hashed(rows: List[(String, Array[Byte])], checkout: Path): Either[CompileError, Sha256] =
     val root = checkoutRoot(checkout)
     rows
@@ -305,4 +326,9 @@ object ProductDigest:
   private def scrubBytes(bytes: Array[Byte], root: String): Array[Byte] =
     val text = new String(bytes, StandardCharsets.ISO_8859_1)
     stripRoot(text, root).getBytes(StandardCharsets.ISO_8859_1)
+
+  private def productName(path: Path): Boolean =
+    Option(path.getFileName).exists: name =>
+      val text = name.toString
+      text.endsWith(".class") || text.endsWith(".sjsir") || text.endsWith(".nir")
 end ProductDigest

@@ -48,6 +48,24 @@ object JvmBuildSpec extends HistosSpec:
   def spec =
     val label = "live JVM build"
     val zinc  = zio.test.suite(label)(
+      test("a deleted class file is compiled again instead of a disk hit") {
+        ZIO.scoped:
+          for
+            compiler <- ZIO.service[CompilerInput]
+            repo     <- Workspace.work("histos-live-jvm-missing")
+            project  <- ZIO.fromEither(graph)
+            machine  <- Machine.load(repo)
+            jdk      <- Toolchain.resolve(machine)
+            runtimes <- Runtimes.read(machine, None)
+            _        <- writeSources(repo)
+            cells = List(upstream, consumer, independent).map(LockedCell(_, version, Platform.Jvm, Nil, Nil, Nil))
+            lock  = DependencyLock(cells, tools = List(compiler.tool))
+            local = (stubbed[Resolve] >+> ResolutionService.pinned(lock)) ++ CompileMemo.live ++
+              CompilerStarts.live ++ RemoteCache.off ++ ZLayer.succeed(ContentStore.in(repo.resolve("cas")))
+            result <- missingProduct(CompileSession(repo, project, jdk, runtimes.native, lock), compiler)
+              .provideSomeLayer[Scope & Compilers](local)
+          yield result
+      },
       test(
         "an upstream descriptor edit rebuilds its consumer, replays the edited product, and reruns only affected tests in quick mode"
       ) {
@@ -68,7 +86,7 @@ object JvmBuildSpec extends HistosSpec:
             result <- check(CompileSession(repo, project, jdk, runtimes.native, lock), asked, compiler)
               .provideSomeLayer[Scope & Compilers](local)
           yield result
-      }
+      },
     )
     val shared = zinc.provideShared(Compilers.owned, compilerInput)
     shared @@ suiteWall(label) @@ TestAspect.tag("integration") @@ TestAspect.withLiveClock @@ TestAspect.withLiveSystem
@@ -143,6 +161,44 @@ object JvmBuildSpec extends HistosSpec:
       restoredBytes == bytes,
       quick == (afterPassed + otherCached),
       fullAgain == (afterPassed ++ otherPassed),
+    )
+
+  private def missingProduct(
+      session: CompileSession,
+      compiler: CompilerInput,
+  ): ZIO[RuntimeEnv & Stubbed[Resolve], ExecutionError | IoFailure, TestResult] =
+    val independentMain = main(independent)
+    val request         = ExecutionRequest(
+      session,
+      List(_root_.histos.build.BuildNode.Compile(independentMain)),
+    )
+    for
+      _           <- stub[Resolve](_.fetch(any[LockedArtifact]))(compiler.fetch)
+      environment <- ZIO.environment[RuntimeEnv]
+      starts      <- ZIO.service[CompilerStarts]
+      runtime     <- BuildRuntime.open(None, parallelism = Parallelism(1)).provideEnvironment(environment)
+      cold        <- runtime.ensure(request)
+      before      <- ZIO.fromEither(cold.require(independentMain))
+      coldStarts  <- starts.get
+      classfile = before.classes.resolve("other/Independent$.class")
+      bytes   <- product(classfile)
+      _       <- Workspace.delete(classfile)
+      notes   <- Ref.make(Set.empty[CacheNote])
+      rebuilt <- runtime.ensure(request.copy(report = {
+        case CompileFeed.Cache(`independent`, _, _, note) => notes.update(_ + note)
+        case _                                            => ZIO.unit
+      }))
+      after <- ZIO.fromEither(rebuilt.require(independentMain))
+      restoredPath = after.classes.resolve("other/Independent$.class")
+      restored     <- product(restoredPath)
+      present      <- ZIO.succeed(Files.isRegularFile(restoredPath))
+      rebuildNotes <- notes.get
+    yield assertTrue(
+      before.classes == after.classes,
+      present,
+      restored == bytes,
+      coldStarts == 1,
+      rebuildNotes != Set(CacheNote.Disk),
     )
 
   private def main(module: ProjectName): CompilationStage =

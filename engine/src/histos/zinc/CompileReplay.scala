@@ -92,8 +92,8 @@ object CompileReplay:
         )
       yield out
 
-  /** Products already written for `key`, when the analysis still stamps these sources. Does not read the store and does
-    * not walk the class files. A stamp mismatch drops the marker so the caller compiles.
+  /** Products already written for `key`, when the analysis still stamps these sources and those products are still on
+    * disk. Does not read the store. A stamp mismatch or a missing product drops the marker so the caller compiles.
     */
   def recall(request: CompileRequest, key: Sha256): IO[CompileError, Option[CompileOutput]] =
     ZIO
@@ -204,6 +204,7 @@ object CompileReplay:
     val zip    = request.analysis.resolve(AnalysisName)
     if !Files.isRegularFile(marker) || !Files.isRegularFile(zip) || !occupied(request.classes) then None
     else if Files.readString(marker).trim != key.value then None
+    else if !productsKept(request, key) then None
     else
       recordedToolchain(request.analysis) match
         case None        => None
@@ -222,6 +223,31 @@ object CompileReplay:
               tools.bridge,
               CacheNote.Disk,
             )
+
+  /** The recorded class digest still matches, and every class, NIR, TASTy, and sjsir product the analysis names is a
+    * file. A cell that lost products after the compile is not a hit.
+    */
+  private def productsKept(request: CompileRequest, key: Sha256): Boolean =
+    ProductDigest.kept(request.analysis, request.classes, request.checkout, None) &&
+      Digest
+        .from(key.value)
+        .exists: id =>
+          readAnalysis(request.analysis, id).exists(analysis => namedProducts(analysis))
+
+  private def namedProducts(analysis: sbt.internal.inc.Analysis): Boolean =
+    analysis.relations.allSources.iterator.forall: source =>
+      analysis.relations
+        .products(source)
+        .iterator
+        .forall: product =>
+          val id = product.id
+          if id.endsWith(".class") || id.endsWith(".nir") || id.endsWith(".tasty") || id.endsWith(".sjsir") then
+            productFile(id)
+          else true
+
+  private def productFile(id: String): Boolean =
+    try Files.isRegularFile(Path.of(id))
+    catch case _: java.nio.file.InvalidPathException => false
 
   /** One directory entry proves the cell is occupied. The product count is a separate walk: a hit that reports zero
     * class files is an empty cell, and a test run treats that as no suite.
