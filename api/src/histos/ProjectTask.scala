@@ -36,8 +36,17 @@ final case class ProjectTask(
 )
 
 enum TaskProjection:
-  case Together, Split
+  /** Groups tasks in `verify`. Only a final unrestricted `Tests` check can absorb the stock suite. */
+  case Together
+  case Split
   case Mixed(groups: List[TaskGroup])
+
+  /** Groups tasks in `verify` and delegates the stock suite to the declared test policy. The final planned task must be
+    * `RequiredTests` or unrestricted `Tests`. Requires at least one module, all modules in `TestLane.Suite`, no matrix
+    * splits, and `Promote.Rebuild`.
+    */
+  case TogetherReplacingStockSuite
+end TaskProjection
 
 final case class TaskGroup(job: JobName, tasks: List[ProjectTaskId])
 
@@ -73,15 +82,33 @@ private[histos] final case class ProjectTaskPlan(
   def separateJobs: List[JobName]                  = if together then Nil else jobs.map(_.name)
   def byId(id: ProjectTaskId): Option[PlannedTask] = tasks.find(_.id.key == id.key)
 
-  def foldsSuite(graph: ProjectGraph): Boolean =
-    val modules = graph.projects.collect { case module: Module => module }
-    graph.taskProjection.contains(TaskProjection.Together) && graph.splits.axes.isEmpty &&
-    graph.promote == Promote.Rebuild &&
-    modules.nonEmpty && modules.forall(_.lane == TestLane.Suite) &&
-    tasks.lastOption.exists(_.action match
-      case PlannedAction.Declared(ProjectAction.Check(VerifyRun.RequiredTests(_, _))) => true
-      case PlannedAction.Declared(ProjectAction.Check(VerifyRun.Tests(selection)))    => selection == TestSelection()
-      case _                                                                          => false)
+  def foldsSuite(graph: ProjectGraph): Boolean = suiteProjection(graph).contains(true)
+
+  private def suiteProjection(graph: ProjectGraph): Either[CiFault, Boolean] =
+    import CiFault.StockSuiteRequirement
+
+    val terminal     = tasks.lastOption.map(_.action)
+    val unrestricted = terminal.contains(PlannedAction.Declared(ProjectAction.Check(VerifyRun.Tests(TestSelection()))))
+
+    def unsupported: Option[StockSuiteRequirement] =
+      val modules = graph.projects.collect { case module: Module => module }
+      if graph.splits.axes.nonEmpty then Some(StockSuiteRequirement.UnsplitMatrix)
+      else if graph.promote != Promote.Rebuild then Some(StockSuiteRequirement.RebuildPromotion)
+      else if modules.isEmpty || modules.exists(_.lane != TestLane.Suite) then Some(StockSuiteRequirement.SuiteModules)
+      else None
+
+    graph.taskProjection match
+      case Some(TaskProjection.Together)                    => Right(unrestricted && unsupported.isEmpty)
+      case Some(TaskProjection.TogetherReplacingStockSuite) =>
+        val required = terminal.exists:
+          case PlannedAction.Declared(ProjectAction.Check(VerifyRun.RequiredTests(_, _))) => true
+          case _                                                                          => false
+        unsupported
+          .orElse(Option.unless(unrestricted || required)(StockSuiteRequirement.TerminalTests))
+          .map(CiFault.StockSuiteReplacement(_))
+          .toLeft(true)
+      case Some(TaskProjection.Split | TaskProjection.Mixed(_)) | None => Right(false)
+  end suiteProjection
 end ProjectTaskPlan
 
 private[histos] object ProjectTaskPlan:
@@ -104,13 +131,16 @@ private[histos] object ProjectTaskPlan:
     val tasks = stock ++ old ++ custom
     val byKey = tasks.map(task => task.id.key -> task).toMap
     for
-      _         <- duplicate(tasks.map(_.id.name)).map(name => BuildError.Ci(CiFault.DuplicateVerify(name))).toLeft(())
-      _         <- validateNeeds(tasks, byKey)
-      ordered   <- order(tasks.map(_.id.key), key => byKey(key).needs.map(_.task.key), "task")
-      groups    <- assign(graph, tasks)
-      jobs      <- project(ordered.map(byKey), groups)
-      transfers <- cuts(ordered.map(byKey), groups, byKey)
-    yield new ProjectTaskPlan(ordered.map(byKey), jobs, transfers)
+      _       <- duplicate(tasks.map(_.id.name)).map(name => BuildError.Ci(CiFault.DuplicateVerify(name))).toLeft(())
+      _       <- validateNeeds(tasks, byKey)
+      ordered <- order(tasks.map(_.id.key), key => byKey(key).needs.map(_.task.key), "task")
+      groups  <- assign(graph, tasks)
+      planned = ordered.map(byKey)
+      jobs      <- project(planned, groups)
+      transfers <- cuts(planned, groups, byKey)
+      plan = new ProjectTaskPlan(planned, jobs, transfers)
+      _ <- plan.suiteProjection(graph).left.map(BuildError.Ci(_))
+    yield plan
 
   private def validateNeeds(tasks: List[PlannedTask], byKey: Map[JobName, PlannedTask]): Either[BuildError, Unit] =
     val problem = tasks.iterator.flatMap: task =>
@@ -125,8 +155,8 @@ private[histos] object ProjectTaskPlan:
 
   private def assign(graph: ProjectGraph, tasks: List[PlannedTask]): Either[BuildError, Map[JobName, JobName]] =
     val groups = graph.taskProjection match
-      case Some(TaskProjection.Together) => Nil
-      case Some(TaskProjection.Split)    =>
+      case Some(TaskProjection.Together | TaskProjection.TogetherReplacingStockSuite) => Nil
+      case Some(TaskProjection.Split)                                                 =>
         tasks.map(task => TaskGroup(JobName.trusted(s"verify-${task.id.value}"), List(task.id)))
       case Some(TaskProjection.Mixed(groups)) => groups
       case None => graph.verifyJobs.map(task => TaskGroup(task.name, List(ProjectTaskId(task.name))))

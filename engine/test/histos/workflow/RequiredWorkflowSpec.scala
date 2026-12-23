@@ -23,7 +23,7 @@ object RequiredWorkflowSpec extends HistosSpec:
           plan  <- ZIO.fromEither(ProjectTaskPlan(graph))
           yaml  <- ZIO.fromEither(Workflow.render(graph, NpmLock.Absent))
         yield
-          val jobs      = yaml.linesIterator.dropWhile(_ != "jobs:").drop(1).toList
+          val jobs      = workflowJobs(yaml)
           val verify    = job(jobs, "verify")
           val mergeTree = job(jobs, "merge-tree")
           val snapshot  = job(jobs, "dependency-snapshot")
@@ -58,11 +58,62 @@ object RequiredWorkflowSpec extends HistosSpec:
             when(snapshot).contains("needs.verify.result == 'success'"),
             when(snapshot).contains("needs.verify.result == 'skipped' && needs.merge-tree.result == 'success'"),
           )
-      }
+      },
+      test("Together keeps the stock mixed-platform suite alongside tagged JVM verification") {
+        for
+          graph <- ZIO.fromEither(mixed.projectTasksIn(TaskProjection.Together).verify(required)(launcher, client))
+          yaml  <- ZIO.fromEither(Workflow.render(graph, NpmLock.Absent))
+        yield
+          val jobs = workflowJobs(yaml)
+          assertTrue(
+            Workflow.requiredJobs(graph).contains("test"),
+            job(jobs, "verify").contains("      - run: \"./histos verify\""),
+            job(jobs, "test").exists(_.contains("./histos test --affected")),
+          )
+      },
+      test("Together still folds the mixed-platform suite with an unrestricted terminal Tests check") {
+        val suite = VerifyTask.InProcess(JobName("suite"), VerifyRun.Tests(TestSelection()))
+        for
+          graph <- ZIO.fromEither(mixed.projectTasksIn(TaskProjection.Together).verify(suite)(launcher, client))
+          yaml  <- ZIO.fromEither(Workflow.render(graph, NpmLock.Absent))
+        yield
+          val jobs = workflowJobs(yaml)
+          assertTrue(
+            Workflow.requiredJobs(graph) == List("verify"),
+            job(jobs, "verify").contains("      - run: \"./histos verify\""),
+            !jobs.contains("  test:"),
+          )
+      },
+      test(
+        "explicit replacement rejects splits, copy-index promotion, non-suite modules and a narrow terminal Tests check"
+      ) {
+        import CiFault.StockSuiteRequirement
+
+        val replacement = mixed.projectTasksIn(TaskProjection.TogetherReplacingStockSuite).verify(required)
+        val split       = replacement(Splits.of(Axis.Platform), launcher, client)
+        val copyIndex   = replacement.promote(Promote.CopyIndex)(launcher, client)
+        val noModules   = replacement()
+        val verifyLane  = replacement(launcher, client.lane(TestLane.Verify))
+        val narrow      = replacement
+          .verify(VerifyTask.InProcess(JobName("suite"), VerifyRun.Tests(jvmTests)))(launcher, client)
+        def rejected(requirement: StockSuiteRequirement) =
+          Left(BuildError.Ci(CiFault.StockSuiteReplacement(requirement)))
+        assertTrue(
+          split == rejected(StockSuiteRequirement.UnsplitMatrix),
+          copyIndex == rejected(StockSuiteRequirement.RebuildPromotion),
+          noModules == rejected(StockSuiteRequirement.SuiteModules),
+          verifyLane == rejected(StockSuiteRequirement.SuiteModules),
+          narrow == rejected(StockSuiteRequirement.TerminalTests),
+        )
+      },
     )
     checks @@ TestAspect.tag("unit")
+  end spec
 
   private val JobHeader = "  ([a-zA-Z0-9-]+):".r
+
+  private def workflowJobs(yaml: String): List[String] =
+    yaml.linesIterator.dropWhile(_ != "jobs:").drop(1).toList
 
   private def job(lines: List[String], name: String): List[String] =
     lines.dropWhile(_ != s"  $name:").drop(1).takeWhile(line => !JobHeader.matches(line))
@@ -77,18 +128,21 @@ object RequiredWorkflowSpec extends HistosSpec:
     val from = lines.indexWhere(_.contains(earlier))
     from >= 0 && lines.indexWhere(_.contains(later)) > from
 
+  private val version  = ScalaVersion("3.10.1")
+  private val launcher = module("launcher", Platform.Jvm)(version).assembly(MainClass("example.Main"))
+  private val client   =
+    module("client", Platform.Native)(version).clang(ClangMajor(21)).main(MainClass("example.Client"))
+  private val mixed    = Projects.runnerTools(RunnerTools.empty.copy(llvm = Some(ToolRevision("21.1.8"))))
+  private val jvmTests = TestSelection(platforms = PlatformSelection.only(Platform.Jvm))
+  private val required = VerifyTask.InProcess(JobName("unit"), VerifyRun.RequiredTests(jvmTests, TagName("unit")))
+
   private def fixture =
-    val version   = ScalaVersion("3.10.1")
-    val launcher  = module("launcher", Platform.Jvm)(version).assembly(MainClass("example.Main"))
-    val client    = module("client", Platform.Native)(version).clang(ClangMajor(21)).main(MainClass("example.Client"))
     val ship      = Ship("fixture").next(0, 1, 0)(launcher).toolchain(launcher, client)
     val toolchain = ShipToolchain(ProjectName("launcher"), ProjectName("client"))
-    val jvm       = TestSelection(platforms = PlatformSelection.only(Platform.Jvm))
-    Projects
-      .runnerTools(RunnerTools.empty.copy(llvm = Some(ToolRevision("21.1.8"))))
+    mixed
       .supplyChain(SupplyChain(snapshot = Snapshot.OnPushToDefault(JobName("dependency-snapshot"))))
-      .verify(VerifyTask.InProcess(JobName("unit"), VerifyRun.RequiredTests(jvm, TagName("unit"))))
+      .verify(required)
       .verify(VerifyTask.InProcess(JobName("prepare-toolchain"), VerifyRun.PrepareToolchain(toolchain)))
-      .verify(VerifyTask.InProcess(JobName("integration"), VerifyRun.RequiredTests(jvm, TagName("integration"))))
-      .projectTasksIn(TaskProjection.Together)(ships(ship), launcher, client)
+      .verify(VerifyTask.InProcess(JobName("integration"), VerifyRun.RequiredTests(jvmTests, TagName("integration"))))
+      .projectTasksIn(TaskProjection.TogetherReplacingStockSuite)(ships(ship), launcher, client)
 end RequiredWorkflowSpec
