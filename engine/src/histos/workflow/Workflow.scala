@@ -614,7 +614,7 @@ object Workflow:
         )
 
   private val LinuxArmRunner: String = "ubuntu-26.04-arm"
-  private val MacRunner: String      = "macos-15"
+  private val MacRunner: String      = "macos-latest"
 
   private def clientJob(
       graph: ProjectGraph,
