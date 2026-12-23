@@ -1,6 +1,10 @@
 # Changelog
 
-## 0.14.0-SNAPSHOT
+## 0.14.1-SNAPSHOT
+
+- A compile cache hit rebuilds the cell when the recorded class files, NIR, or product digest are no longer on disk.
+
+## 0.14.0
 
 - The native client is the command path. A release publishes `histos-client` for Linux x86_64, Linux aarch64, and macOS aarch64. `histos stop` retires the daemon. `histos clean --full` leaves it up.
 - A generated CI job runs its Histos command in the foreground. The runner signals the daemon when the job ends. `SIGTERM` of the native client signals the daemon recorded in `.histos/server.pid`.
