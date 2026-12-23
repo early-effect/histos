@@ -15,7 +15,7 @@ object build extends HistosBuild:
     val zioTest       = zio.module("zio-test")
     val zioTestSbt    = zio.module("zio-test-sbt")
     val suite         = module("suite", Jvm)(scala3)
-      .testDependencies(zioTest, zioTestSbt)
+      .libraryDependencies(zioTest)
     val zioStreams = zio.module("zio-streams")
     val zioJson    = dep"dev.zio::zio-json:1.1.3"
     val api        = module("api", Jvm, Native)(scala3)
