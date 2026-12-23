@@ -2,7 +2,7 @@
 
 The North Star is the proof in AGENTS.md: the same graph built with sbt, zipx, and Histos. Histos has to be faster where a change should not rebuild the world. Cold may tie.
 
-Skip honesty is a correctness law. The engine's required unit tests check that a warm hit reuses its product without starting the compiler and that changed inputs invalidate it. The benchmark records rebuilds separately from that gate.
+Skip honesty is a correctness law. The required `verify` job runs both `./histos test --platform jvm --tag unit` and `./histos test --platform jvm --tag integration` in full mode and fails if either group runs no passing test. The unit gate checks that a warm compile reuses its product without starting a compiler. The integration gate checks that a JVM API edit rebuilds its consumer, leaves unrelated work alone, and reruns only the affected suite in quick mode. The benchmark records rebuilds and elapsed time separately from those gates.
 
 Wall clock is a benchmark. `histos run bench -- --once` records one sample. `histos run bench` records the median of three. `histos run bench -- --sbt` also times raw sbt 2 and sbt 2 with zipx. Process start is included.
 
