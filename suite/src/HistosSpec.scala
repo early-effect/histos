@@ -13,7 +13,10 @@ trait HistosSpec extends ZIOSpecDefault:
       location: SourceLocation,
       trace: Trace,
   ): Spec[constructor.OutEnvironment, constructor.OutError] =
-    val wall = TestAspect.aroundAllWith(Clock.nanoTime.withClock(Clock.ClockLive)): start =>
+    zio.test.suite(label)(specs*) @@ suiteWall(label)
+
+  protected final def suiteWall(label: String) =
+    TestAspect.aroundAllWith(Clock.nanoTime.withClock(Clock.ClockLive)): start =>
       Clock.nanoTime
         .withClock(Clock.ClockLive)
         .flatMap: end =>
@@ -21,5 +24,4 @@ trait HistosSpec extends ZIOSpecDefault:
             .printLine(s"suite $label ${Duration.fromNanos(end - start).render}")
             .withConsole(Console.ConsoleLive)
             .orDie
-    zio.test.suite(label)(specs*) @@ wall
 end HistosSpec
