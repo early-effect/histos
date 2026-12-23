@@ -200,10 +200,13 @@ default on a Histos site, when a plugin does not choose, is both.
     ),
     section("Histos's own CI")(
       md"""
-Histos declares the full suite last in an explicit `Together` projection. Its `ci.yml`
-runs `merge-tree`, `verify`, `docs`, `pages`, and `dependency-snapshot`. Require only
-`verify` in branch protection. When `verify` runs, it also checks formatting and seeds
-the compile cache. The full suite removes the need for affected-module detection.
+Histos uses `TogetherReplacingStockSuite` so one native `verify` job runs its
+required JVM unit and integration tags in full mode, with checkout toolchain
+preparation between them. The job also checks formatting and seeds the compile
+cache. Neither tag selection uses affected-module detection.
+
+Its `ci.yml` also declares `merge-tree`, `docs`, `pages`, and
+`dependency-snapshot`. Require only `verify` in branch protection.
 
 `docs` builds after verification, including on pull requests and when main reuses verification. On a push to the
 default branch, `pages` deploys the built site and `dependency-snapshot` submits the
