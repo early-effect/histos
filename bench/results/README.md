@@ -2,7 +2,7 @@
 
 The North Star is the proof in AGENTS.md: the same graph built with sbt, zipx, and Histos. Histos has to be faster where a change should not rebuild the world. Cold may tie.
 
-Skip honesty is a correctness law. `histos test bench` fails when a skip hides a real change or rebuilds unchanged work.
+Skip honesty is a correctness law. The engine's required unit tests check that a warm hit reuses its product without starting the compiler and that changed inputs invalidate it. The benchmark records rebuilds separately from that gate.
 
 Wall clock is a benchmark. `histos run bench -- --once` records one sample. `histos run bench` records the median of three. `histos run bench -- --sbt` also times raw sbt 2 and sbt 2 with zipx. Process start is included.
 

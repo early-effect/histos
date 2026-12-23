@@ -78,7 +78,10 @@ private[histos] final case class ProjectTaskPlan(
     graph.taskProjection.contains(TaskProjection.Together) && graph.splits.axes.isEmpty &&
     graph.promote == Promote.Rebuild &&
     modules.nonEmpty && modules.forall(_.lane == TestLane.Suite) &&
-    tasks.lastOption.exists(_.action == PlannedAction.Declared(ProjectAction.Check(VerifyRun.Tests(TestSelection()))))
+    tasks.lastOption.exists(_.action match
+      case PlannedAction.Declared(ProjectAction.Check(VerifyRun.RequiredTests(_, _))) => true
+      case PlannedAction.Declared(ProjectAction.Check(VerifyRun.Tests(selection)))    => selection == TestSelection()
+      case _                                                                          => false)
 end ProjectTaskPlan
 
 private[histos] object ProjectTaskPlan:

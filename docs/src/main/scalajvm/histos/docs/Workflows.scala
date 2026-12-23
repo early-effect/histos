@@ -53,8 +53,8 @@ A generated job installs the Histos named by `histos.version` in `build.properti
 The setup action reads that pin and runs `toolchain install --client`, so the job
 uses `histos-client` when that binary is available. `--no-client` keeps `java -jar`.
 CI does not pack this checkout and hand that jar to the next job. There is no
-generated `publish` job. A toolchain ship runs `verify-client` with the native
-client. BSP stays a JVM process. After `histos update`, reboot the daemon.
+generated `publish` job. A folded `verify` job for a toolchain ship runs with the
+native client. BSP stays a JVM process. After `histos update`, reboot the daemon.
 
 The verify job runs `./histos verify` in the foreground. Setup starts the
 daemon. When the job ends, the runner signals that process and it exits. The job
@@ -68,8 +68,7 @@ The default checks are `supply-chain` and `workflow`; a catalog with ships adds
 `versions` and `semver-check`, and `docCheck` adds `scaladoc`. `SupplyChain.checkName`
 sets the name reported for the supply-chain check. Use the verify job named by
 `Workflow.requiredJobs` in required status checks and plugin job dependencies that
-previously named one of the merged jobs. A toolchain ship names that job
-`verify-client`.
+previously named one of the merged jobs.
 
 Configure the same checks for local runs and CI in `histos.scala`:
 

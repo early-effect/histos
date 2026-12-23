@@ -77,8 +77,11 @@ private[testrun] object SuiteLaunch:
             )
           )
         case _ => physicalCover(asked, owner, ownerCell, targets, paths, context, extras)
+      eligible = asked.evidence match
+        case TestEvidence.SuiteExit      => targets
+        case TestEvidence.PassingZioTest => targets.filter(target => runsZio(target.module))
       suites <- ZIO
-        .foreach(targets)(target =>
+        .foreach(eligible)(target =>
           discover(asked, target).flatMap: discovered =>
             SuiteStamp
               .digests(discovered.map(_._2), paths, cover)
@@ -103,7 +106,9 @@ private[testrun] object SuiteLaunch:
         case Some(error) => ZIO.fail(ModuleTestError.Scoped(error))
         case None        => ZIO.unit
       cached <- ZIO.filter(suites): suite =>
-        if asked.mode == TestMode.Quick || suite.target.module.testStore == TestStore.Local then
+        if asked.evidence == TestEvidence.SuiteExit &&
+          (asked.mode == TestMode.Quick || suite.target.module.testStore == TestStore.Local)
+        then
           suite.digest match
             case Some(digest) =>
               QuickRecord
@@ -211,6 +216,9 @@ private[testrun] object SuiteLaunch:
     ZIO
       .fromOption(asked.graph.projects.collectFirst { case module: Module if module.name == cell.module => module })
       .orElseFail(ModuleTestError.Absent(cell.module))
+
+  private def runsZio(module: Module): Boolean =
+    module.test.isEmpty && module.provider.forall(_.framework == TestProvider.Zio.framework)
 
   private def discover(asked: TestRun, target: Target): IO[ModuleTestError, List[(Option[TestProvider], String)]] =
     if target.tests.compiled.classFiles == 0 then
@@ -480,8 +488,12 @@ private[testrun] object SuiteLaunch:
               ZStream.fail(ModuleTestError.NoneDiscovered(owner.module, found))
             case Some(_) if code.value == ProviderRunner.NoneMatched =>
               ZStream.fromIterable(cells.map(done(_, TestStatus.Unmatched)))
-            case Some(_) | None =>
-              val status = if code.value == 0 then TestStatus.Passed else TestStatus.Failed(code.value)
+            case _ =>
+              val status = (provider, code.value, asked.evidence) match
+                case (Some(_), ProviderRunner.NonePassed, TestEvidence.PassingZioTest) => TestStatus.Unmatched
+                case (Some(_), ProviderRunner.NonePassed, TestEvidence.SuiteExit)      => TestStatus.Passed
+                case (_, 0, _)                                                         => TestStatus.Passed
+                case (_, failure, _)                                                   => TestStatus.Failed(failure)
               ZStream.fromZIO(record(asked, suites, status)).drain ++ ZStream.fromIterable(cells.map(done(_, status)))
     ZStream.succeed(TestFeed.Begin(owner.module, owner.version, owner.platform)) ++ events
 

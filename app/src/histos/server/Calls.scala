@@ -12,6 +12,7 @@ import histos.testrun.{
   ModuleTestError,
   SessionFeed,
   SuitePattern,
+  TestEvidence,
   TestFeed,
   TestFilter,
   TestMode,
@@ -590,6 +591,7 @@ object Calls:
   def client(
       repo: Path,
       graph: ProjectGraph,
+      module: ProjectName,
       jdk: JdkRuntime,
       machine: Machine,
       say: Say,
@@ -602,9 +604,11 @@ object Calls:
             .read(machine, graph.runnerTools.nodePath)
             .flatMap: runtimes =>
               histos.program.Program
-                .install(
+                .link(
                   repo,
                   graph,
+                  module.value,
+                  histos.program.ClientBinary.destination(repo),
                   jdk,
                   runtimes,
                   feed => speak(say, console, feed).ignore,
@@ -1500,12 +1504,13 @@ object Calls:
       machine: Machine,
       say: Say,
       plugins: histos.load.PluginRuntime,
+      evidence: TestEvidence = TestEvidence.SuiteExit,
   ): ZIO[
     Resolve & ContentStore & histos.zinc.Compilers & histos.zinc.CompileMemo & histos.resolve.ResolutionService,
     ServerError,
     Unit,
   ] =
-    testPrepared(repo, graph, selection, patterns, mode, filter, jdk, machine, say, plugins, None)
+    testPrepared(repo, graph, selection, patterns, mode, filter, jdk, machine, say, plugins, None, evidence)
 
   private[histos] def testPrepared(
       repo: Path,
@@ -1519,6 +1524,7 @@ object Calls:
       say: Say,
       plugins: histos.load.PluginRuntime,
       prepared: Option[histos.build.BuildRuntime],
+      evidence: TestEvidence = TestEvidence.SuiteExit,
   ): ZIO[
     Resolve & ContentStore & histos.zinc.Compilers & histos.zinc.CompileMemo & histos.resolve.ResolutionService,
     ServerError,
@@ -1572,6 +1578,7 @@ object Calls:
                                       spoken.ignore
                                     },
                                   requested = Some(selection),
+                                  evidence = evidence,
                                 )
                               )
                             )

@@ -266,10 +266,10 @@ object JobYaml:
     val keys       = matrix.flatMap(_.env.map(_._1)).distinct
     val own        = jobEnv(graph, env, secrets, thirdParty).filterNot { case (key, _) => keys.contains(key) }
     val matrixEnv  = keys.map(key => s"      ${key.value}: $${{ matrix.${key.value} }}")
-    val verify     = JobName.trusted(Workflow.verifyJobName(graph))
+    val verify     = JobName.trusted(Workflow.VerifyJobName)
     val afterCheck = onCi && (needs.exists(_.key == verify) || JobCheck.defaultPushOnly(cond))
     val required   = if afterCheck then (needs ++ List(verify, JobCheck.MergeTreeJob)).distinctBy(_.key) else needs
-    val condition  = if afterCheck then whenVerified(graph, cond, required, policy) else when(cond, needs, policy)
+    val condition  = if afterCheck then whenVerified(cond, required, policy) else when(cond, needs, policy)
     List(s"  ${name.value}:") ++
       needsLine(required) ++
       condition ++
@@ -292,8 +292,8 @@ object JobYaml:
   private def pages(graph: ProjectGraph, name: JobName, gate: List[String], onCi: Boolean): List[String] =
     val needs = (List(name.value) ++ gate ++ Option.when(onCi)(Workflow.mergeTree)).distinct
     val okay  = if onCi then
-      List(Workflow.succeeded(List(name.value)), Workflow.verified(graph)) ++
-        noFailures(needs.filterNot(need => need == name.value || isVerifyNeed(graph, need)))
+      List(Workflow.succeeded(List(name.value)), Workflow.verified) ++
+        noFailures(needs.filterNot(need => need == name.value || isVerifyNeed(need)))
     else "!cancelled()" :: noFailures(needs)
     val condition = (s"($OnDefaultPush)" :: okay).mkString(" && ")
     List(
@@ -376,21 +376,21 @@ object JobYaml:
       case name :: Nil => List(s"    needs: ${name.value}")
       case many        => List(s"    needs: [${many.map(_.value).mkString(", ")}]")
 
-  private def isVerifyNeed(graph: ProjectGraph, name: String): Boolean =
-    name.equalsIgnoreCase(Workflow.verifyJobName(graph)) || name.equalsIgnoreCase(Workflow.mergeTree)
+  private def isVerifyNeed(name: String): Boolean =
+    name.equalsIgnoreCase(Workflow.VerifyJobName) || name.equalsIgnoreCase(Workflow.mergeTree)
 
   private def noFailures(names: List[String]): List[String] =
     names.flatMap(name => List(s"needs.$name.result != 'failure'", s"needs.$name.result != 'cancelled'"))
 
-  private def whenVerified(graph: ProjectGraph, cond: Cond, needs: List[JobName], policy: NeedsPolicy): List[String] =
-    val job   = Workflow.verifyJobName(graph)
-    val other = needs.map(_.value).filterNot(isVerifyNeed(graph, _))
+  private def whenVerified(cond: Cond, needs: List[JobName], policy: NeedsPolicy): List[String] =
+    val job   = Workflow.VerifyJobName
+    val other = needs.map(_.value).filterNot(isVerifyNeed)
     val ready = policy match
-      case NeedsPolicy.AllSucceeded => List(Workflow.succeeded(other), Workflow.verified(graph))
+      case NeedsPolicy.AllSucceeded => List(Workflow.succeeded(other), Workflow.verified)
       case NeedsPolicy.NoneFailed   =>
         List(
           "!cancelled()",
-          s"(${Workflow.verified(graph)} || (!($OnDefaultPush) && needs.$job.result != 'failure'))",
+          s"(${Workflow.verified} || (!($OnDefaultPush) && needs.$job.result != 'failure'))",
         ) ++
           noFailures(other)
     Expr.combine(Expr.render(cond), Some(ready.mkString(" && "))).toList.map(text => s"    if: ${quote(text)}")

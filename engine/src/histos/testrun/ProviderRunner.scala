@@ -39,6 +39,9 @@ object ProviderRunner:
   /** Suites were discovered, and none of them matched the pattern. */
   val NoneMatched: Int = 3
 
+  /** The framework finished without emitting an sbt `Status.Success` event. */
+  private[histos] val NonePassed: Int = 4
+
   /** The child receives a file of binary names instead of authority to enumerate its classpath. */
   def inventory(classes: Path): ZIO[Scope, IoFailure, Path] =
     for
@@ -131,27 +134,26 @@ object ProviderRunner:
        |    else {
        |      val runner = framework.runner(args, Array.empty[String], loader)
        |      val failed = new AtomicBoolean(false)
-       |      run(runner.tasks(discovered.toArray), failed)
+       |      val passed = new AtomicBoolean(false)
+       |      run(runner.tasks(discovered.toArray), handler(failed, passed))
        |      val summary = runner.done()
        |      if (summary != null && summary.nonEmpty) println(summary)
-       |      if (failed.get) 1 else 0
+       |      if (failed.get) 1 else if (passed.get) 0 else $NonePassed
        |    }
        |  }
        |
-       |  private def run(tasks: Array[Task], failed: AtomicBoolean): Unit = {
-       |    var index = 0
-       |    while (index < tasks.length) {
-       |      val more = tasks(index).execute(handler(failed), Array(console))
-       |      if (more != null && more.nonEmpty) run(more, failed)
-       |      index += 1
+       |  private def run(tasks: Array[Task], events: EventHandler): Unit =
+       |    tasks.foreach { task =>
+       |      val more = task.execute(events, Array(console))
+       |      if (more != null && more.nonEmpty) run(more, events)
        |    }
-       |  }
        |
-       |  private def handler(failed: AtomicBoolean): EventHandler = new EventHandler {
+       |  private def handler(failed: AtomicBoolean, passed: AtomicBoolean): EventHandler = new EventHandler {
        |    def handle(event: Event): Unit =
        |      event.status match {
        |        case Status.Failure | Status.Error | Status.Canceled => failed.set(true)
-       |        case _                                              => ()
+       |        case Status.Success                                  => passed.set(true)
+       |        case _                                               => ()
        |      }
        |  }
        |
