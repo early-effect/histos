@@ -71,7 +71,7 @@ object JvmBuildSpec extends HistosSpec:
       }
     )
     val shared = zinc.provideShared(Compilers.owned, compilerInput)
-    shared @@ suiteWall(label) @@ TestAspect.tag("integration") @@ TestAspect.withLiveSystem
+    shared @@ suiteWall(label) @@ TestAspect.tag("integration") @@ TestAspect.withLiveClock @@ TestAspect.withLiveSystem
 
   private type RuntimeEnv = Resolve & ResolutionService & ContentStore & RemoteCache & CompileMemo & CompilerStarts &
     Compilers & Scope
