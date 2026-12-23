@@ -16,6 +16,7 @@ import zio.test.*
 object NativeClientSmokeSpec extends HistosSpec:
   private enum Failure:
     case CheckoutMissing
+    case JavaHomeMissing
     case ArtifactMissing(path: Path)
     case Child(path: Path, detail: String)
     case DaemonNotReady(log: String)
@@ -40,12 +41,14 @@ object NativeClientSmokeSpec extends HistosSpec:
           work      <- scratch
           _         <- Workspace.writeString(work.resolve("histos.scala"), build)
           _         <- Workspace.writeString(work.resolve(LauncherPin.file), pin)
+          java      <- zio.System.property("java.home").orElseFail(Failure.JavaHomeMissing)
+          home      <- ZIO.fromOption(java).orElseFail(Failure.JavaHomeMissing)
           log = work.resolve("server.log")
           daemon <- launch(
             work,
             log,
             List(
-              "java",
+              Path.of(home, "bin", "java").toString,
               Toolchain.NativeAccess,
               Toolchain.LazyVals,
               Toolchain.CompilerStack,
