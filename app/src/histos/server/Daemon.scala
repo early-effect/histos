@@ -12,7 +12,7 @@ import histos.cache.CacheCleanMode
 import histos.schedule.{CacheNamespace, Parallelism}
 import histos.task.RunId
 import histos.testrun.{SuitePattern, TestMode}
-import histos.process.{LiveInput, RelayCommand, RunRelay, StdinFeed, Terminal}
+import histos.process.{LiveInput, ProcessGroups, RelayCommand, RunRelay, StdinFeed, Terminal}
 import histos.toolchain.Runtimes
 import histos.workflow.WorkflowAction
 import histos.{Platform, ProjectGraph, ProjectName, Resolution}
@@ -122,6 +122,7 @@ object Record:
           StandardCopyOption.REPLACE_EXISTING,
           StandardCopyOption.ATOMIC_MOVE,
         )
+        Files.writeString(ServerPid.file(repo), ProcessHandle.current().pid().toString)
         ()
       }
       .mapError(_ => ServerError.Io(ServerIo.Save(dest)))
@@ -132,6 +133,7 @@ object Record:
     ZIO.attemptBlocking {
       Files.deleteIfExists(path)
       Files.deleteIfExists(path.resolveSibling("server.json.tmp"))
+      Files.deleteIfExists(ServerPid.file(repo))
       ()
     }.ignore
 
@@ -416,15 +418,37 @@ object Daemon:
   )
 
   /** A cold start runs as this process does, because this process asked for it. The child must not inherit the caller's
-    * stdin.
+    * stdin. The jar is this process's toolchain, so a repo with no `./histos` still starts a server.
     */
   private[histos] def launch(repo: Path): ProcessBuilder =
-    val log = repo.resolve(".histos").resolve("server.log")
-    new ProcessBuilder("./histos", "server")
+    val log     = repo.resolve(".histos").resolve("server.log")
+    val java    = ProcessHandle.current().info().command().orElse("java")
+    val command = toolchainJar match
+      case Some(jar) =>
+        java :: histos.jdk.Toolchain.NativeAccess :: histos.jdk.Toolchain.LazyVals :: histos.jdk.Toolchain.CompilerStack :: "-jar" :: jar.toAbsolutePath.normalize.toString :: "server" :: Nil
+      case None => "./histos" :: "server" :: Nil
+    new ProcessBuilder(command*)
       .directory(repo.toFile)
       .redirectInput(ProcessBuilder.Redirect.from(Path.of("/dev/null").toFile))
       .redirectErrorStream(true)
       .redirectOutput(ProcessBuilder.Redirect.appendTo(log.toFile))
+
+  private def toolchainJar: Option[Path] =
+    envJar.orElse(codeSourceJar)
+
+  private def envJar: Option[Path] =
+    Option(System.getenv("HISTOS_JAR")).filter(_.nonEmpty).map(Path.of(_)).filter(Files.isRegularFile(_))
+
+  private def codeSourceJar: Option[Path] =
+    Option(classOf[Daemon.type].getProtectionDomain)
+      .flatMap(domain => Option(domain.getCodeSource))
+      .flatMap(source => Option(source.getLocation))
+      .flatMap: url =>
+        scala.util
+          .Try(Path.of(url.toURI))
+          .toOption
+          .filter: path =>
+            Files.isRegularFile(path) && path.getFileName.toString.endsWith(".jar")
 
   /** A reboot's successor runs as `onto` names, whatever this server was started as. */
   private[histos] def successor(repo: Path, onto: Successor): ProcessBuilder =
@@ -478,6 +502,7 @@ object Daemon:
           life = Lifecycle(armed, stopping, relaunch)
           fingerprint <- Fingerprint.read(repo, graph.resolution)
           _           <- Record.write(repo, version, fingerprint, socket, None)
+          _           <- reapChildren
           held        <- Scope.make
           _           <- held.addFinalizer(plugins.retire)
           uses        <- Ref.make[Uses](Uses.Live(0))
@@ -494,9 +519,9 @@ object Daemon:
             .mapError(ServerError.Resolve(_))
           formatters <- histos.format.Formatters.make
           warm = Warm(live, graphs, reloading, spliced, report, None, formatters)
-          permit <- Semaphore.make(1)
-          runs   <- Ref.make(Map.empty[RunId, Fiber[ServerError, Unit]])
-          _      <- listening
+          gate <- SessionGate.make
+          runs <- Ref.make(Map.empty[RunId, Fiber[ServerError, Unit]])
+          _    <- listening
             .succeed(
               Record.Written(
                 version,
@@ -506,22 +531,25 @@ object Daemon:
               )
             )
             .unit
-          _ <- histos.zinc.CompileMemo.provide(
-            histos.zinc.Compilers.provide(Parallelism.of(graph.parallelism).cpu)(
-              accept(
-                channel,
-                repo,
-                jdk,
-                version,
-                apiJar,
-                socket,
-                life,
-                warm,
-                permit,
-                runs,
-                machine,
-                build,
-              ).provideSomeLayer(ZLayer.succeed(report))
+          width = Parallelism.of(graph.parallelism)
+          _ <- histos.testrun.TestWorkers.provide(width.width)(
+            histos.zinc.CompileMemo.provide(
+              histos.zinc.Compilers.provide(width.width)(
+                accept(
+                  channel,
+                  repo,
+                  jdk,
+                  version,
+                  apiJar,
+                  socket,
+                  life,
+                  warm,
+                  gate,
+                  runs,
+                  machine,
+                  build,
+                ).provideSomeLayer(ZLayer.succeed(report) ++ ZLayer.succeed(plugins.pool))
+              )
             )
           )
         yield ()
@@ -600,7 +628,7 @@ object Daemon:
       bound: Path,
       life: Lifecycle,
       warm: Warm,
-      permit: Semaphore,
+      gate: SessionGate,
       runs: Ref[Map[RunId, Fiber[ServerError, Unit]]],
       machine: histos.jdk.Machine,
       build: Bsp.BuildFileNotes,
@@ -625,7 +653,7 @@ object Daemon:
               server,
               life,
               warm,
-              permit,
+              gate,
               runs,
               machine,
               build,
@@ -645,7 +673,7 @@ object Daemon:
       server: ServerSocketChannel,
       life: Lifecycle,
       warm: Warm,
-      permit: Semaphore,
+      gate: SessionGate,
       runs: Ref[Map[RunId, Fiber[ServerError, Unit]]],
       machine: histos.jdk.Machine,
       build: Bsp.BuildFileNotes,
@@ -706,7 +734,7 @@ object Daemon:
                                 jdk,
                                 machine,
                                 warm,
-                                permit,
+                                gate,
                                 build,
                                 input,
                                 sink,
@@ -769,7 +797,7 @@ object Daemon:
                                 case _ =>
                                   ZIO.succeed(machine)
                               chosen.flatMap { fresh =>
-                                occupy(permit, target)(execute(target, out, Right(None), fresh, ZIO.unit, relay))
+                                occupy(gate, target)(execute(target, out, Right(None), fresh, ZIO.unit, relay))
                               }
 
                           def watched(
@@ -885,7 +913,7 @@ object Daemon:
                                   target match
                                     case Call.Bsp => release(held) *> ran(compiled)
                                     case _        => ran(compiled).ensuring(release(held))
-                                lease(permit, target)(leased)
+                                lease(gate, target)(leased)
 
                           ZIO.scoped {
                             ZIO.addFinalizer(desk.discard) *>
@@ -1134,35 +1162,17 @@ object Daemon:
         ZIO.when(close)(generation.scope.close(Exit.unit)).unit
       }
 
-  /** Class-directory writers, and `fmt`, which rewrites the sources a compile reads. Queries, preview, cache, and
-    * `Call.Task` stay out.
-    */
-  private[server] def writesOutputs(call: Call): Boolean =
-    call match
-      case Call.Compile(_, _, _, _) | Call.Test(_, _, _, _) | Call.PublishCheck(_, _) | Call.PublishLocal(_, _) |
-          Call.Verify(_) | Call.Alias(_) | Call.PublishSnapshots(_) | Call.PublishRelease(_, _) |
-          Call.Run(_, _, _, _, _, _) | Call.Assembly(_) | Call.Clean(_, _) | Call.Format(_, _) | Call.CacheVerify(_) |
-          Call.CacheForget(ForgetTarget.Module(_)) =>
-        true
-      case Call.PublishPromote(_) | Call.PublishDrop(_) | Call.PublishWithdraw | Call.PublishAssets(_) | Call.Graph |
-          Call.Task(_, _) | Call.Cancel(_) | Call.Resolve(_) | Call.Workflow(_) | Call.Reload | Call.Reboot(_) |
-          Call.Stop | Call.Version | Call.CachePath | Call.CacheList | Call.CacheClean(_) | Call.CachePromote(_, _) |
-          Call.CacheForget(ForgetTarget.Namespace(_)) | Call.Watch(_, _) | Call.Bsp | Call.PreviewCompile(_, _, _) |
-          Call.PreviewTest(_, _, _, _) | Call.PreviewPublishLocal(_) | Call.PreviewPublishSnapshots(_) |
-          Call.PreviewClean(_, _) | Call.PreviewRun(_, _, _, _) | Call.Catalog(_) =>
-        false
-
-  private[server] def occupy[R, E](permit: Semaphore, call: Call)(
+  private[server] def occupy[R, E](gate: SessionGate, call: Call)(
       body: ZIO[R, E, Unit]
   ): ZIO[R, E, Unit] =
-    if writesOutputs(call) then permit.withPermit(body) else body
+    gate.hold(SessionClaim.of(call))(body)
 
   /** A program run holds the class-directory lock only until `body` signals its compile is done, so a restart can
     * compile while the program runs. A JavaScript or Native link that starts after the signal reads class directories a
     * restart may be rewriting, and only the program about to be replaced sees that. Every other call is [[occupy]]. The
     * lock is free once `body` ends, however it ends.
     */
-  private[server] def lease[R, E](permit: Semaphore, call: Call)(
+  private[server] def lease[R, E](gate: SessionGate, call: Call)(
       body: UIO[Unit] => ZIO[R, E, Unit]
   ): ZIO[R, E, Unit] =
     call match
@@ -1170,11 +1180,11 @@ object Daemon:
         for
           held     <- Promise.make[Nothing, Unit]
           compiled <- Promise.make[Nothing, Unit]
-          holder   <- permit.withPermit(held.succeed(()) *> compiled.await).fork
+          holder   <- gate.hold(SessionClaim.of(call))(held.succeed(()) *> compiled.await).fork
           _        <- held.await
           _        <- body(compiled.succeed(()).unit).ensuring(compiled.succeed(()) *> holder.join)
         yield ()
-      case _ => occupy(permit, call)(body(ZIO.unit))
+      case _ => occupy(gate, call)(body(ZIO.unit))
 
   private def reboot(
       repo: Path,
@@ -1210,8 +1220,28 @@ object Daemon:
       _ <- life.armed.set(false)
       _ <- remove(repo, bound)
       _ <- life.stopping.succeed(())
+      _ <- destroyChildren
       _ <- ZIO.attemptBlocking(server.close()).ignore
     yield ()
+
+  /** Compile and test children sit in their own process groups. Termination signals each group, then whatever is still
+    * attached, so a member reparented under its leader is not left behind.
+    */
+  private val reapArmed = java.util.concurrent.atomic.AtomicBoolean(false)
+
+  private val reapChildren: UIO[Unit] =
+    ZIO.succeed {
+      if reapArmed.compareAndSet(false, true) then
+        java.lang.Runtime.getRuntime.addShutdownHook(
+          new Thread(() => destroyChildrenNow())
+        )
+    }
+
+  private def destroyChildren: UIO[Unit] =
+    ZIO.succeed(destroyChildrenNow())
+
+  private def destroyChildrenNow(): Unit =
+    ProcessGroups.reap()
 
   private def bsp(
       repo: Path,
@@ -1221,7 +1251,7 @@ object Daemon:
       jdk: JdkRuntime,
       machine: histos.jdk.Machine,
       warm: Warm,
-      permit: Semaphore,
+      gate: SessionGate,
       build: Bsp.BuildFileNotes,
       input: InputStream,
       sink: FrameQueue,
@@ -1248,7 +1278,7 @@ object Daemon:
                 generation.buildFileClasspath,
                 box.offer,
                 build,
-                effect => permit.withPermit(effect),
+                effect => gate.hold(SessionClaim.bspCompile)(effect),
                 Some(warm.graphs),
                 Some(generation.plugins),
               )
@@ -1490,5 +1520,6 @@ object Daemon:
 
   private def remove(repo: Path, socket: Path): UIO[Unit] =
     ZIO.attemptBlocking(Files.deleteIfExists(Record.file(repo))).ignore *>
+      ZIO.attemptBlocking(Files.deleteIfExists(ServerPid.file(repo))).ignore *>
       ZIO.attemptBlocking(Files.deleteIfExists(socket)).ignore
 end Daemon

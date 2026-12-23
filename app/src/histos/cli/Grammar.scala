@@ -43,7 +43,7 @@ object Grammar:
     case Update(form: PinForm, stable: Boolean)
     case Verify(job: Option[String])
     case Cancel(id: String)
-    case New(name: String, bare: Boolean, yes: Boolean, branch: Option[String])
+    case New(name: String, bare: Boolean, yes: Boolean, branch: Option[String], plugin: Boolean)
     case Init(bare: Boolean, yes: Boolean, from: Option[String], branch: Option[String])
     case Run(name: String, platform: Option[String])
     case Test(tokens: List[String])
@@ -56,6 +56,7 @@ object Grammar:
     case PublishLocal(tokens: List[String], base: Option[String])
     case PublishWithdraw
     case PublishSnapshots(projects: List[String])
+    case PublishGithub(projects: List[String])
     case PublishRelease(automatic: Boolean, tokens: List[String])
     case PublishPromote(id: String)
     case PublishDrop(id: String)
@@ -67,6 +68,7 @@ object Grammar:
     case Resolve(action: ResolveAction)
     case Workflow(action: WorkflowAction)
     case Fmt(check: Boolean, files: Boolean, args: List[String])
+    case Scalafix(check: Boolean)
     case PreviewCompile(projects: List[String])
     case PreviewTest(tokens: List[String])
     case PreviewPublishLocal(tokens: List[String])
@@ -153,6 +155,8 @@ object Grammar:
     CliCommand("snapshots", Options.text("base").optional, Args.text("project").*).map { case (_, names) =>
       Wire.PublishSnapshots(names.toList)
     }
+  private val publishGithub =
+    CliCommand("github", Args.text("token").*).map(tokens => Wire.PublishGithub(tokens.toList))
   private val publishRelease =
     CliCommand("release", Options.boolean("automatic") ++ Options.text("base").optional, Args.text("token").*).map {
       case ((automatic, _), names) =>
@@ -168,8 +172,8 @@ object Grammar:
     CliCommand("assets", Args.text("token").*).map(tokens => Wire.PublishAssets(tokens.toList))
   private val publish =
     CliCommand("publish").subcommands(
-      publishCheck | publishLocal | publishWithdraw | publishSnapshots | publishRelease | publishAssets | publishPromote |
-        publishDrop
+      publishCheck | publishLocal | publishWithdraw | publishSnapshots | publishGithub | publishRelease | publishAssets |
+        publishPromote | publishDrop
     )
   private val mcp    = CliCommand("mcp").map(_ => Wire.Mcp)
   private val bsp    = CliCommand("bsp").map(_ => Wire.Bsp)
@@ -214,6 +218,8 @@ object Grammar:
     CliCommand("fmt", Options.boolean("check") ++ Options.boolean("file"), Args.text("target").*).map {
       case ((check, files), args) => Wire.Fmt(check, files, args.toList)
     }
+  private val scalafix =
+    CliCommand("scalafix", Options.boolean("check")).map(check => Wire.Scalafix(check))
   private val previewCompile =
     CliCommand("compile", Args.text("project").*).map(names => Wire.PreviewCompile(names.toList))
   private val previewTest =
@@ -264,9 +270,11 @@ object Grammar:
     CliCommand("help", Args.text("topic").*).map(words => Wire.Help(words.toList))
   private val freshFlags =
     Options.boolean("bare") ++ Options.boolean("yes") ++ Options.text("branch").optional
+  private val newFlags =
+    freshFlags ++ Options.boolean("plugin")
   private val fresh =
-    CliCommand("new", freshFlags, Args.text("name")).map { case ((bare, yes, branch), name) =>
-      Wire.New(name, bare, yes, branch)
+    CliCommand("new", newFlags, Args.text("name")).map { case ((bare, yes, branch, plugin), name) =>
+      Wire.New(name, bare, yes, branch, plugin)
     }
   private val init =
     CliCommand("init", freshFlags ++ Options.text("from").optional).map { case (bare, yes, branch, from) =>
@@ -288,7 +296,7 @@ object Grammar:
     previewCompile | previewTest | previewPublish | previewClean | previewRun
   )
   private val commands =
-    version | launcherUpdate | graph | run | test | coverage | affected | compile | fresh | init | cleanBuild | assembly | publish | mcp | bsp | server | portal | cache | resolve | workflow | projectVerify | fmt | reload | reboot | stop | cancel | observe | doctor | deps | setup | bump | preview | toolchainClient | helpCmd
+    version | launcherUpdate | graph | run | test | coverage | affected | compile | fresh | init | cleanBuild | assembly | publish | mcp | bsp | server | portal | cache | resolve | workflow | projectVerify | fmt | scalafix | reload | reboot | stop | cancel | observe | doctor | deps | setup | bump | preview | toolchainClient | helpCmd
   private val root = CliCommand("histos").subcommands(commands)
 
   /** The root commands. Each one's word is in `CommandName.reserved`, so no plugin command can take it. */
@@ -357,7 +365,9 @@ object Grammar:
       case "--explain" :: _ =>
         ZIO.fail(CliParseError.Pattern("--explain takes one check id"))
       case "completion" :: rest =>
-        ZIO.fromEither(CompletionRequest.parse(rest)).map(request => InvocationLine(Command.Completion(request), None))
+        ZIO
+          .fromEither(CompletionRequest.parse(rest).left.map(CliParseError.Pattern(_)))
+          .map(request => InvocationLine(Command.Completion(request), None))
       case "complete" :: rest =>
         ZIO.fromEither(completeQuery(rest)).map(query => InvocationLine(Command.Complete(query), None))
       case _ =>
@@ -512,6 +522,7 @@ object Grammar:
           )
           .map(Command.Verify(_))
       case Wire.Fmt(check, files, args) => ZIO.fromEither(fmtOf(check, files, args))
+      case Wire.Scalafix(check)         => ZIO.succeed(Command.Scalafix(check))
       case Wire.Test(tokens)            =>
         tested(
           "test",
@@ -528,8 +539,8 @@ object Grammar:
               Command.Coverage(names, floors, histos.coverage.Excludes(Nil, Nil))
       case Wire.Affected(base) =>
         ZIO.succeed(Command.Affected(base))
-      case Wire.New(name, bare, yes, branch) =>
-        ZIO.succeed(Command.New(name, ScaffoldChoice.from(bare, yes), branch))
+      case Wire.New(name, bare, yes, branch, plugin) =>
+        ZIO.succeed(Command.New(name, ScaffoldChoice.from(bare, yes), branch, plugin))
       case Wire.Init(bare, yes, from, branch) =>
         val choice = ScaffoldChoice.from(bare, yes)
         from match
@@ -566,6 +577,8 @@ object Grammar:
         ZIO.succeed(Command.PublishWithdraw)
       case Wire.PublishSnapshots(tokens) =>
         ZIO.succeed(Command.PublishSnapshots(tokens))
+      case Wire.PublishGithub(tokens) =>
+        ZIO.succeed(Command.PublishGithub(tokens))
       case Wire.PublishRelease(automatic, tokens) =>
         ZIO.succeed(Command.PublishRelease(automatic, tokens))
       case Wire.PublishPromote(id) =>

@@ -5,6 +5,10 @@ inputs:
     description: Histos version. Empty installs histos.version from build.properties.
     required: false
     default: ""
+  client:
+    description: Fetch or link the native client. false keeps java -jar.
+    required: false
+    default: "true"
 runs:
   using: composite
   steps:
@@ -29,9 +33,14 @@ runs:
       shell: bash
       env:
         HISTOS_ASKED: ${{ inputs.version }}
+        HISTOS_CLIENT_ASKED: ${{ inputs.client }}
       run: |
         shim="${GITHUB_ACTION_PATH}/../../../install/histos"
         version=$HISTOS_ASKED
+        client_flag=--client
+        case $HISTOS_CLIENT_ASKED in
+          false|0|no|off) client_flag=--no-client ;;
+        esac
         if [ -z "$version" ] && [ -f build.properties ]; then
           version=$(awk '
             /^[ \t]*#/ || /^[ \t]*$/ { next }
@@ -51,7 +60,7 @@ runs:
           }
         fi
         if [ -n "$version" ]; then
-          "$shim" toolchain install "$version"
+          "$shim" toolchain install $client_flag "$version"
           printf '%s\n' "$version" > "$HOME/.histos/default"
         else
           "$shim"

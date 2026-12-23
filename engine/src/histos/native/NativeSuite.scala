@@ -3,7 +3,7 @@ package histos.native
 import histos.jdk.JdkRuntime
 import histos.pack.MainClass
 import histos.process.{ChildClasspath, ChildRequest}
-import histos.testrun.{SuiteMatch, SuitePattern, TestFilter}
+import histos.testrun.{ProviderRunner, SuiteMatch, SuitePattern, TestFilter}
 import histos.workspace.Workspace
 import histos.zinc.{
   CompileError,
@@ -166,10 +166,11 @@ object NativeSuite:
       |        else
       |          val runner = found.runner(runnerArgs, Array.empty[String], getClass.getClassLoader)
       |          val failed = new AtomicBoolean(false)
-      |          walk(runner.tasks(tasks.toArray), failed)
+      |          val passed = new AtomicBoolean(false)
+      |          walk(runner.tasks(tasks.toArray), handler(failed, passed))
       |          val summary = runner.done()
       |          if summary != null && summary.nonEmpty then println(summary)
-      |          if failed.get then 1 else 0
+      |          if failed.get then 1 else if passed.get then 0 else __NONE_PASSED__
       |      case _ =>
       |        System.err.println("the framework was not linked")
       |        2
@@ -220,18 +221,17 @@ object NativeSuite:
       |          Some(new Shape(name, flag == "1", listed))
       |        case _ => None
       |
-      |  private def walk(tasks: Array[Task], failed: AtomicBoolean): Unit =
-      |    var index = 0
-      |    while index < tasks.length do
-      |      val more = tasks(index).execute(handler(failed), Array(console))
-      |      if more != null && more.nonEmpty then walk(more, failed)
-      |      index += 1
+      |  private def walk(tasks: Array[Task], events: EventHandler): Unit =
+      |    tasks.foreach: task =>
+      |      val more = task.execute(events, Array(console))
+      |      if more != null && more.nonEmpty then walk(more, events)
       |
-      |  private def handler(failed: AtomicBoolean): EventHandler = new EventHandler:
+      |  private def handler(failed: AtomicBoolean, passed: AtomicBoolean): EventHandler = new EventHandler:
       |    def handle(event: Event): Unit =
       |      event.status match
       |        case Status.Failure | Status.Error | Status.Canceled => failed.set(true)
-      |        case _                                              => ()
+      |        case Status.Success                                  => passed.set(true)
+      |        case _                                               => ()
       |
       |  private val console: Logger = new Logger:
       |    def ansiCodesSupported(): Boolean = false
@@ -246,6 +246,7 @@ object NativeSuite:
       .replace("__SUITES__", SuiteMatch.embed(patterns))
       .replace("__ARG_COUNT__", TestFilter.ArgCount)
       .replace("__ARG_PREFIX__", TestFilter.ArgPrefix)
+      .replace("__NONE_PASSED__", ProviderRunner.NonePassed.toString)
 
   private def write(path: Path, text: String): IO[NativeSuiteError, Unit] =
     Workspace

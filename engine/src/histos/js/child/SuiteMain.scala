@@ -1,6 +1,6 @@
 package histos.js.child
 
-import histos.testrun.{SuiteMatch, SuitePattern, TestFilter}
+import histos.testrun.{ProviderRunner, SuiteMatch, SuitePattern, TestFilter}
 
 import java.nio.file.{Files, Path}
 import java.util.concurrent.atomic.AtomicBoolean
@@ -71,10 +71,11 @@ object SuiteMain:
         else
           val runner = found.runner(runnerArgs, Array.empty[String], getClass.getClassLoader)
           val failed = new AtomicBoolean(false)
-          walk(runner.tasks(tasks.toArray), failed)
+          val passed = new AtomicBoolean(false)
+          walk(runner.tasks(tasks.toArray), handler(failed, passed))
           val summary = runner.done()
           if summary != null && summary.nonEmpty then println(summary)
-          if failed.get then 1 else 0
+          if failed.get then 1 else if passed.get then 0 else ProviderRunner.NonePassed
       case _ =>
         System.err.println("the framework was not linked")
         2
@@ -139,15 +140,16 @@ object SuiteMain:
         Shape(tree.className.nameString, tree.kind == ClassKind.ModuleClass, parents)
       .toArray
 
-  private def walk(tasks: Array[Task], failed: AtomicBoolean): Unit =
+  private def walk(tasks: Array[Task], events: EventHandler): Unit =
     tasks.foreach: task =>
-      val more = task.execute(handler(failed), Array(console))
-      if more != null && more.nonEmpty then walk(more, failed)
+      val more = task.execute(events, Array(console))
+      if more != null && more.nonEmpty then walk(more, events)
 
-  private def handler(failed: AtomicBoolean): EventHandler = new EventHandler:
+  private def handler(failed: AtomicBoolean, passed: AtomicBoolean): EventHandler = new EventHandler:
     def handle(event: Event): Unit =
       event.status match
         case Status.Failure | Status.Error | Status.Canceled => failed.set(true)
+        case Status.Success                                  => passed.set(true)
         case _                                               => ()
 
   private val console: Logger = new Logger:

@@ -19,9 +19,63 @@ must match.
 `histos.scala` turns a capability on by its Scala type. You provide a `ZLayer` for that
 service. If the build never registers the service, the plugin's commands are not there,
 even if the jar was downloaded.
+
+One registration turns a plugin on: `.plugin[P](layer)` provides the service and
+contributes its tasks. `.add` stays for a capability that is not a plugin. `.tasks`
+stays for a plugin whose service was already provided. A build with only `histos.scala`
+activates those services the same way a catalog build does. Coordinates still live in
+`histos.plugins.scala` when the plugin is a published jar.
+
+`histos new --plugin <name>` writes that layout: a plugin module, a catalog that names
+it, and an app module. `plugin-testkit` runs a declared task, writes a staged emit
+destination, and reports a hermetic cache hit on the second call with the same inputs.
 """,
     cite[histos.plugin.HistosPlugins](_.sources),
     cite[histos.plugin.BuildServices].signature,
+    section("An in-repo plugin")(
+      md"""
+The plugin module is an ordinary module marked `.pluginLibrary`. The catalog names that
+module. `histos.scala` depends on the compiled plugin classes and registers
+`.plugin[EchoPlugin](ZLayer.succeed(EchoPlugin()))`. A plugin source change recompiles
+the plugin and then `histos.scala`. Application cells stay hits unless that plugin
+emitted sources those cells compile.
+"""
+    ),
+    section("A published plugin")(
+      md"""
+A published plugin is a coordinate in `histos.plugins.scala`. The consuming build still
+turns it on by type in `histos.scala`. Putting the jar on the classpath does not
+register it. Rebuildable is the default publication: a later host can recompile the
+plugin. `PluginPublication.BinaryOnly` refuses that rebuild.
+"""
+    ),
+    section("The 1.0 registration")(
+      md"""
+Registration is option B from the 1.0 plan: one call for a `HistosPlugin`. Auto-activating
+every catalog coordinate is rejected. A classpath must not turn a capability on.
+
+Extension points are typed graph fields and services, not sbt settings: compiler plugins,
+scalac flags, SemanticDB, source emit, scalafix, publish targets, and image products.
+
+The plugin SPI is the contract a published author compiles against:
+
+- `HistosPlugin`, `Contribution`, `DeclaredTask`, `CommandSpec`, `RunRequest`
+- `Seal`, `Need`, `TaskDep`, `DeclaredInput`, `DeclaredOutput`
+- `BuildServices`, `PluginId`, `TaskName`, `PluginOutput`
+- `Publishing`, `LocalPublish`, `SonaPublish`, `GithubPublish`
+
+The build DSL a consumer compiles against is:
+
+- `module`, `Ship`, `Projects`, `HistosBuild`, `ProjectGraph`
+- `ScalacFlag`, `Resolver`, `MavenCredentials`, `SemanticDbMode`, `Scalafix`
+
+The build DSL is source-compatible across a pin bump.
+Rebuildable and BinaryOnly stay the 0.x and early 1.0 escape hatch. Whole-jar
+`ApiDigest` remains until the SPI artifact split lands. That split is the post-1.0
+binary promise. `SpiSurfaceSpec` and `DslSurfaceSpec` fail to compile if one of
+those types is removed.
+"""
+    ),
     section("What you publish for the next machine")(
       md"""
 A plugin library is published so a later Histos can load it. The default publication is
@@ -31,6 +85,17 @@ metadata and skips that recipe. Use binary-only when you are shipping a closed b
 you do not want a later host to rebuild it.
 """,
       cite[histos.PluginPublication].signature,
+    ),
+    section("An in-repo generator")(
+      md"""
+The emit-lab fixture is the source-generation shape ascent's domgen needs: an in-repo
+plugin module declares `TaskDep.Emit`, writes a staged source, and the consuming module
+compiles that output. The generator is a plugin task, not a settings key.
+
+The luminary-lab fixture is the Luminary shape: BuildInfo is an emit plugin, image work
+is a plugin on `Need.Docker`, deploy is a plugin command, and `histos publish github`
+uses the `github` publishing layer.
+"""
     ),
     section("A task can write sources")(
       md"""

@@ -248,12 +248,13 @@ enum Call derives JsonCodec:
       mode: TestMode,
       filter: TestFilter,
   )
-  case PublishCheck(tokens: List[PublishToken], scope: histos.publish.ProofScope)
-  case PublishLocal(tokens: List[PublishToken], scope: histos.publish.ProofScope)
+  case PublishCheck(tokens: List[PublishToken], ask: ProofAsk)
+  case PublishLocal(tokens: List[PublishToken], ask: ProofAsk)
 
   /** Remove the local ivy revisions and toolchain directory for HEAD. The pin stays. */
   case PublishWithdraw
   case PublishSnapshots(tokens: List[String])
+  case PublishGithub(tokens: List[String])
   case PublishRelease(tokens: List[String], automatic: Boolean)
   case PublishPromote(id: DeploymentId)
   case PublishDrop(id: DeploymentId)
@@ -319,6 +320,17 @@ enum Call derives JsonCodec:
 
   /** A build-declared alias. The steps run in this JVM, in order. */
   case Alias(name: CommandName)
+
+  /** Argv the client did not parse. The daemon loads the graph, then an alias or a plugin command. */
+  case Contributed(tokens: List[String])
+  case Coverage(ask: CoverageAsk)
+  case Affected(base: Option[String])
+  case Scalafix(check: Boolean)
+  case Doctor(ask: DoctorAsk)
+  case Deps(ask: DepsAsk)
+  case Setup(ask: SetupAsk)
+  case Bump(ask: BumpAsk)
+  case Observe
 
   /** A nested watch is quiet. Only the program under one watch reads stdin. */
   def attendance: Attendance =

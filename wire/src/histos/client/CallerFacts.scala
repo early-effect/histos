@@ -59,8 +59,13 @@ object CallerFacts:
   def bsp(call: Call): UIO[InvocationEnvelope] =
     observed(bsp, call, prompts = false, None)
 
-  def native(call: Call, env: Map[String, String], prompts: Boolean): UIO[InvocationEnvelope] =
-    envelope(native, call, execution(env), interaction(prompts), None)
+  def native(
+      call: Call,
+      env: Map[String, String],
+      prompts: Boolean,
+      lock: Option[LockMode] = None,
+  ): UIO[InvocationEnvelope] =
+    envelope(native, call, execution(env), interaction(prompts), lock)
 
   private def observed(
       client: ClientId,

@@ -15,6 +15,9 @@ enum SessionFeed:
   case Compile(feed: CompileFeed)
   case Test(feed: TestFeed)
 
+enum TestEvidence:
+  case SuiteExit, PassingZioTest
+
 /** Platform selection filters requested tests, never their compilation dependencies. */
 final case class TestRun(
     repo: Path,
@@ -30,5 +33,6 @@ final case class TestRun(
     platforms: PlatformSelection = PlatformSelection.All,
     requested: Option[TestSelection] = None,
     cellPolicy: TestCellPolicy = TestCellPolicy.Declared,
+    evidence: TestEvidence = TestEvidence.SuiteExit,
 ):
   def selection: TestSelection = requested.getOrElse(TestSelection.named(names, platforms))

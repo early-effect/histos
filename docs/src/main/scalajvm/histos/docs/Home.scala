@@ -23,10 +23,9 @@ change is a failure, even when the command came back quickly.
       md"""
 You can ask Histos from three places, and they share one answer.
 
-From a terminal, you type `histos`. That command runs on the JVM. When you have linked
-`histos-client`, the commands that do the heavy work (`compile`, `test`, `run`, `clean`,
-`fmt`, and `complete`) go through that native binary instead, and it talks to the same JVM
-server.
+From a terminal, you type `histos`. On Linux x86_64, Linux aarch64, and macOS aarch64
+the install fetches `histos-client`, and that native binary is the command path. It
+talks to one JVM server. `histos stop` retires that server. `histos clean` does not.
 
 From an editor, Metals imports the build. Metals speaks BSP, the build server protocol.
 Histos answers as `histos bsp`.
@@ -93,7 +92,7 @@ export PATH="$$HOME/.histos/bin:$$PATH"
 ```
 
 The Install page walks through what that script does, how a project pins a version, and
-when the optional native client is worth linking.
+when a machine still links the native client from the kit.
 """
     ),
   )

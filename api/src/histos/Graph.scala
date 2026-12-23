@@ -78,6 +78,8 @@ final case class Module(
     jsOptimize: Option[JsOptimize] = None,
     jvmOptions: JvmOptions = JvmOptions.empty,
     description: Option[PomText] = None,
+    compilerPlugins: List[Dep] = Nil,
+    semanticdb: SemanticDbMode = SemanticDbMode.On,
 ) extends Project:
   /** `<directory>/src`, or `<name>/src` when the module does not name a directory.
     */
@@ -176,6 +178,7 @@ final case class ProjectGraph private (
     taskProjection: Option[TaskProjection] = None,
     aliases: List[BuildAlias] = Nil,
     verifyClean: VerifyClean = VerifyClean.Off,
+    scalafix: Scalafix = Scalafix.Off,
 ):
   private[histos] def verifyJobs: List[VerifyTask] = verify.collect { case job: VerifyTask => job }
 
@@ -269,6 +272,7 @@ object ProjectGraph:
       taskProjection: Option[TaskProjection] = None,
       aliases: List[BuildAlias] = Nil,
       verifyClean: VerifyClean = VerifyClean.Off,
+      scalafix: Scalafix = Scalafix.Off,
   ): ProjectGraph =
     new ProjectGraph(
       projects,
@@ -300,13 +304,15 @@ object ProjectGraph:
       taskProjection,
       aliases,
       verifyClean,
+      scalafix,
     )
 end ProjectGraph
 
 trait HistosBuild:
   def graph: Either[BuildError, ProjectGraph]
-  def local: ZLayer[LocalPublish, Nothing, Publishing] = Local.layer
-  def sona: ZLayer[SonaPublish, Nothing, Publishing]   = Sona.layer(ReleaseMode.Automatic)
+  def local: ZLayer[LocalPublish, Nothing, Publishing]   = Local.layer
+  def sona: ZLayer[SonaPublish, Nothing, Publishing]     = Sona.layer(ReleaseMode.Automatic)
+  def github: ZLayer[GithubPublish, Nothing, Publishing] = Github.layer
 
   /** The engine supplies [[PairProof]]. An override that needs nothing ignores it. */
   def dist: ZLayer[PairProof, Nothing, PairProof] = ZLayer.service[PairProof]
@@ -386,7 +392,7 @@ object Projects:
     */
   def jobTimeout(value: JobTimeout): Organized = Organized.empty.jobTimeout(value)
 
-  /** Caps each resource class. Omission is one permit per core. A second call replaces the ceiling. `max` is at least 1.
+  /** Caps the shared pool. Omission is one permit per core. A second call replaces the ceiling. `max` is at least 1.
     */
   def parallelism(max: Int): Organized = Organized.empty.parallelism(max)
 
@@ -408,6 +414,12 @@ object Projects:
 
   /** `histos fmt` formats with the scalafmt configuration at `conf`, and CI checks it. */
   def scalafmt(conf: RepoPath): Organized = Organized.empty.scalafmt(conf)
+
+  /** `histos scalafix` runs the scalafix configuration at the repository root. Off unless a build asks. */
+  def scalafix: Organized = Organized.empty.scalafix
+
+  /** `histos scalafix` runs the scalafix configuration at `conf`. */
+  def scalafix(conf: RepoPath): Organized = Organized.empty.scalafix(conf)
 
   def apply(defs: ProjectDef*): Either[BuildError, ProjectGraph] =
     build(Organized.Settings(), Splits.aggregate, CatalogSpec.empty, defs.toList)
@@ -512,6 +524,7 @@ object Projects:
             settings.taskProjection,
             settings.aliases,
             settings.verifyClean,
+            settings.scalafix,
           )
         )
       _ <- GraphContracts.verify(builtGraph)
@@ -561,8 +574,8 @@ object Projects:
       .map(_ => ())
 
   private def token(resolver: Resolver): String = resolver match
-    case Resolver.Central    => "central"
-    case Resolver.Maven(url) => url.value
+    case Resolver.Central       => "central"
+    case Resolver.Maven(url, _) => url.value
 
   private def nameAll(defs: List[ProjectDef]): Either[BuildError, List[Named]] =
     defs.foldLeft[Either[BuildError, List[Named]]](Right(Nil)): (acc, d) =>
@@ -733,6 +746,8 @@ object Projects:
             m.jsOptimize,
             m.jvmOptions,
             m.described,
+            m.compilerPlugins,
+            m.semanticdbMode,
           )
 
   private def publicationOf(
@@ -1179,6 +1194,13 @@ final class Organized private (settings: Organized.Settings):
   def scalafmt(conf: RepoPath): Organized =
     Organized(settings.copy(formatting = Formatting.Scalafmt(ScalafmtConf.At(conf))))
 
+  /** `histos scalafix` runs the `.scalafix.conf` at the repository root. Off unless a build asks. */
+  def scalafix: Organized = Organized(settings.copy(scalafix = Scalafix.On(ScalafixConf.Root)))
+
+  /** `histos scalafix` runs the scalafix configuration at `conf`. */
+  def scalafix(conf: RepoPath): Organized =
+    Organized(settings.copy(scalafix = Scalafix.On(ScalafixConf.At(conf))))
+
   /** Written once. A second call replaces it. */
   def license(value: License): Organized =
     withFacts(settings.facts.copy(license = Some(value)))
@@ -1228,7 +1250,7 @@ final class Organized private (settings: Organized.Settings):
   def jobTimeout(value: JobTimeout): Organized =
     ci(settings.ci.copy(timeout = value))
 
-  /** Caps each resource class at `max`. A second call replaces the ceiling. `max` is at least 1. */
+  /** Caps the shared pool at `max`. A second call replaces the ceiling. `max` is at least 1. */
   def parallelism(max: Int): Organized =
     Organized(settings.copy(parallelism = Some(max)))
 
@@ -1317,6 +1339,7 @@ object Organized:
       taskProjection: Option[TaskProjection] = None,
       aliases: List[BuildAlias] = Nil,
       verifyClean: VerifyClean = VerifyClean.Off,
+      scalafix: Scalafix = Scalafix.Off,
   )
 
   private[histos] val empty: Organized = new Organized(Settings())

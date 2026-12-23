@@ -27,6 +27,7 @@ object Provision:
       branch: Option[String],
       askBranch: UIO[String],
       env: Map[String, String],
+      plugin: Boolean = false,
   )
 
   final case class Report(dir: Path, out: String)
@@ -41,7 +42,7 @@ object Provision:
   ): ZIO[Loader & Resolve & DoctorSurface.Needs, ProvisionError, Report] =
     prepare(request.kind).flatMap { ready =>
       Skeleton
-        .create(parent, name, version, request.kind, ready.shim)
+        .create(parent, name, version, request.kind, ready.shim, request.plugin)
         .mapError(ProvisionError.Files(_))
         .flatMap(dir => finish(dir, apiJar, machine, request, ready))
     }

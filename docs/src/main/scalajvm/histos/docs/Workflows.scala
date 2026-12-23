@@ -50,12 +50,15 @@ starts at `histos update`.
     section("Which Histos a job runs")(
       md"""
 A generated job installs the Histos named by `histos.version` in `build.properties`.
-The setup action reads that pin and runs `toolchain install` with no `--client` flag,
-so the job stays on `java -jar`. CI does not pack this checkout and hand that jar to
-the next job. There is no generated `publish` job, and Histos does not generate a
-`client` job.
+The setup action reads that pin and runs `toolchain install --client`, so the job
+uses `histos-client` when that binary is available. `--no-client` keeps `java -jar`.
+CI does not pack this checkout and hand that jar to the next job. There is no
+generated `publish` job. A folded `verify` job for a toolchain ship runs with the
+native client. BSP stays a JVM process. After `histos update`, reboot the daemon.
 
-The `verify` job runs a single `./histos verify` step. It restores the compile store
+The verify job runs `./histos verify` in the foreground. Setup starts the
+daemon. When the job ends, the runner signals that process and it exits. The job
+restores the compile store
 once and prepares tools selected by the checks. A build that sets
 `verifyClean(VerifyClean.Full)` forgets that restored store before it compiles.
 The command loads the build once and reports each check by name as it finishes.
@@ -63,8 +66,9 @@ With separate jobs, `compile` saves the compile store key.
 
 The default checks are `supply-chain` and `workflow`; a catalog with ships adds
 `versions` and `semver-check`, and `docCheck` adds `scaladoc`. `SupplyChain.checkName`
-sets the name reported for the supply-chain check. Use `verify` in required status
-checks and plugin job dependencies that previously named one of the merged jobs.
+sets the name reported for the supply-chain check. Use the verify job named by
+`Workflow.requiredJobs` in required status checks and plugin job dependencies that
+previously named one of the merged jobs.
 
 Configure the same checks for local runs and CI in `histos.scala`:
 
@@ -89,7 +93,7 @@ not upload artifacts that a runner could install.
       md"""
 On a push to the default branch, `merge-tree` looks for a merged pull request whose
 merge commit is the pushed SHA. It compares the Git tree of that commit with the PR
-head tree and looks for a successful `verify` check on the PR head SHA. GitHub attaches
+head tree and looks for a successful verify check on the PR head SHA. GitHub attaches
 the check to the PR head even when Actions checks out a synthetic merge commit. The
 PR job records its checked-out tree in the check, so the gate can confirm that it
 actually verified the tree being pushed.
@@ -98,8 +102,9 @@ Reuse is automatic. The gate has `contents: read`, `pull-requests: read`, and
 `checks: read`. A direct or forced push, a tree mismatch, a missing or unsuccessful
 check, or an API error falls back to verification. An admin merge follows the same
 rule: review does not change the tree, but a merge that incorporates unverified
-base-branch changes runs `verify`. Pull requests, manual dispatch, and tag pushes run
-verification as before. Keep `verify` as the required PR check.
+base-branch changes runs verification. Pull requests, manual dispatch, and tag pushes run
+verification as before. Keep the verify job named by `Workflow.requiredJobs` as the
+required PR check.
 
 Main-branch Pages, dependency snapshots, cache seeding when emitted, and default-push
 plugin jobs in `ci.yml` accept either successful verification or an explicit tree match
@@ -125,6 +130,20 @@ workflow, and versions run together. Semver, Scaladoc, and the suite are the ord
 commands after that, and they read the compile cache. The
 suite runs in full on pull requests. CI runs the format check and saves the compile
 store in `verify`; it emits `affected` only for a contributed job that needs it.
+
+Use `VerifyRun.RequiredTests(selection, TagName("unit"))` when a verification
+check must run a tag against JVM ZIO Test suites. It runs in full mode and fails
+unless at least one test passes the selection. An empty selection remains valid
+for the ordinary `histos test` command. With `Together`, required tag checks add
+coverage without replacing the stock test job.
+
+Use `TaskProjection.TogetherReplacingStockSuite` when the declared checks are
+intended to replace the stock suite, as in Histos's own build. It uses the same
+folding requirements as `Together`, but also accepts a final `RequiredTests`
+check. The build is responsible for covering every test it intends CI to run.
+`VerifyRun.PrepareToolchain(toolchain)` assembles the selected launcher and links
+its native client before a subsequent integration check can use the checkout's
+artifacts.
 
 For example, when the JVM module `app` depends on `core`:
 
@@ -181,10 +200,13 @@ default on a Histos site, when a plugin does not choose, is both.
     ),
     section("Histos's own CI")(
       md"""
-Histos declares the full suite last in an explicit `Together` projection. Its `ci.yml`
-runs `merge-tree`, `verify`, `docs`, `pages`, and `dependency-snapshot`. Require only
-`verify` in branch protection. When `verify` runs, it also checks formatting and seeds
-the compile cache. The full suite removes the need for affected-module detection.
+Histos uses `TogetherReplacingStockSuite` so one native `verify` job runs its
+required JVM unit and integration tags in full mode, with checkout toolchain
+preparation between them. The job also checks formatting and seeds the compile
+cache. Neither tag selection uses affected-module detection.
+
+Its `ci.yml` also declares `merge-tree`, `docs`, `pages`, and
+`dependency-snapshot`. Require only `verify` in branch protection.
 
 `docs` builds after verification, including on pull requests and when main reuses verification. On a push to the
 default branch, `pages` deploys the built site and `dependency-snapshot` submits the

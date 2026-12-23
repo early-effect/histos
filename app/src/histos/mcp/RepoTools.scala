@@ -11,15 +11,14 @@ import histos.{
   ScalaSelection,
   SelectionError,
 }
-import histos.cli.{Cli, Command, Completed, DepsAction, Grammar, LockChoice, ScaffoldChoice, SelectionText, Stdio}
-import histos.coverage.{CoverageError, CoverageLines, Excludes}
+import histos.cli.{Cli, Command, Completed, DepsAction, Grammar, Operation, ScaffoldChoice, SelectionText, Stdio}
+import histos.coverage.{CoverageError, Excludes}
 import histos.jdk.Machine
 import histos.scaffold.ImportSource
-import histos.supply.{CommandRunner, PolicyWrite, ZipxConfirm}
+import histos.supply.CommandRunner
 import histos.version.{BumpPart, ShipName}
 
 import java.nio.file.Path
-import java.util.concurrent.TimeUnit
 
 import zio.*
 import zio.json.JsonCodec
@@ -58,10 +57,17 @@ private[mcp] object RepoTools:
   ) derives Schema,
         JsonCodec
   final case class BumpArgs(part: String = "patch", ships: List[String] = Nil) derives Schema, JsonCodec
-  final case class NewArgs(name: String, bare: Boolean = false, branch: Option[String] = None) derives Schema, JsonCodec
+  final case class NewArgs(
+      name: String,
+      bare: Boolean = false,
+      branch: Option[String] = None,
+      plugin: Boolean = false,
+  ) derives Schema,
+        JsonCodec
   final case class InitArgs(bare: Boolean = false, from: Option[String] = None, branch: Option[String] = None)
       derives Schema,
         JsonCodec
+  final case class ScalafixArgs(check: Boolean = false) derives Schema, JsonCodec
   final case class SetupArgs(from: Option[String] = None, fix: Boolean = false, yes: Boolean = false)
       derives Schema,
         JsonCodec
@@ -89,16 +95,32 @@ private[mcp] object RepoTools:
       repo: Path,
       apiJar: Path,
       machine: Machine,
+      desk: histos.client.Session.Desk,
   ): Either[NonEmptyChunk[McpBuildError], Mcp[HistosMcp.Env]] =
     import HistosMcp.Names
-    def fresh(name: Option[String], bare: Boolean, source: Option[ImportSource], branch: Option[String]) =
+    def fresh(
+        name: Option[String],
+        bare: Boolean,
+        source: Option[ImportSource],
+        branch: Option[String],
+        plugin: Boolean = false,
+    ) =
       Cli
-        .fresh(repo, apiJar, name, ScaffoldChoice.from(bare, yes = true), source, branch, CommandRunner.captured)
+        .fresh(
+          repo,
+          apiJar,
+          name,
+          ScaffoldChoice.from(bare, yes = true),
+          source,
+          branch,
+          CommandRunner.captured,
+          plugin,
+        )
         .provideSomeLayer[HistosMcp.Env](ZLayer.succeed(machine) ++ ZLayer.succeed(Stdio.redirected))
         .map(Outcome.from)
     for
       affected <- base.tool[BaseArgs](Names.affected, "List affected modules relative to base, or use all.")(args =>
-        Cli.affected(repo, apiJar, Some(args.base)).map(Outcome.from)
+        spoken(repo, apiJar, machine, desk, histos.server.Call.Affected(Some(args.base)))
       )
       explained <- affected.tool[ExplainArgs](Names.explain, "Explain a doctor check by id.")(args =>
         ZIO.succeed(Outcome.from(Cli.explain(args.id)))
@@ -106,7 +128,7 @@ private[mcp] object RepoTools:
       covered <- explained.tool[CoverageArgs](
         Names.coverage,
         "Measure JVM test coverage. Select projects and Scala versions; floors are percentages. excludeClass and excludeFile are regex lists.",
-      )(args => coverage(repo, apiJar, machine, args))
+      )(args => coverage(repo, apiJar, machine, desk, args))
       bumped <- covered.tool[BumpArgs](
         Names.bump,
         "Move .next past the newest stable for the named ships; part is major, minor, or patch.",
@@ -118,12 +140,13 @@ private[mcp] object RepoTools:
               .foreach(args.ships)(raw => ZIO.fromEither(ShipName.from(raw)))
               .foldZIO(
                 error => ZIO.succeed(Outcome.invalid(error.message)),
-                ships => Cli.bump(repo, apiJar, part, ships).map(Outcome.from),
+                ships =>
+                  spoken(repo, apiJar, machine, desk, histos.server.Call.Bump(histos.server.BumpAsk(part, ships))),
               )
       created <- bumped.tool[NewArgs](
         Names.newProject,
-        "Create a project in a new directory. bare writes only the build and sources; branch defaults to main.",
-      )(args => fresh(Some(args.name), args.bare, None, args.branch))
+        "Create a project in a new directory. bare writes only the build and sources; branch defaults to main. plugin writes an in-repo plugin module and catalog.",
+      )(args => fresh(Some(args.name), args.bare, None, args.branch, args.plugin))
       initialized <- created.tool[InitArgs](
         Names.init,
         "Initialize the current repo. bare writes only the build and sources; from can be sbt or zipx.",
@@ -138,12 +161,15 @@ private[mcp] object RepoTools:
         Names.deps,
         "Check, Update, Audit (report), Pr (security, open), Alert, or Snapshot (submit) dependencies. Update with yes writes every offer; without yes it prints the report and writes nothing. The tool does not prompt.",
       )(args =>
-        Cli
-          .deps(repo, apiJar, args.action)(using histos.cli.Appearance.plain)
-          .provideSomeLayer[HistosMcp.Env](ZLayer.succeed(Stdio.redirected))
-          .map(Outcome.from)
+        Operation.plainCall(Command.Deps(args.action)) match
+          case Right(call) => spoken(repo, apiJar, machine, desk, call)
+          case Left(error) => ZIO.succeed(Outcome.invalid(error.message))
       )
-      setup <- deps.tool[SetupArgs](
+      fixed <- deps.tool[ScalafixArgs](
+        HistosMcp.Names.scalafix,
+        "Run the locked scalafix the build declares. check writes no source.",
+      )(args => spoken(repo, apiJar, machine, desk, histos.server.Call.Scalafix(args.check)))
+      setup <- fixed.tool[SetupArgs](
         Names.setupSupplyChain,
         "Preview or write the supply-chain policy; fix applies it, from is zipx or a relative directory, and yes confirms the import.",
       ): args =>
@@ -152,18 +178,32 @@ private[mcp] object RepoTools:
           .foldZIO(
             error => ZIO.succeed(Outcome.invalid(error.message)),
             source =>
-              Cli
-                .setup(
-                  repo,
-                  source,
-                  if args.fix then PolicyWrite.Write else PolicyWrite.Preview,
-                  if args.yes then ZipxConfirm.Delete else ZipxConfirm.Ask,
-                )
-                .map(Outcome.from),
+              spoken(
+                repo,
+                apiJar,
+                machine,
+                desk,
+                histos.server.Call.Setup(
+                  histos.server.SetupAsk(
+                    source.map:
+                      case histos.supply.SetupSource.Zipx           => "zipx"
+                      case histos.supply.SetupSource.Directory(raw) => raw
+                    ,
+                    args.fix,
+                    args.yes,
+                  )
+                ),
+              ),
           )
     yield setup
 
-  private def coverage(repo: Path, apiJar: Path, machine: Machine, args: CoverageArgs): URIO[HistosMcp.Env, Outcome] =
+  private def coverage(
+      repo: Path,
+      apiJar: Path,
+      machine: Machine,
+      desk: histos.client.Session.Desk,
+      args: CoverageArgs,
+  ): URIO[HistosMcp.Env, Outcome] =
     val parsed: IO[ProjectNameError | CoverageFloorError | CoverageError | SelectionError, Command.Coverage] = for
       projects <- ZIO.foreach(args.projects)(raw => ZIO.fromEither(ProjectName.from(raw)))
       floors   <- ZIO.fromEither(CoverageFloors.parse(args.floors.getOrElse(FloorArgs()).input))
@@ -180,26 +220,31 @@ private[mcp] object RepoTools:
           case found: CoverageError      => found.message
           case found: SelectionError     => SelectionText.message(found))),
       asked =>
-        for
-          at   <- Clock.currentTime(TimeUnit.MILLISECONDS)
-          out  <- Ref.make(Chunk.empty[String])
-          err  <- Ref.make(Chunk.empty[String])
-          done <- Cli.cover(
-            repo,
-            apiJar,
-            machine,
-            asked,
-            at,
-            CoverageLines(
-              line => out.update(_ :+ line),
-              line => err.update(_ :+ line),
-            ),
-          )(using LockChoice(None))
-          seen <- out.get.zip(err.get)
-        yield Outcome(
-          done.exit.code,
-          (seen._1 :+ done.out).filter(_.nonEmpty).mkString("\n"),
-          (seen._2 :+ done.err).filter(_.nonEmpty).mkString("\n"),
-        ),
+        Operation.plainCall(asked) match
+          case Right(call) => spoken(repo, apiJar, machine, desk, call)
+          case Left(error) => ZIO.succeed(Outcome.invalid(error.message)),
     )
+
+  private def spoken(
+      repo: Path,
+      apiJar: Path,
+      machine: Machine,
+      desk: histos.client.Session.Desk,
+      call: histos.server.Call,
+  ): URIO[HistosMcp.Env, Outcome] =
+    histos.client.Session
+      .perform(repo, apiJar, machine, desk, call)
+      .fold(
+        error => Outcome(1, "", error.message),
+        {
+          case histos.report.CallResult.Reported(report) =>
+            Outcome(
+              if report.err.isEmpty then 0 else 1,
+              report.out.mkString("\n"),
+              report.err.mkString("\n"),
+            )
+          case histos.report.CallResult.Fault(fault) =>
+            Outcome(1, "", fault.message)
+        },
+      )
 end RepoTools

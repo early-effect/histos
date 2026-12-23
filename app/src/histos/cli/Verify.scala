@@ -12,6 +12,7 @@ import histos.{
   TaskHandoff,
   VerifyClean,
   TaskTransfer,
+  TestSelection,
   VerifyCheck,
   VerifyRun,
 }
@@ -38,7 +39,7 @@ import histos.schedule.Parallelism
 import histos.server.{AliasCalls, Calls, Message, Say, ServerError}
 import histos.supply.{CommandRunner, DoctorSurface}
 import histos.task.TaskId
-import histos.testrun.{TestFilter, TestMode}
+import histos.testrun.{TagName, TestEvidence, TestFilter, TestMode, TestStatus}
 import histos.workflow.{DiffBase, WorkflowAction}
 import histos.zinc.{CompileFeed, CompileMemo, CompileSession, Compilers}
 
@@ -373,24 +374,26 @@ private[histos] object Verify:
           .catchAll(error => ZIO.succeed(failed(error) -> None))
 
     def custom(run: VerifyRun): URIO[Ran, Completed] = run match
-      case VerifyRun.BuiltIn(name)         => task(name.value)
-      case VerifyRun.Plugin(id)            => task(id.render)
-      case VerifyRun.PluginBeforeTests(id) => task(id.render)
-      case VerifyRun.Tests(selection)      =>
-        command(nested =>
-          Calls.test(
-            repo,
-            graph,
-            selection,
-            Nil,
-            TestMode.Run,
-            TestFilter.empty,
-            jdk,
-            machine,
-            nested,
-            loaded.plugins,
-          )
-        )
+      case VerifyRun.BuiltIn(name)                 => task(name.value)
+      case VerifyRun.Plugin(id)                    => task(id.render)
+      case VerifyRun.PluginBeforeTests(id)         => task(id.render)
+      case VerifyRun.Tests(selection)              => test(selection, None)
+      case VerifyRun.RequiredTests(selection, tag) => test(selection, Some(tag))
+      case VerifyRun.PrepareToolchain(toolchain)   =>
+        command(nested => Calls.assembly(repo, graph, jdk, machine, List(toolchain.launcher.value), nested))
+          .flatMap: assembled =>
+            if assembled.exit == CliExit.Success then
+              command(nested => Calls.client(repo, graph, toolchain.client, jdk, machine, nested))
+            else ZIO.succeed(assembled)
+
+    private def test(selection: TestSelection, requiredTag: Option[TagName]): URIO[Ran, Completed] =
+      val filter   = requiredTag.fold(TestFilter.empty)(tag => TestFilter(Nil, List(tag), Nil))
+      val evidence = requiredTag.fold(TestEvidence.SuiteExit)(_ => TestEvidence.PassingZioTest)
+      command(
+        nested =>
+          Calls.test(repo, graph, selection, Nil, TestMode.Run, filter, jdk, machine, nested, loaded.plugins, evidence),
+        result => requiredTag.fold(done(result))(tag => requiredTestResult(tag, result)),
+      )
 
     private def task(id: String): URIO[Ran, Completed] =
       command(nested => Calls.task(repo, graph, loaded.plugins, machine, id, PluginArgs.empty, nested, caller, events))
@@ -417,10 +420,13 @@ private[histos] object Verify:
                 )
               )
 
-    private def command(use: Say => ZIO[Ran, histos.server.ServerError, Unit]): URIO[Ran, Completed] =
+    private def command(
+        use: Say => ZIO[Ran, ServerError, Unit],
+        complete: CallResult => Completed = done,
+    ): URIO[Ran, Completed] =
       AliasCalls
         .relay(say)(use)
-        .fold(error => failed(error.message), done)
+        .fold(error => failed(error.message), complete)
 
     private def supply: URIO[Ran, Completed] =
       val lock = graph.resolution match
@@ -472,6 +478,12 @@ private[histos] object Verify:
     val exit = CliExit.from(result)
     if exit == CliExit.Success then passed("")
     else Completed(exit, "", result.message, Playback.Held)
+
+  private def requiredTestResult(tag: TagName, result: CallResult): Completed = result match
+    case CallResult.Reported(report)
+        if CliExit.from(result) == CliExit.Success && !report.tests.exists(_.status == TestStatus.Passed) =>
+      failed(s"no test passed with required tag '${tag.value}'")
+    case CallResult.Reported(_) | CallResult.Fault(_) => done(result)
 
   private def failed(text: String): Completed = Completed(CliExit.Failed, "", text, Playback.Held)
 

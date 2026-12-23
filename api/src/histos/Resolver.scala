@@ -31,10 +31,13 @@ enum RepositoryUrlError:
     case Bad(raw) => s"'$raw' is not a repository url"
 end RepositoryUrlError
 
+/** Environment names a credentialed Maven repository reads. The values stay in the environment. */
+final case class MavenCredentials(user: histos.plugin.EnvName, password: histos.plugin.EnvName)
+
 /** A repository the build adds. Ivy local is not one of these: a resolve always searches it. */
 enum Resolver:
   case Central
-  case Maven(url: RepositoryUrl)
+  case Maven(url: RepositoryUrl, credentials: Option[MavenCredentials] = None)
 
 /** Maven Central. */
 val central: Resolver = Resolver.Central

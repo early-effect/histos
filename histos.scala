@@ -3,6 +3,8 @@ import histos.*
 import histos.plugin.{BuildServices, JobName, NoteKey, NoteText, PluginId, SecretName, Site as _, SitePublish}
 import histos.doctor.DoctorPlacement
 import histos.supply.{PrAuthor, SupplyChain, UpdatePolicy}
+import histos.testrun.TagName
+import histos.version.ShipToolchain
 import zio.*
 
 object build extends HistosBuild:
@@ -12,18 +14,16 @@ object build extends HistosBuild:
     val zio           = dep"dev.zio::zio:2.1.27"
     val zioTest       = zio.module("zio-test")
     val zioTestSbt    = zio.module("zio-test-sbt")
-    val suite         = module("suite", Jvm, Native)(scala3)
-      .clang(ClangMajor(21))
-      .nativeVersion(nativeNightly)
-      .testDependencies(zioTest, zioTestSbt)
+    val suite         = module("suite", Jvm)(scala3)
+      .libraryDependencies(zioTest)
     val zioStreams = zio.module("zio-streams")
     val zioJson    = dep"dev.zio::zio-json:1.1.3"
     val api        = module("api", Jvm, Native)(scala3)
       .clang(ClangMajor(21))
       .nativeVersion(nativeNightly)
       .libraryDependencies(zio)
-      .testDependencies(zioTest, zioTestSbt)
-      .testDependsOn(suite)
+      .testDependencies(zioTest.on(Jvm), zioTestSbt.on(Jvm))
+      .testDependsOn(Jvm)(suite)
     val pluginTestkit = module("plugin-testkit", Jvm)(scala3)
       .dependsOn(api)
       .libraryDependencies(zio)
@@ -34,22 +34,17 @@ object build extends HistosBuild:
       .nativeVersion(nativeNightly)
       .dependsOn(api)
       .libraryDependencies(zio, zioJson)
-      .testDependencies(zioTest, zioTestSbt)
-      .testDependsOn(suite)
     val heddle    = dep"rocks.earlyeffect::heddle:0.15.2"
     val heddleMcp = heddle.module("heddle-mcp")
     val central   = module("central", Jvm)(scala3)
       .dependsOn(api, wire)
       .libraryDependencies(zio, heddle)
-      .testDependencies(zioTest, zioTestSbt, dep"rocks.earlyeffect::slayer:0.3.0")
-      .testDependsOn(suite)
     val scalaCompiler   = dep"org.scala-lang::scala3-compiler:3.10.1"
     val scaladoc        = scalaCompiler.module("scaladoc")
     val asm             = dep"org.ow2.asm:asm:9.11.1"
     val asmTree         = asm.module("asm-tree")
     val grpc            = dep"io.grpc:grpc-api:1.86.0"
     val grpcNetty       = grpc.module("grpc-netty-shaded")
-    val grpcStub        = grpc.module("grpc-stub")
     val jacksonCore     = dep"com.fasterxml.jackson.core:jackson-core:2.23.0"
     val jacksonDatabind = jacksonCore.module("jackson-databind")
     val jackson3        = dep"tools.jackson.core:jackson-core:3.3.0"
@@ -64,14 +59,6 @@ object build extends HistosBuild:
         dep"org.scala-js::scalajs-ir:1.23.0",
         dep"org.scala-js::scalajs-linker-interface:1.23.0",
       )
-      .testDependencies(
-        zioTest,
-        zioTestSbt,
-        dep"org.graalvm.polyglot:polyglot:25.6.5.1",
-        dep"org.graalvm.js:js-language:25.6.5.1",
-        dep"org.graalvm.truffle:truffle-runtime:25.6.5.1",
-      )
-      .testDependsOn(suite)
     val engine = module("engine", Jvm)(scala3)
       .dependsOn(central, api, wire, splice)
       .libraryDependencies(
@@ -109,7 +96,6 @@ object build extends HistosBuild:
         zioTest,
         zioTestSbt,
         dep"rocks.earlyeffect::slayer:0.3.0",
-        grpcStub,
       )
       .testDependsOn(suite)
     val client = module("client", Native)(scala3)
@@ -132,18 +118,16 @@ object build extends HistosBuild:
         dep"dev.zio::zio-cli:0.8.3",
         dep"dev.zio::zio-process:0.8.2",
       )
-      .testDependencies(
-        zioTest,
-        zioTestSbt,
-        dep"rocks.earlyeffect::slayer:0.3.0",
-        asm,
-        asmTree,
-      )
+      .testDependencies(zioTest, zioTestSbt)
       .testDependsOn(suite)
     val library =
       ship
-        .next(0, 13, 0)(histos, api, wire, splice, central, engine)
+        .next(0, 14, 0)(histos, api, wire, splice, central, engine)
         .toolchain(launcher = histos, client = client)
+    val bench = module("bench", Jvm)(scala3)
+      .dependsOn(engine, api, wire)
+      .libraryDependencies(zio, zioJson)
+      .main(MainClass("histos.bench.ClockMain"))
     val docs = module("docs", Jvm, Js)(scala3)
       .dependsOn(Jvm)(api, histos)
       .note(PluginId("dev.earlyeffect.specular"), NoteKey("library"), shipNote(library.number.render))
@@ -156,12 +140,7 @@ object build extends HistosBuild:
         dep"org.scala-lang::scala3-tasty-inspector:3.10.1".on(Jvm),
         zio,
       )
-      .testDependencies(
-        dep"rocks.earlyeffect::specular-zio-test:0.22.0-SNAPSHOT".on(Jvm),
-        zioTest.on(Jvm),
-        zioTestSbt.on(Jvm),
-      )
-      .testDependsOn(Jvm)(suite)
+    val jvmTests = TestSelection(platforms = PlatformSelection.only(Jvm))
     Projects
       .organization(organization"rocks.earlyeffect")
       .license(License(license"Apache-2.0", MetadataUri("https://www.apache.org/licenses/LICENSE-2.0.txt")))
@@ -178,7 +157,7 @@ object build extends HistosBuild:
         RunnerTools(
           Some(NodeFloor(25)),
           Some(ToolRevision("21.1.8")),
-          Some(ToolRevision("1.62.1")),
+          None,
         )
       )
       .supplyChain(
@@ -191,8 +170,15 @@ object build extends HistosBuild:
       .coverageExcludes(CoverageExcludes(classlikes = List(".*Macro.*")))
       .scalafmt
       .docCheck
-      .verify(VerifyTask.InProcess(JobName("test"), VerifyRun.Tests(TestSelection())))
-      .projectTasksIn(TaskProjection.Together)
+      .verify(VerifyTask.InProcess(JobName("unit"), VerifyRun.RequiredTests(jvmTests, TagName("unit"))))
+      .verify(
+        VerifyTask.InProcess(
+          JobName("prepare-toolchain"),
+          VerifyRun.PrepareToolchain(ShipToolchain(ProjectName("histos"), ProjectName("client"))),
+        )
+      )
+      .verify(VerifyTask.InProcess(JobName("integration"), VerifyRun.RequiredTests(jvmTests, TagName("integration"))))
+      .projectTasksIn(TaskProjection.TogetherReplacingStockSuite)
       .resolvers(
         Resolver.Maven(RepositoryUrl("https://central.sonatype.com/repository/maven-snapshots/")),
         Resolver.Central,
@@ -207,6 +193,7 @@ object build extends HistosBuild:
         histos,
         pluginTestkit,
         suite,
+        bench,
         docs,
       )
 

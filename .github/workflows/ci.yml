@@ -91,10 +91,7 @@ jobs:
           chmod +x "$dir/scala-cli"
           "$dir/scala-cli" fmt --check .
       - run: git remote set-head origin --auto
-      - uses: early-effect/histos/.github/actions/setup@7519f690746d895e59dc93aea4b953dec53979f8 # 7519f690746d895e59dc93aea4b953dec53979f8
-      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
-        with:
-          node-version: "25"
+      - uses: early-effect/histos/.github/actions/setup@24da6b079c4ac2dd6d7a8f923e54f04d2c039bd4 # 24da6b079c4ac2dd6d7a8f923e54f04d2c039bd4
       - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         id: llvm
         with:
@@ -119,75 +116,6 @@ jobs:
             echo "LD_LIBRARY_PATH=$dir/lib" >> "$GITHUB_ENV"
           fi
       - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
-        id: playwright
-        with:
-          path: |
-            ~/.cache/chekhov/playwright/1.62.1
-            ~/.cache/ms-playwright
-          key: "playwright-1.62.1-${{ runner.os }}-${{ runner.arch }}"
-      - run: |
-          dir="$HOME/.cache/chekhov/playwright/1.62.1"
-          if [ "${{ steps.playwright.outputs.cache-hit }}" != "true" ]; then
-            mkdir -p "$dir"
-            npm install --prefix "$dir" --no-fund --no-audit --no-progress playwright@1.62.1
-            node "$dir/node_modules/playwright/cli.js" install firefox
-          fi
-          test -d "$dir/node_modules/playwright"
-          
-          apt=$(mktemp -d)
-          trap 'rm -rf "$apt"' EXIT
-          sudo_path=$(command -v sudo)
-          sourceparts=
-          # Playwright elevates only apt. Match its request without executing its shell text as root.
-          cat > "$apt/sudo" <<'SUDO'
-          #!/bin/bash
-          prefix='apt-get update&& apt-get install -y --no-install-recommends '
-          package='[a-z0-9]([a-z0-9.+-]*[a-z0-9])?'
-          if [[ $# != 4 || $1 != -- || $2 != sh || $3 != -c || $4 != "$prefix"* ]]; then
-            echo 'Unexpected Playwright sudo request' >&2
-            exit 1
-          fi
-          names=${4#"$prefix"}
-          if [[ ! $names =~ ^$package(\ $package)*$ ]]; then
-            echo 'Unexpected Playwright apt package list' >&2
-            exit 1
-          fi
-          IFS=' ' read -r -a packages <<< "$names"
-          exec "$HISTOS_PLAYWRIGHT_SUDO" -n -- /usr/bin/timeout --kill-after=5s 180s /bin/bash -c '
-            opts=(-o Acquire::Retries=1 -o Acquire::http::Timeout=10 -o Acquire::https::Timeout=10
-                  -o APT::Update::Error-Mode=any)
-            if [[ -n $1 ]]; then opts+=(-o "Dir::Etc::sourceparts=$1"); fi
-            shift
-            apt-get "${opts[@]}" update && apt-get "${opts[@]}" install -y --no-install-recommends "$@"
-          ' histos-playwright "$HISTOS_PLAYWRIGHT_SOURCEPARTS" "${packages[@]}"
-          SUDO
-          chmod +x "$apt/sudo"
-          install_deps() {
-            PATH="$apt:$PATH" HISTOS_PLAYWRIGHT_SUDO="$sudo_path" HISTOS_PLAYWRIGHT_SOURCEPARTS="$sourceparts" \
-              node "$dir/node_modules/playwright/cli.js" install-deps firefox
-          }
-          if install_deps; then
-            exit 0
-          else
-            status=$?
-          fi
-          
-          # Bypass the runner's mirror list without editing the installed sources or their signing keys.
-          sourceparts="$apt/sources.list.d"
-          cp -R /etc/apt/sources.list.d "$sourceparts"
-          cp "$sourceparts/ubuntu.sources" "$apt/ubuntu.sources"
-          for mirror in azure.archive.ubuntu.com archive.ubuntu.com; do
-            echo "Playwright dependency install exited $status; retrying with https://$mirror/ubuntu" >&2
-            sed -E "/^URIs:/ s#(mirror\+file:/etc/apt/apt-mirrors\.txt|https?://(azure\.archive|archive|security)\.ubuntu\.com/ubuntu/?)([[:space:]]|$)#https://$mirror/ubuntu/\3#g" \
-              "$apt/ubuntu.sources" > "$apt/sources.list.d/ubuntu.sources"
-            if install_deps; then
-              exit 0
-            else
-              status=$?
-            fi
-          done
-          exit "$status"
-      - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: "~/.cache/coursier/v1"
           key: "coursier-${{ hashFiles('histos.scala') }}-${{ runner.os }}-${{ runner.arch }}"
@@ -210,7 +138,7 @@ jobs:
           permission-contents: write
           permission-pull-requests: write
           permission-workflows: write
-      - run: ./histos verify
+      - run: "./histos verify"
         env:
           GH_TOKEN: ${{ github.token }}
           HISTOS_SECRET_PRESENT_HISTOS_APP_ID: ${{ secrets.HISTOS_APP_ID != '' }}
@@ -250,7 +178,7 @@ jobs:
       actions: write
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-      - uses: early-effect/histos/.github/actions/setup@7519f690746d895e59dc93aea4b953dec53979f8 # 7519f690746d895e59dc93aea4b953dec53979f8
+      - uses: early-effect/histos/.github/actions/setup@24da6b079c4ac2dd6d7a8f923e54f04d2c039bd4 # 24da6b079c4ac2dd6d7a8f923e54f04d2c039bd4
       - uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         id: store
         with:
@@ -287,7 +215,7 @@ jobs:
       contents: write
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-      - uses: early-effect/histos/.github/actions/setup@7519f690746d895e59dc93aea4b953dec53979f8 # 7519f690746d895e59dc93aea4b953dec53979f8
-      - run: ./histos deps snapshot --submit
+      - uses: early-effect/histos/.github/actions/setup@24da6b079c4ac2dd6d7a8f923e54f04d2c039bd4 # 24da6b079c4ac2dd6d7a8f923e54f04d2c039bd4
+      - run: "./histos deps snapshot --submit"
         env:
           GH_TOKEN: ${{ github.token }}

@@ -4,7 +4,7 @@ import histos.build.{BuildExecution, BuildNode, ExecutionError, ExecutionLeaves,
 import histos.cache.{ContentStore, LinkerStarts}
 import histos.plugin.SourceSet
 import histos.resolve.{LockedTools, ResolutionService, Resolve}
-import histos.schedule.{CacheConfig, Histos, Parallelism, RemoteCache}
+import histos.schedule.{CacheConfig, Histos, Parallelism, Pool, RemoteCache}
 import histos.zinc.{CompileMemo, CompileSession, CompilerStarts, Compilers, GraphCompile}
 import histos.{Cell, ProjectName}
 
@@ -13,7 +13,7 @@ import zio.stream.{Take, ZStream}
 
 object ModuleTest:
   type Error                  = ModuleTestError | ExecutionError | TestSelectionError
-  private[histos] type RunEnv = LockedTools & ContentStore & LinkerStarts & RemoteCache
+  private[histos] type RunEnv = LockedTools & ContentStore & LinkerStarts & RemoteCache & TestWorkers & Pool
 
   def run(asked: TestRun): ZIO[Resolve & ContentStore, ModuleTestError, List[TestReport]] =
     ZIO
@@ -62,22 +62,26 @@ object ModuleTest:
         remote     <- CacheConfig.open(process).mapError(ModuleTestError.Remote(_))
         resolution <- ResolutionService.open(asked.repo, asked.graph).mapError(ModuleTestError.Lock(_))
         width = Parallelism.of(asked.graph.parallelism)
-        services <- (Compilers.live(width.cpu) ++ CompileMemo.live).build
+        services <- (Compilers.live(width.width) ++ CompileMemo.live).build
+        workers  <- TestWorkers.make(width.width)
+        pool     <- Pool.make(width.width)
       yield sessionOn(asked, hold).provideSomeLayer[Resolve & ContentStore](
         ZLayer.succeed(resolution) ++ ZLayer.succeed(remote) ++
-          ZLayer.succeed(services.get[Compilers]) ++ ZLayer.succeed(services.get[CompileMemo])
+          ZLayer.succeed(services.get[Compilers]) ++ ZLayer.succeed(services.get[CompileMemo]) ++
+          ZLayer.succeed(workers) ++ ZLayer.succeed(pool)
       )
 
   /** Compile-only graph adapter. Generated/link leaves are supplied by the integrator through sessionWith. */
   private[histos] def sessionOn(asked: TestRun, hold: ProjectName => UIO[Unit] = _ => ZIO.unit): ZStream[
-    Resolve & ContentStore & Compilers & CompileMemo & ResolutionService & RemoteCache,
+    Resolve & ContentStore & Compilers & CompileMemo & ResolutionService & RemoteCache & TestWorkers & Pool,
     ModuleTestError,
     SessionFeed,
   ] =
     ZStream.unwrapScoped:
       for
         width = Parallelism.of(asked.graph.parallelism)
-        scheduler  <- Histos.live.build.provideSomeLayer[Scope](ZLayer.succeed(width)).map(_.get[Histos])
+        pool       <- Pool.resident(width)
+        scheduler  <- Histos.live.build.provideSomeLayer[Scope](ZLayer.succeed(pool)).map(_.get[Histos])
         resolution <- ZIO.service[ResolutionService]
         lock       <- resolution.current
         tools      <- LockedTools.make(lock, asked.graph, resolution)
@@ -89,7 +93,7 @@ object ModuleTest:
         )
       yield sessionWith(new BuildExecution(leaves, scheduler), asked)
         .provideSomeLayer[
-          Resolve & ContentStore & Compilers & CompileMemo & ResolutionService & RemoteCache
+          Resolve & ContentStore & Compilers & CompileMemo & ResolutionService & RemoteCache & TestWorkers & Pool
         ](ZLayer.succeed(tools) ++ CompilerStarts.live ++ LinkerStarts.live)
         .mapError(TestFailures(_))
 
@@ -133,19 +137,21 @@ object ModuleTest:
       for
         install <- ProviderInstall.make
         matched <- Ref.make(false)
+        pool    <- Pool.resident(Parallelism.of(asked.graph.parallelism))
       yield
         val streams = ZStream
           .fromIterable(plan.executionGroups)
-          .flatMapPar(Parallelism.of(asked.graph.parallelism).process): group =>
-            ZStream
-              .unwrap(SuiteLaunch.run(asked, group, completed))
-              .tap:
-                case TestFeed.Cached(_, _, _, _) => matched.set(true)
-                case TestFeed.Done(done)         =>
-                  done.status match
-                    case TestStatus.Passed | TestStatus.Failed(_)  => matched.set(true)
-                    case TestStatus.NoTests | TestStatus.Unmatched => ZIO.unit
-                case TestFeed.Begin(_, _, _) | TestFeed.Out(_, _, _, _) | TestFeed.Err(_, _, _, _) => ZIO.unit
+          .flatMapPar(pool.width): group =>
+            pool.stream:
+              ZStream
+                .unwrap(SuiteLaunch.run(asked, group, completed))
+                .tap:
+                  case TestFeed.Cached(_, _, _, _) => matched.set(true)
+                  case TestFeed.Done(done)         =>
+                    done.status match
+                      case TestStatus.Passed | TestStatus.Failed(_)  => matched.set(true)
+                      case TestStatus.NoTests | TestStatus.Unmatched => ZIO.unit
+                  case TestFeed.Begin(_, _, _) | TestFeed.Out(_, _, _, _) | TestFeed.Err(_, _, _, _) => ZIO.unit
         val gate = ZStream
           .fromZIO(matched.get.flatMap: hit =>
             if asked.patterns.nonEmpty && !hit then ZIO.fail(ModuleTestError.NoneMatched(asked.patterns))

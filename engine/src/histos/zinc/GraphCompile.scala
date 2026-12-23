@@ -25,7 +25,7 @@ import histos.resolve.{
   Resolve,
   ToolInput,
 }
-import histos.schedule.{Histos, Outcome, Parallelism, RemoteCache, StepFailure}
+import histos.schedule.{Histos, Outcome, Parallelism, Pool, RemoteCache, StepFailure}
 import histos.workspace.{IoFailure, IoFault}
 import histos.{Module, Platform, ProjectGraph, ProjectName, ScalaVersion}
 
@@ -151,7 +151,7 @@ object GraphCompile:
       names: List[ProjectName],
       platform: Option[Platform],
   ): ZStream[Resolve & ContentStore & ResolutionService & RemoteCache, GraphCompileError, CompileFeed] =
-    fresh(Parallelism.of(session.graph.parallelism).cpu)(
+    fresh(Parallelism.of(session.graph.parallelism).width)(
       watch(
         session.repo,
         session.graph,
@@ -243,7 +243,7 @@ object GraphCompile:
       platform: Option[Platform],
   ): ZStream[Resolve & ContentStore & RemoteCache, GraphCompileError, CompileFeed] =
     fresh[Resolve & ContentStore & CompilerStarts & RemoteCache, CompileFeed](
-      Parallelism.of(graph.parallelism).cpu
+      Parallelism.of(graph.parallelism).width
     )(
       consoleCounted(repo, graph, names, jdk, native, platform, _ => ZIO.unit)
     ).provideSomeLayer(CompilerStarts.live)
@@ -344,7 +344,7 @@ object GraphCompile:
         .open(repo, graph)
         .mapError(GraphCompileError.Lock(_))
         .map: report =>
-          fresh(Parallelism.of(graph.parallelism).cpu)(
+          fresh(Parallelism.of(graph.parallelism).width)(
             watch(
               repo,
               graph,
@@ -479,7 +479,7 @@ object GraphCompile:
               jdk,
               native,
               hold,
-              Parallelism(64, 64, 64),
+              Parallelism(64),
               inside = inside,
             ).provideSomeLayer(CompilerStarts.live ++ ZLayer.succeed(report))
           )
@@ -557,13 +557,16 @@ object GraphCompile:
                 offer,
                 after,
               )
-              ZIO
-                .serviceWithZIO[Histos](_.start(goal))
-                .provideSome[Fed & zio.Scope](
-                  ZLayer.succeed(parallelism),
-                  Histos.live,
-                )
-                .flatMap(_.outcome)
+              Pool
+                .resident(parallelism)
+                .flatMap: pool =>
+                  ZIO
+                    .serviceWithZIO[Histos](_.start(goal))
+                    .provideSome[Fed & zio.Scope](
+                      ZLayer.succeed(pool),
+                      Histos.live,
+                    )
+                    .flatMap(_.outcome)
             _ <- outcome match
               case Outcome.Done(_)          => end(emit, None)
               case Outcome.Failed(failures) =>
@@ -631,8 +634,8 @@ object GraphCompile:
   private[zinc] def compileCell(
       run: CellRun
   ): ZIO[Fed, GraphCompileError, String] =
-    val CellRun(plan, module, version, platform, upstreams, hold, offer, released) = run
-    def tell(feed: CompileFeed): UIO[Unit]                                         =
+    val CellRun(plan, module, version, platform, upstreams, hold, offer) = run
+    def tell(feed: CompileFeed): UIO[Unit]                               =
       ZIO.attemptBlockingInterrupt(offer(feed)).orDie
     val hear  = (problem: CompileProblem) => offer(CompileFeed.Diagnostic(module.name, version, platform, problem))
     val pulse = (step: CompilePulse) => offer(CompileFeed.Pulse(module.name, version, platform, step))
@@ -661,7 +664,7 @@ object GraphCompile:
                 tell(CompileFeed.Miss(module.name, version, platform, change))
               case None => ZIO.unit
             tell(CompileFeed.Cache(module.name, version, platform, result.note)) *> noted *>
-              tell(CompileFeed.Done(result.cell)) *> released.as(ScheduleCells.render(paths)),
+              tell(CompileFeed.Done(result.cell)).as(ScheduleCells.render(paths)),
         )
 
   private def reported(
@@ -790,19 +793,22 @@ object GraphCompile:
           bytes <- CompileInputs.jarBytes(jars).mapError(failed)
           plugin = covered(plan, version, platform).flatMap(_.plugin(version))
           runtimeHashes <- CompileInputs.jarBytes(plugin.map(_.runtime).toList).mapError(failed)
+          compilerJars  <- CompilerPlugins.resolve(plan.tools, module, version, platform).mapError(failed)
+          pluginHashes  <- CompileInputs.jarBytes(CompilerPlugins.paths(compilerJars)).mapError(failed)
           base = CompileRequest(
             CompileToolchain(version, platform, plan.jdk, module.flags),
             sourceInputs.map(_.path),
             Nil,
             classes,
             recorded,
-            hashes ++ runtimeHashes,
+            hashes ++ runtimeHashes ++ pluginHashes,
             apis,
             coverage = identity,
             coverageTools = plugin.fold(List.empty[ToolInput])(_.tools),
             checkout = plan.repo,
             apiBytes = bytes,
             sourceInputs = sourceInputs,
+            semanticdb = module.semanticdb,
           )
           digest <- JvmCompile.sourceDigest(base).mapError(failed)
           keyed  <- CellTools.recall(plan.tools, placed, base, digest)
@@ -978,7 +984,12 @@ object GraphCompile:
           val classes  = classRoot(plan, module.name, version, platform)
           val analysis = analysisRoot(plan, module.name, version, platform)
           for
-            implementations <- ZIO.foreach(cells)(cell => CellCapture.implementation(cell.classes).mapError(failed))
+            timed <- CompileTime
+              .cone(plan.repo, module, chain, version, platform, sources)
+              .mapError(failed)
+            implementations <-
+              if timed then ZIO.foreach(cells)(cell => CellCapture.implementation(cell.classes).mapError(failed))
+              else ZIO.succeed(Nil)
             apis     = read.map(_._2) ++ implementations
             upstream = read.flatMap(_._3)
             planned <- coveragePlan(plan, module.name, version, platform).mapError(failed)
@@ -995,15 +1006,17 @@ object GraphCompile:
               case Some(output) => ZIO.succeed(output)
               case None         =>
                 for
-                  _     <- CellCapture.refreshCompileTime(analysis, classes, implementations).mapError(failed)
-                  bytes <- CompileInputs.jarBytes(assembled.permitted).mapError(failed)
+                  _            <- CellCapture.refreshCompileTime(analysis, classes, implementations).mapError(failed)
+                  bytes        <- CompileInputs.jarBytes(assembled.permitted).mapError(failed)
+                  compilerJars <- CompilerPlugins.resolve(plan.tools, module, version, platform).mapError(failed)
+                  pluginHashes <- CompileInputs.jarBytes(CompilerPlugins.paths(compilerJars)).mapError(failed)
                   request = CompileRequest(
                     CompileToolchain(version, platform, plan.jdk, module.flags),
                     sources,
                     cells.map(_.classes) ++ assembled.jars,
                     classes,
                     analysis,
-                    assembled.hashes,
+                    assembled.hashes ++ pluginHashes,
                     apis,
                     permitted = assembled.permitted,
                     coverage = planned.map(_.identity),
@@ -1012,11 +1025,13 @@ object GraphCompile:
                     apiBytes = bytes,
                     upstream = upstream,
                     sourceInputs = sourceInputs,
+                    semanticdb = module.semanticdb,
                   )
                   compiled <- compile(
                     work,
                     request,
-                    SemanticDb.argv(plan.repo, version) ++ planned.fold(List.empty[String])(_.argv),
+                    semanticArgv(module, plan.repo, version) ++ CompilerPlugins.argv(compilerJars) ++ planned
+                      .fold(List.empty[String])(_.argv),
                     hear,
                     plan.admitted(module.name),
                     onPulse,
@@ -1356,6 +1371,11 @@ object GraphCompile:
       case None    => ZIO.unit
       case Some(_) =>
         histos.coverage.Measurements.forget(classes).mapError(fault => CompileError.Io(fault))
+
+  private def semanticArgv(module: Module, repo: Path, version: ScalaVersion): List[String] =
+    module.semanticdb match
+      case histos.SemanticDbMode.On  => SemanticDb.argv(repo, version)
+      case histos.SemanticDbMode.Off => Nil
 
   private def named(path: Path): Option[(String, Path)] =
     Option(path.getFileName).map(_.toString).zip(Option(path.getParent))

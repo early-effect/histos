@@ -47,10 +47,11 @@ like any other compile error.
     ),
     section("It stays on the JVM")(
       md"""
-`histos bsp` does not go through the native client. The editor needs a long-lived process
-that speaks the protocol, and that process is the JVM server. You do not start it by hand
-in normal use. Metals starts it from `.bsp/histos.json`. You can run `histos bsp` yourself
-when you are debugging the connection.
+`histos bsp` stays a JVM process. The native client execs `java -jar` for it. The
+editor needs a long-lived process that speaks the protocol, and that process is the
+JVM server. You do not start it by hand in normal use. Metals starts it from
+`.bsp/histos.json`. You can run `histos bsp` yourself when you are debugging the
+connection.
 """,
       cite[histos.cli.Help.type](_.entries).elided(20),
     ),

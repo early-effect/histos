@@ -27,7 +27,7 @@ object CompileInputs:
       CompileRow(CompileInput.Platform, tool.platform.token),
       CompileRow(CompileInput.Jdk, tool.jdk.version.value),
       CompileRow(CompileInput.Runtime, histos.toolchain.Runtimes.identityToken(tool.jdk.identity)),
-      CompileRow(CompileInput.Flags, tool.flags.canonical),
+      CompileRow(CompileInput.Flags, tool.flags.canonical + semanticdbToken(request.semanticdb)),
       CompileRow(CompileInput.Sources, sources.value),
       CompileRow(CompileInput.Artifacts, join(request.artifactHashes)),
       CompileRow(CompileInput.Apis, join(request.upstreamApis ++ request.apiBytes)),
@@ -36,6 +36,10 @@ object CompileInputs:
     ) ++ request.coverage.toList.map(text => CompileRow(CompileInput.Coverage, text))
 
   /** Compiler jars are not in [[declared]]. [[CompileKey.withTools]] adds the same fingerprints to the key. */
+  private def semanticdbToken(mode: histos.SemanticDbMode): String = mode match
+    case histos.SemanticDbMode.On  => ",semanticdb"
+    case histos.SemanticDbMode.Off => ""
+
   def withCompiler(rows: List[CompileRow], hashes: List[Sha256]): List[CompileRow] =
     rows.filter(_.input != CompileInput.Compiler) :+ CompileRow(CompileInput.Compiler, join(hashes))
 

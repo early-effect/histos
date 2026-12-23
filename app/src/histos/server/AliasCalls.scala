@@ -4,6 +4,7 @@ import histos.cli.CliExit
 import histos.format.{FormatMode, FormatTargets}
 import histos.plugin.{CommandName, PluginArgs}
 import histos.publish.ProofScope
+import histos.server.ProofAsk
 import histos.report.CallResult
 import histos.testrun.{TestFilter, TestMode}
 import histos.workflow.WorkflowAction
@@ -94,7 +95,7 @@ private[histos] object AliasCalls:
     case AliasStep.Workflow =>
       Some(Call.Workflow(WorkflowAction.Check))
     case AliasStep.PublishCheck =>
-      Some(Call.PublishCheck(Nil, ProofScope.All))
+      Some(Call.PublishCheck(Nil, ProofAsk.Scope(ProofScope.All)))
     case AliasStep.Task(name) =>
       Some(Call.Task(name.value, PluginArgs.empty))
     case AliasStep.Plugin(id) =>

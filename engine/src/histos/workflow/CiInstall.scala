@@ -35,16 +35,25 @@ object CiInstall:
   val originHead: List[String] =
     List("      - run: git remote set-head origin --auto")
 
+  /** Whether the setup action fetches the native client. */
+  enum ClientSetup:
+    case Wanted
+    case Skip
+
   /** The first job installs the toolchain and saves both caches. */
   def prepare(graph: ProjectGraph)(using ship: RenderingShip): List[String] =
-    jdk(graph.runnerTools.jdk) ++ caches(graph, save = true)
+    jdk(graph.runnerTools.jdk) ++ caches(graph, save = true, ClientSetup.Wanted)
 
   /** A later job restores what [[prepare]] saved and installs only on a miss. */
   def restore(graph: ProjectGraph)(using ship: RenderingShip): List[String] =
-    caches(graph, save = false)
+    caches(graph, save = false, ClientSetup.Wanted)
 
   def steps(graph: ProjectGraph)(using ship: RenderingShip): List[String] =
     jdk(graph.runnerTools.jdk) ++ restore(graph)
+
+  /** The jar dogfood path. Setup leaves `java -jar` in place. */
+  def jarSteps(graph: ProjectGraph)(using ship: RenderingShip): List[String] =
+    jdk(graph.runnerTools.jdk) ++ caches(graph, save = false, ClientSetup.Skip)
 
   def jdk(floor: Option[histos.JdkFloor]): List[String] =
     floor.toList.flatMap: version =>
@@ -55,9 +64,19 @@ object CiInstall:
         s"          java-version: ${quote(version.value.toString)}",
       )
 
-  private def caches(graph: ProjectGraph, save: Boolean)(using ship: RenderingShip): List[String] =
+  private def caches(graph: ProjectGraph, save: Boolean, client: ClientSetup)(using
+      ship: RenderingShip
+  ): List[String] =
     graph.ciSetup match
-      case CiSetup.Remote  => List(s"      - uses: ${remote(ship)}")
+      case CiSetup.Remote =>
+        client match
+          case ClientSetup.Wanted => List(s"      - uses: ${remote(ship)}")
+          case ClientSetup.Skip   =>
+            List(
+              s"      - uses: ${remote(ship)}",
+              "        with:",
+              "          client: \"false\"",
+            )
       case CiSetup.Wrapper =>
         cache(Toolchains, ToolchainKey, save) ++ cache(Coursier, CoursierKey, save)
 

@@ -119,6 +119,39 @@ object PublishRun:
         noted  <- DistChannel.upload(repo, filled, plans, lines).tapError(error => note(error.message))
       yield Report(show(staged, lines) ++ noted)
 
+  def github(
+      repo: Path,
+      graph: ProjectGraph,
+      build: histos.HistosBuild,
+      tokens: List[String],
+      jdk: JdkRuntime,
+      env: Map[String, String],
+      api: ApiDigest,
+      report: CompileFeed => UIO[Unit],
+      note: String => UIO[Unit],
+      plugins: Option[histos.load.PluginRuntime] = None,
+  ): ZIO[histos.resolve.Resolve & histos.cache.ContentStore, LocalPublishError, Report] =
+    val layer = GithubStock.layer(env, note) >>> build.github
+    ZIO.scoped:
+      for
+        names  <- ZIO.fromEither(PublishSelect.resolve(graph, tokens)).tapError(error => note(error.message))
+        staged <- stage(
+          repo,
+          graph,
+          names,
+          jdk,
+          env,
+          PublishWrite.Snapshots,
+          api,
+          report,
+          note,
+          plugins,
+          ProofScope.All,
+        )
+        _     <- toolchain(repo, graph, staged, jdk, note)
+        lines <- localLines(repo, staged, layer)
+      yield Report(show(staged, lines))
+
   def release(
       repo: Path,
       graph: ProjectGraph,

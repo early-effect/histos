@@ -201,6 +201,14 @@ sealed trait ModuleDef[P] extends ProjectDef:
   /** Publish this module as a plugin library. Binary-only keeps binding metadata and no recipe. */
   def pluginLibrary(mode: PluginPublication): ModuleDef[P]
 
+  /** Compiler plugins this module loads. The compile key includes each plugin jar. */
+  def compilerPlugin(plugin: Dep, rest: Dep*): ModuleDef[P]
+
+  /** SemanticDB for this module. Omission is on. */
+  def semanticdb: ModuleDef[P] = semanticdb(SemanticDbMode.On)
+
+  def semanticdb(mode: SemanticDbMode): ModuleDef[P]
+
   private[histos] def rewriteJsOptimize(mode: JsOptimize): ModuleDef[P]
   private[histos] def rewriteJvmOptions(options: JvmOptions): ModuleDef[P]
   private[histos] def rewriteJsVersion(version: JsVersion): ModuleDef[P]
@@ -291,6 +299,8 @@ private[histos] final class ModuleBody[P](
     val jsOptimize: Option[JsOptimize] = None,
     val jvmOptions: JvmOptions = JvmOptions.empty,
     val described: Option[PomText] = None,
+    val compilerPlugins: List[Dep] = Nil,
+    val semanticdbMode: SemanticDbMode = SemanticDbMode.On,
 ) extends ModuleDef[P]:
   override def description(text: PomText): ModuleDef[P] =
     revise(described = Some(text))
@@ -381,6 +391,12 @@ private[histos] final class ModuleBody[P](
   override def pluginLibrary(mode: PluginPublication): ModuleDef[P] =
     revise(pluginPublication = Some(mode))
 
+  override def compilerPlugin(plugin: Dep, rest: Dep*): ModuleDef[P] =
+    revise(compilerPlugins = compilerPlugins ++ (plugin :: rest.toList))
+
+  override def semanticdb(mode: SemanticDbMode): ModuleDef[P] =
+    revise(semanticdbMode = mode)
+
   override private[histos] def rewriteJsVersion(version: JsVersion): ModuleDef[P] =
     revise(jsVersion = Some(version))
 
@@ -440,6 +456,8 @@ private[histos] final class ModuleBody[P](
       jsOptimize: Option[JsOptimize] = this.jsOptimize,
       jvmOptions: JvmOptions = this.jvmOptions,
       described: Option[PomText] = this.described,
+      compilerPlugins: List[Dep] = this.compilerPlugins,
+      semanticdbMode: SemanticDbMode = this.semanticdbMode,
   ): ModuleDef[P] =
     new ModuleBody[P](
       name,
@@ -477,6 +495,8 @@ private[histos] final class ModuleBody[P](
       jsOptimize,
       jvmOptions,
       described,
+      compilerPlugins,
+      semanticdbMode,
     )
 end ModuleBody
 

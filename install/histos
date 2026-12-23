@@ -2,7 +2,7 @@
 # Histos user install. One script: the installer and the command on PATH.
 # A manifest that names a jar downloads that jar. A manifest that names a Maven
 # coordinate resolves it and packs the toolchain jar on this machine.
-# It does not install a JDK, the cs binary, or clang. A native client is optional and built on this machine.
+# It does not install a JDK, the cs binary, or clang. A release ships histos-client for Linux x86_64, Linux aarch64, and macOS aarch64. Other machines link that binary from the kit.
 set -eu
 version=shim
 fail() { echo "histos: $*" >&2; exit 1; }
@@ -51,9 +51,34 @@ coursier_url=https://github.com/coursier/coursier/releases/download/v2.1.24/cour
 coursier_sha=8c724dc204534353ea8263ba0af624979658f7ab62395f35b04f03ce5714f330
 snapshots_repo=https://central.sonatype.com/repository/maven-snapshots
 os=$(uname -s)
+arch=$(uname -m)
 case $os in
   MINGW*|MSYS*|CYGWIN*|Windows*) fail "$wsl_guide" ;;
 esac
+host_client() {
+  case $os-$arch in
+    Linux-x86_64|Linux-amd64) printf '%s' linux-x86_64 ;;
+    Linux-aarch64|Linux-arm64) printf '%s' linux-aarch64 ;;
+    Darwin-arm64|Darwin-aarch64) printf '%s' macos-aarch64 ;;
+    *) printf '' ;;
+  esac
+}
+client_file_key() {
+  case $1 in
+    linux-x86_64) printf '%s' clientLinuxX86_64 ;;
+    linux-aarch64) printf '%s' clientLinuxAarch64 ;;
+    macos-aarch64) printf '%s' clientMacosAarch64 ;;
+    *) printf '' ;;
+  esac
+}
+client_sha_key() {
+  case $1 in
+    linux-x86_64) printf '%s' clientLinuxX86_64Sha256 ;;
+    linux-aarch64) printf '%s' clientLinuxAarch64Sha256 ;;
+    macos-aarch64) printf '%s' clientMacosAarch64Sha256 ;;
+    *) printf '' ;;
+  esac
+}
 # Names here are globals. Callers keep dest across this return, so these cannot be url or dest.
 # One attempt. 0 is a body. 1 is a failure that is not retried. 2 is 429 or 503, and $wait_for is the pause.
 attempt_fetch() {
@@ -563,21 +588,53 @@ ensure_toolchain() {
       *) fail "manifest has no jar and no coordinate" ;;
     esac
   fi
-  # A runner skips the kit unless this install was asked to link. An explicit yes still places it.
+  # Place the kit when a later link may need it. A prebuilt fetch does not need the kit.
   # A call with one argument leaves $2 unset, and set -u must not reject it.
-  if [ "${2-}" = yes ] || ! ci_set; then place_kit "$manifest" "$dir/client-kit.zip"; fi
+  if [ "${2-}" = yes ] || { [ "${2-}" != no ] && ! ci_set; }; then place_kit "$manifest" "$dir/client-kit.zip"; fi
+  if [ "${2-}" != no ]; then place_prebuilt "$manifest" "$dir" || true; fi
 }
 client_mode() {
   mode=$1
-  # HISTOS_CLIENT does not override a runner. The --client flag arrives as yes and does.
-  if [ "$mode" = ask ] && ! ci_set; then
+  if [ "$mode" = ask ]; then
     case ${HISTOS_CLIENT:-} in
       off|0|false|no) mode=no ;;
       on|1|true|yes) mode=yes ;;
     esac
   fi
-  if [ "$mode" != yes ] && ci_set; then mode=no; fi
   printf '%s' "$mode"
+}
+# Fetch the prebuilt client named for this host. 1 means this manifest has none for this machine.
+place_prebuilt() {
+  manifest=$1
+  dir=$2
+  host=$(host_client)
+  [ -n "$host" ] || return 1
+  name=$(json_string "$manifest" "$(client_file_key "$host")")
+  prebuilt_sha=$(json_string "$manifest" "$(client_sha_key "$host")")
+  [ -n "$name" ] && [ -n "$prebuilt_sha" ] || return 1
+  dest=$dir/histos-client
+  jar=$dir/histos.jar
+  if [ -x "$dest" ] && sha_matches "$dest" "$prebuilt_sha" && [ -f "$jar" ] && stamp_matches "$dir" "$jar"; then
+    return 0
+  fi
+  tmp=$dir/histos-client.fetch
+  if [ -n "${HISTOS_ASSETS:-}" ]; then
+    src=${HISTOS_ASSETS}/$name
+    [ -f "$src" ] || return 1
+    cp "$src" "$tmp"
+  elif ! fetch_ok "$dist/$name" "$tmp"; then
+    rm -f "$tmp"
+    return 1
+  fi
+  if ! sha_matches "$tmp" "$prebuilt_sha"; then
+    rm -f "$tmp"
+    fail "client checksum did not match"
+  fi
+  mv "$tmp" "$dest"
+  chmod +x "$dest"
+  if [ -f "$jar" ]; then hash_of "$jar" > "$dir/client.stamp"; fi
+  rm -f "$dir/client.choice"
+  return 0
 }
 # Reap the linker before joining the dot loop. kill -0 stays true until it is reaped.
 link_client() {
@@ -629,10 +686,12 @@ offer_client() {
   dir=$1
   mode=$(client_mode "$2")
   [ "$mode" = no ] && return 0
-  [ -f "$dir/histos.jar" ] && [ -f "$dir/client-kit.zip" ] || return 0
+  [ -f "$dir/histos.jar" ] || return 0
   jar=$dir/histos.jar
   sha=$(hash_of "$jar")
   if [ -x "$dir/histos-client" ] && stamp_matches "$dir" "$jar"; then return 0; fi
+  if [ -f "$dir/manifest.json" ] && place_prebuilt "$dir/manifest.json" "$dir"; then return 0; fi
+  [ -f "$dir/client-kit.zip" ] || return 0
   if [ -f "$dir/client.choice" ]; then
     remembered=$(tr -d '[:space:]' < "$dir/client.choice")
     [ "$remembered" = "$sha" ] && return 0
@@ -640,10 +699,11 @@ offer_client() {
   version_name=$(json_string "$dir/manifest.json" version)
   [ -n "$version_name" ] || version_name=histos
   if [ "$mode" = ask ]; then
+    if ci_set; then return 0; fi
     if [ -t 0 ] && [ -t 2 ]; then
       printf '%s\n' \
         "histos $version_name is installed." \
-        "A native client is optional. It starts compile, test, run, clean, and fmt without a JVM." \
+        "A native client is optional on this machine. It starts compile, test, run, clean, and fmt without a JVM." \
         "Building it uses clang 21 on this machine and takes a few minutes, once for this version." \
         "Build it now? [Y/n]" >&2
       answer=
@@ -694,10 +754,10 @@ exec_jar() {
   check_java
   tool=$(dirname "$jar")
   use_jar=1
-  if ! ci_set && [ -x "$tool/histos-client" ] && stamp_matches "$tool" "$jar"; then use_jar=0; fi
+  if [ -x "$tool/histos-client" ] && stamp_matches "$tool" "$jar"; then use_jar=0; fi
   if [ "$#" -ge 1 ]; then
     case $1 in
-      server|bsp|mcp|toolchain|update) use_jar=1 ;;
+      toolchain|update) use_jar=1 ;;
     esac
   fi
   HISTOS_JAVA=$java_bin
@@ -824,7 +884,6 @@ histos help self"
       client)
         shift
         [ "$#" -eq 0 ] || fail "usage: histos toolchain client"
-        ci_set && fail "CI uses the jar and does not build a native client"
         repo=$(find_repo || true)
         if use_pin; then
           dir=$home/toolchains/$HISTOS_PIN

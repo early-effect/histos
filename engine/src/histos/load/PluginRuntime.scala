@@ -35,6 +35,7 @@ import histos.schedule.{
   InputName,
   InputValue,
   Parallelism,
+  Pool,
   PluginManifest,
   Policy,
   RemoteCache,
@@ -123,6 +124,9 @@ trait PluginRuntime:
   def generated(id: PluginTaskId): ZIO[Scope, PluginFault, ProductLocations]
   def previewDirectory(id: PluginTaskId, name: OutputName): ZIO[Scope, PluginFault, Path]
   def cleanProducts(id: PluginTaskId): IO[PluginFault, Unit]
+
+  /** The pool this generation's plugin steps draw from. Compile and tests reuse it. */
+  private[histos] def pool: histos.schedule.Pool
 end PluginRuntime
 
 object PluginRuntime:
@@ -172,7 +176,8 @@ object PluginRuntime:
       provenance: List[ProvenanceResult],
   ): ZIO[Scope & PluginProducts, Nothing, PluginRuntime] =
     for
-      environment <- (ZLayer.succeed(Parallelism.of(graph.parallelism)) >>> Histos.live).build
+      pool        <- Pool.resident(Parallelism.of(graph.parallelism))
+      environment <- (ZLayer.succeed(pool) >>> Histos.live).build
       products    <- ZIO.service[PluginProducts]
       retained    <- Ref.make(Map.empty[PluginTaskId, CommittedOutputs])
       inputReads  <- Ref.Synchronized.make(Set.empty[PluginTaskId])
@@ -183,6 +188,7 @@ object PluginRuntime:
       threads,
       links,
       launcher,
+      pool,
       environment.get[Histos],
       leases,
       provenance,
@@ -198,6 +204,7 @@ object PluginRuntime:
       threads: PluginThreads,
       val links: List[PluginLink],
       val launcher: ApiDigest,
+      val pool: Pool,
       runner: Histos,
       leases: GenerationLeases,
       provenance: List[ProvenanceResult],
@@ -247,12 +254,14 @@ object PluginRuntime:
           jdk     <- GraphCompile.jdk(machine).mapError(PluginFault.Compiled(_))
           lock    <- ZIO.serviceWithZIO[histos.resolve.ResolutionService](_.current)
           cache   <- ZIO.service[ActionCache]
-          runtime <- histos.build.BuildRuntime.open(
-            Some(this),
-            Some(TaskInvocation(id, args, caller, events)),
-            Some(cache),
-            Parallelism.of(graph.parallelism),
-          )
+          runtime <- histos.build.BuildRuntime
+            .open(
+              Some(this),
+              Some(TaskInvocation(id, args, caller, events)),
+              Some(cache),
+              Parallelism.of(graph.parallelism),
+            )
+            .provideSomeLayer(ZLayer.succeed(pool))
           completed <- runtime
             .ensure(
               histos.build.ExecutionRequest(

@@ -119,14 +119,19 @@ object SuiteNames:
     val known =
       if framework == "zio.test.sbt.ZTestFramework" then List(Mark("zio.test.ZIOSpecAbstract", module = true))
       else Nil
-    ZIO
-      .foreach(classpath)(path => owns(path, framework).map(path -> _))
-      .flatMap: hits =>
-        val home = hits.collect { case (path, true) => path }
-        for
-          local <- scan(testClasses, ManagedRoots.Origin.BuildProducts)
-          extra <- ZIO.foreach(home)(scan(_, ManagedRoots.Origin.Classpath))
-        yield (known ++ local ++ extra.flatten).distinct
+    home(classpath, framework).flatMap: found =>
+      for
+        local <- scan(testClasses, ManagedRoots.Origin.BuildProducts)
+        extra <- ZIO.foreach(found)(scan(_, ManagedRoots.Origin.Classpath))
+      yield (known ++ local ++ extra.flatten).distinct
+
+  private def home(classpath: List[Path], framework: String): IO[ClassShapeError, List[Path]] =
+    classpath match
+      case Nil          => ZIO.succeed(Nil)
+      case path :: rest =>
+        owns(path, framework).flatMap:
+          case true  => ZIO.succeed(List(path))
+          case false => home(rest, framework)
 
   private def owns(path: Path, framework: String): IO[ClassShapeError, Boolean] =
     bytes(path, framework.replace('.', '/') + ".class").map(_.isDefined)

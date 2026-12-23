@@ -263,11 +263,30 @@ private[histos] object TestCompile:
       StageRootError,
     }
     for
-      tools      <- ZIO.service[histos.resolve.LockedTools]
-      identities <- ZIO.foreach(paths)(CellCapture.implementation(_).mapError(failed))
-      upstream   <- ZIO.foreach((main :: selected).distinct)(product =>
-        CellCapture.implementation(product.classes).mapError(failed)
-      )
+      tools <- ZIO.service[histos.resolve.LockedTools]
+      timed <- histos.zinc.CompileTime
+        .cone(
+          session.repo,
+          module,
+          Module.chain(
+            module,
+            session.graph.projects.collect { case item: Module => item },
+            cell.platform,
+          ),
+          cell.version,
+          cell.platform,
+          sourceInputs.map(_.path),
+        )
+        .mapError(failed)
+      identities <-
+        if timed then ZIO.foreach(paths)(CellCapture.implementation(_).mapError(failed))
+        else ZIO.succeed(Nil)
+      upstream <-
+        if timed then
+          ZIO.foreach((main :: selected).distinct)(product =>
+            CellCapture.implementation(product.classes).mapError(failed)
+          )
+        else ZIO.succeed(Nil)
       jars <- ZIO.filter(paths)(path =>
         ZIO
           .attemptBlocking(Files.isRegularFile(path))
@@ -306,20 +325,27 @@ private[histos] object TestCompile:
             Option.empty[histos.zinc.CompileOutput],
           )
         else
-          val compile = CompileRequest(
-            CompileToolchain(cell.version, cell.platform, session.jdk, module.flags),
-            sourceInputs.map(_.path),
-            paths,
-            classes,
-            analysis,
-            hashes,
-            (main :: selected).map(_.api) ++ identities,
-            permitted = host,
-            checkout = session.repo,
-            upstream = signatures.flatten,
-            sourceInputs = sourceInputs,
-          )
           for
+            compilerJars <- histos.zinc.CompilerPlugins
+              .resolve(tools, module, cell.version, cell.platform)
+              .mapError(failed)
+            pluginHashes <- CompileInputs
+              .jarBytes(histos.zinc.CompilerPlugins.paths(compilerJars))
+              .mapError(failed)
+            compile = CompileRequest(
+              CompileToolchain(cell.version, cell.platform, session.jdk, module.flags),
+              sourceInputs.map(_.path),
+              paths,
+              classes,
+              analysis,
+              hashes ++ pluginHashes,
+              (main :: selected).map(_.api) ++ identities,
+              permitted = host,
+              checkout = session.repo,
+              upstream = signatures.flatten,
+              sourceInputs = sourceInputs,
+              semanticdb = module.semanticdb,
+            )
             known  <- remembered(session, module, compile, tools, failed)
             output <- known match
               case Some(output) => ZIO.succeed(output)
@@ -330,7 +356,7 @@ private[histos] object TestCompile:
                     module,
                     compile,
                     session.native,
-                    SemanticDb.argv(session.repo, cell.version),
+                    semanticArgv(module, session.repo, cell.version) ++ histos.zinc.CompilerPlugins.argv(compilerJars),
                     problem =>
                       val _ = problems.add(problem)
                       (),
@@ -824,25 +850,33 @@ private[histos] object TestCompile:
       bytes    <- CompileInputs
         .jarBytes(linked.permitted)
         .mapError(error => ModuleTestError.Sources(module.name, cell.version, error))
+      tools        <- ZIO.service[LockedTools]
+      compilerJars <- histos.zinc.CompilerPlugins
+        .resolve(tools, module, cell.version, cell.platform)
+        .mapError(error => ModuleTestError.Sources(module.name, cell.version, error))
+      pluginHashes <- CompileInputs
+        .jarBytes(histos.zinc.CompilerPlugins.paths(compilerJars))
+        .mapError(error => ModuleTestError.Sources(module.name, cell.version, error))
       request = CompileRequest(
         CompileToolchain(cell.version, cell.platform, jdk, module.flags),
         sources,
         linked.paths,
         classes,
         analysis,
-        linked.hashes,
+        linked.hashes ++ pluginHashes,
         apis,
         permitted = linked.permitted,
         checkout = repo,
         apiBytes = bytes,
         upstream = upstream.flatten,
+        semanticdb = module.semanticdb,
       )
       held  <- holdMeasured(coverage, linked.classDirs, module.name, cell.version)
       facts <- compileSuite(
         module,
         request,
         native,
-        SemanticDb.argv(repo, cell.version),
+        semanticArgv(module, repo, cell.version) ++ histos.zinc.CompilerPlugins.argv(compilerJars),
         hear,
         onPulse,
       )
@@ -1045,8 +1079,26 @@ private[histos] object TestCompile:
         case ResolveError.Io(failure) => ModuleTestError.LockRead(failure.path)
         case other                    => ModuleTestError.Lock(other)
 
+  /** Recreate the suite scratch. The JVM bootstrap stays, so the next launch does not compile `Entry.java` again. */
   private[testrun] def fresh(work: Path): IO[ModuleTestError, Path] =
-    Workspace.recreate(work).mapError(_ => ModuleTestError.Work(work))
+    ZIO
+      .attemptBlocking:
+        val bootstrap = work.resolve("bootstrap")
+        val name      = Option(work.getFileName).fold("work")(_.toString)
+        val kept      = Option(work.getParent) match
+          case Some(parent) => parent.resolve(s"$name.bootstrap")
+          case None         => work.resolve(s"$name.bootstrap")
+        Workspace.deleteSync(kept)
+        val had = Files.isDirectory(bootstrap)
+        if had then
+          Option(kept.getParent).foreach(parent => Files.createDirectories(parent))
+          Files.move(bootstrap, kept)
+        Workspace.deleteSync(work)
+        Files.createDirectories(work)
+        if had && Files.isDirectory(kept) then
+          val _ = Files.move(kept, work.resolve("bootstrap"))
+        work
+      .mapError(_ => ModuleTestError.Work(work))
 
   private[histos] def testClasses(
       repo: Path,
@@ -1070,6 +1122,19 @@ private[histos] object TestCompile:
     repo
       .resolve(".histos")
       .resolve("test-analysis")
+      .resolve(module.value)
+      .resolve(version.value)
+      .resolve(platform.token)
+
+  private[testrun] def workerWork(
+      repo: Path,
+      module: ProjectName,
+      version: ScalaVersion,
+      platform: Platform,
+  ): Path =
+    repo
+      .resolve(".histos")
+      .resolve("test-workers")
       .resolve(module.value)
       .resolve(version.value)
       .resolve(platform.token)
@@ -1099,5 +1164,10 @@ private[histos] object TestCompile:
       .resolve(module.value)
       .resolve(version.value)
       .resolve(platform.token)
+
+  private def semanticArgv(module: Module, repo: Path, version: ScalaVersion): List[String] =
+    module.semanticdb match
+      case histos.SemanticDbMode.On  => SemanticDb.argv(repo, version)
+      case histos.SemanticDbMode.Off => Nil
 
 end TestCompile

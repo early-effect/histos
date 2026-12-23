@@ -309,14 +309,17 @@ object LocalPublish:
       api: ApiDigest,
       generated: GeneratedRoots,
   ): ZIO[PublishEnv, ProjectionError, List[PublishedModule]] =
-    execute(combine(jobs.map: job =>
-      val cell = job.cell
-      val info = StepInfo(
-        StepId.Cell(cell.module, cell.version, cell.platform, Phase.Publish),
-        Chunk.empty,
-        Set(Need.Io),
-      )
-      Step.local[PublishedModule](info)(stage(repo, graph, group, job, jobs, write, api, generated))))
+    execute(
+      Parallelism.of(graph.parallelism),
+      combine(jobs.map: job =>
+        val cell = job.cell
+        val info = StepInfo(
+          StepId.Cell(cell.module, cell.version, cell.platform, Phase.Publish),
+          Chunk.empty,
+          Set(Need.Io),
+        )
+        Step.local[PublishedModule](info)(stage(repo, graph, group, job, jobs, write, api, generated))),
+    )
 
   private def combine(
       steps: List[Step[PublishEnv, ProjectionError, PublishedModule]]
@@ -334,13 +337,14 @@ object LocalPublish:
             acc.zip(step).map((all, next) => all :+ next)
 
   private def execute[A](
-      goal: Step[PublishEnv, ProjectionError, A]
+      parallelism: Parallelism,
+      goal: Step[PublishEnv, ProjectionError, A],
   ): ZIO[PublishEnv, ProjectionError, A] =
     ZIO.scoped:
       ZIO
         .serviceWithZIO[Histos](_.start(goal))
         .flatMap(_.outcome)
-        .provideSome[PublishEnv & zio.Scope](Parallelism.live >>> Histos.live)
+        .provideSome[PublishEnv & zio.Scope](Histos.resident(parallelism))
         .flatMap:
           case Outcome.Done(value)      => ZIO.succeed(value)
           case Outcome.Failed(failures) =>

@@ -101,6 +101,36 @@ object ChildProcess:
         yield attend(child, finish(request, child.process), Group.Own)
       }
 
+  /** A JVM child that stays up. Closing the scope ends the process group. The work directory may already hold the
+    * bootstrap from an earlier start.
+    */
+  def hold(request: ChildRequest): ZIO[Scope, ChildError, Held] =
+    if request.platform != Platform.Jvm then ZIO.fail(ChildError.UnsupportedPlatform(request.platform))
+    else
+      for
+        compiler <- ZIO.fromEither(javac(request.java))
+        _        <- file(request.java, ChildError.Java(request.java))
+        _        <- file(compiler, ChildError.Java(compiler))
+        _        <- output(request.classpath.classes, ChildError.Classes(request.classpath.classes))
+        _        <- ZIO.foreachDiscard(request.classpath.artifacts)(path => present(path, ChildError.Artifact(path)))
+        _        <- ZIO
+          .attemptBlocking(Files.createDirectories(request.work))
+          .mapError(_ => ChildError.Io(IoFailure(request.work, IoFault.Create)))
+        entry   <- bootstrap(request.work, compiler)
+        scratch <- childScratch
+        process <- ZIO.acquireRelease(
+          start(request, entry, request.temporary.orElse(scratch)).tap(begun(_, Group.Own))
+        )(stop(_, Group.Own))
+      yield Held(process)
+
+  /** Streams of a held child. Stdin stays open so the parent can send the next request. */
+  final class Held private[histos] (process: Process):
+    def alive: Boolean           = process.isAlive
+    def in: java.io.OutputStream = process.getOutputStream
+    def out: java.io.InputStream = process.getInputStream
+    def err: java.io.InputStream = process.getErrorStream
+    def kill: UIO[Unit]          = stop(process, Group.Own)
+
   /** A linked program: `node`, or a native binary. A small JVM calls `setpgid(0, 0)` and then `execvp`, so the program
     * and everything it starts share that group. The stream waits for the program, then asks [[Attendance]] whether the
     * group is empty. Interrupt, and an orphan, end the group, which still names a descendant after its parent has
@@ -190,7 +220,7 @@ object ChildProcess:
   ): ZIO[Scope, ChildError, Child] =
     for
       readers <- ZIO.scopeWith(_.fork)
-      process <- ZIO.acquireRelease(start)(stop(_, group))
+      process <- ZIO.acquireRelease(start.tap(begun(_, group)))(stop(_, group))
       outDone <- Promise.make[Nothing, Unit]
       errDone <- Promise.make[Nothing, Unit]
       output = stdout match
@@ -667,6 +697,13 @@ object ChildProcess:
     * `setpgid` ran before `exec`. That descendant closes its end of the pipe, so a read blocked in this process returns
     * on Linux as well as macOS.
     */
+  private def begun(process: Process, group: Group): UIO[Unit] =
+    ZIO.succeed {
+      group match
+        case Group.Own       => ProcessGroups.own(process.pid())
+        case Group.Inherited => ()
+    }
+
   private def stop(process: Process, group: Group): UIO[Unit] =
     for
       tree <- ProcessTree.of(process)
@@ -678,6 +715,9 @@ object ChildProcess:
         close(process.getInputStream)
         close(process.getErrorStream)
         close(process.getOutputStream)
+        group match
+          case Group.Own       => ProcessGroups.release(process.pid())
+          case Group.Inherited => ()
       }
     yield ()
 

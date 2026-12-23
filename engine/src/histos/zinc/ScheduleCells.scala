@@ -38,8 +38,6 @@ private[zinc] final case class CellRun(
     upstreams: Map[ScheduleCells.CellKey, Path],
     hold: ProjectName => UIO[Unit],
     offer: CompileFeed => Unit,
-    /** Completes after this cell's tests when a coverage run must keep their measurements. */
-    after: UIO[Unit] = ZIO.unit,
 )
 
 private[zinc] object ScheduleCells:
@@ -116,12 +114,19 @@ private[zinc] object ScheduleCells:
                 parse(packed),
                 hold,
                 offer,
-                after(name, version, chosen),
               )
             )
-      dependencies(key, byName, names, declared) match
+      val compiled = dependencies(key, byName, names, declared) match
         case Nil  => Step.hermetic[String](info)(body(""))
         case deps => combine(deps).andThenHermetic[String](info)(body)
+      compiled.andThenHermetic[String](
+        StepInfo(
+          StepId.Work(s"after ${name.value} ${version.value} ${chosen.token}"),
+          Chunk.empty,
+          Set.empty,
+          metered = false,
+        )
+      )(packed => after(name, version, chosen).as(packed))
     def combine(deps: List[CellKey]): CellStep =
       deps match
         case head :: Nil  => cell(head)

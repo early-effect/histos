@@ -8,9 +8,6 @@ import zio.{Console, ExitCode, Scope, ZIO, ZIOAppDefault}
 
 /** `java -cp <resolved> histos.pack.Pack`. The shim resolves the coordinate, then this writes the toolchain jar. */
 object Pack extends ZIOAppDefault:
-  override val bootstrap =
-    zio.Runtime.enableLoomBasedExecutor ++ zio.Runtime.enableLoomBasedBlockingExecutor
-
   def run =
     for
       args <- getArgs.map(_.toList)

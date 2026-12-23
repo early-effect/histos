@@ -27,7 +27,7 @@ trait ReleaseFeed:
   def newest(module: MavenModule): IO[FeedError, Option[ShipNumber]]
 
 object ReleaseFeed:
-  val Central: String = "https://repo1.maven.org/maven2"
+  def Central: String = _root_.histos.resolve.MavenCentral.root
 
   /** The Histos launcher a `histos.version` pin selects. */
   val histos: MavenModule = MavenModule(Organization("rocks.earlyeffect"), ArtifactId.trusted("histos"))

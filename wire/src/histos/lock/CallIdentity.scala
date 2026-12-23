@@ -18,8 +18,8 @@ object CallIdentity:
       case Call.Resolve(ResolveAction.Refresh(selectors)) => CommandIdentity.Refresh(selectors)
       case Call.Format(_, _)                              => CommandIdentity.Format
       case Call.PublishCheck(_, _) | Call.PublishLocal(_, _) | Call.PublishWithdraw | Call.PublishSnapshots(_) |
-          Call.PublishRelease(_, _) | Call.PublishPromote(_) | Call.PublishDrop(_) | Call.PublishAssets(_) |
-          Call.PreviewPublishLocal(_) | Call.PreviewPublishSnapshots(_) =>
+          Call.PublishGithub(_) | Call.PublishRelease(_, _) | Call.PublishPromote(_) | Call.PublishDrop(_) |
+          Call.PublishAssets(_) | Call.PreviewPublishLocal(_) | Call.PreviewPublishSnapshots(_) =>
         CommandIdentity.Publish
       case Call.Task(id, _) =>
         PluginTaskId.parse(id) match
@@ -50,6 +50,15 @@ object CallIdentity:
       case Call.Catalog(_)                                => CommandIdentity.Other(CommandToken("complete"))
       case Call.Verify(_)                                 => CommandIdentity.Other(CommandToken("verify"))
       case Call.Alias(name)                               => other(name.value, name.value)
+      case Call.Contributed(tokens) => other(tokens.headOption.getOrElse("contributed"), "contributed")
+      case Call.Coverage(_)         => CommandIdentity.Other(CommandToken("coverage"))
+      case Call.Affected(_)         => CommandIdentity.Other(CommandToken("affected"))
+      case Call.Scalafix(_)         => CommandIdentity.Other(CommandToken("scalafix"))
+      case Call.Doctor(_)           => CommandIdentity.Other(CommandToken("doctor"))
+      case Call.Deps(_)             => CommandIdentity.Other(CommandToken("deps"))
+      case Call.Setup(_)            => CommandIdentity.Other(CommandToken("setup"))
+      case Call.Bump(_)             => CommandIdentity.Other(CommandToken("bump"))
+      case Call.Observe             => CommandIdentity.Other(CommandToken("observe"))
 
   def words(call: Call): List[String] =
     call match
@@ -75,6 +84,7 @@ object CallIdentity:
       case Call.PublishLocal(_, _)                            => List("publish", "local")
       case Call.PublishWithdraw                               => List("publish", "withdraw")
       case Call.PublishSnapshots(_)                           => List("publish", "snapshots")
+      case Call.PublishGithub(_)                              => List("publish", "github")
       case Call.PublishRelease(_, _)                          => List("publish", "release")
       case Call.PublishPromote(_)                             => List("publish", "promote")
       case Call.PublishDrop(_)                                => List("publish", "drop")
@@ -111,8 +121,17 @@ object CallIdentity:
           case CatalogQuery.Modules        => List("complete", "modules")
           case CatalogQuery.Plugins        => List("complete", "plugins")
           case CatalogQuery.Flags(command) => List("complete", "flags", command)
-      case Call.Verify(job) => "verify" :: job.toList.map(_.value)
-      case Call.Alias(name) => List(name.value)
+      case Call.Verify(job)         => "verify" :: job.toList.map(_.value)
+      case Call.Alias(name)         => List(name.value)
+      case Call.Contributed(tokens) => tokens
+      case Call.Coverage(_)         => List("coverage")
+      case Call.Affected(_)         => List("affected")
+      case Call.Scalafix(_)         => List("scalafix")
+      case Call.Doctor(_)           => List("doctor")
+      case Call.Deps(_)             => List("deps")
+      case Call.Setup(_)            => List("setup", "supply-chain")
+      case Call.Bump(_)             => List("bump")
+      case Call.Observe             => List("observe")
 
   def rerun(call: Call, mode: LockMode): String =
     val (command, arguments) = words(call).span(_ != "--")

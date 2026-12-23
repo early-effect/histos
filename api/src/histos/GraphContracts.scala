@@ -25,26 +25,25 @@ private[histos] object GraphContracts:
     val checks  = graph.verify.map(_.run) ++ graph.projectTasks.collect {
       case ProjectTask(_, ProjectAction.Check(run), _, _) => run
     }
-    val problem = checks.flatMap: run =>
-      run match
-        case VerifyRun.BuiltIn(_) | VerifyRun.Plugin(_) | VerifyRun.PluginBeforeTests(_) => Nil
-        case VerifyRun.Tests(selection)                                                  =>
-          selection.targets match
-            case TestTargets.All | TestTargets.Filtered(_) => Nil
-            case TestTargets.Named(first, rest)            =>
-              (first :: rest).flatMap: name =>
-                modules.find(_.name == name) match
-                  case None         => List(ContractFault.TestModule(name))
-                  case Some(module) =>
-                    val platforms = selection.platforms.validate(name, module.platforms) match
-                      case Left(SelectionError.Unsupported(_, platform)) =>
-                        List(ContractFault.TestPlatform(name, platform))
-                      case Left(error) => List(ContractFault.TestSelection(error))
-                      case Right(_)    => Nil
-                    val versions = selection.scala.require(name, module.versions.all) match
-                      case Left(error) => List(ContractFault.TestSelection(error))
-                      case Right(_)    => Nil
-                    platforms ++ versions
+    val problem = checks
+      .flatMap(_.testSelection)
+      .flatMap: selection =>
+        selection.targets match
+          case TestTargets.All | TestTargets.Filtered(_) => Nil
+          case TestTargets.Named(first, rest)            =>
+            (first :: rest).flatMap: name =>
+              modules.find(_.name == name) match
+                case None         => List(ContractFault.TestModule(name))
+                case Some(module) =>
+                  val platforms = selection.platforms.validate(name, module.platforms) match
+                    case Left(SelectionError.Unsupported(_, platform)) =>
+                      List(ContractFault.TestPlatform(name, platform))
+                    case Left(error) => List(ContractFault.TestSelection(error))
+                    case Right(_)    => Nil
+                  val versions = selection.scala.require(name, module.versions.all) match
+                    case Left(error) => List(ContractFault.TestSelection(error))
+                    case Right(_)    => Nil
+                  platforms ++ versions
     problem.headOption.toLeft(()).left.map(BuildError.Contract(_))
 
   private def moduleShapes(modules: List[Module]): Either[BuildError, Unit] =

@@ -323,6 +323,6 @@ end Scheduler
 
 object Scheduler:
   val live: ZLayer[ActionCache & RemoteCache, Nothing, Scheduler] =
-    val histos = Parallelism.live >>> Histos.live
+    val histos = Histos.resident(Parallelism.default)
     (histos ++ ZLayer.service[ActionCache] ++ ZLayer
       .service[RemoteCache]) >>> ZLayer.fromFunction(Scheduler.apply)

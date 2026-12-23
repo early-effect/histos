@@ -266,7 +266,7 @@ object JobYaml:
     val keys       = matrix.flatMap(_.env.map(_._1)).distinct
     val own        = jobEnv(graph, env, secrets, thirdParty).filterNot { case (key, _) => keys.contains(key) }
     val matrixEnv  = keys.map(key => s"      ${key.value}: $${{ matrix.${key.value} }}")
-    val verify     = JobName("verify")
+    val verify     = JobName.trusted(Workflow.VerifyJobName)
     val afterCheck = onCi && (needs.exists(_.key == verify) || JobCheck.defaultPushOnly(cond))
     val required   = if afterCheck then (needs ++ List(verify, JobCheck.MergeTreeJob)).distinctBy(_.key) else needs
     val condition  = if afterCheck then whenVerified(cond, required, policy) else when(cond, needs, policy)
@@ -286,7 +286,7 @@ object JobYaml:
       SupplyYaml.preflight(graph, name.value) ++
       pre.flatMap(action => actionStep(graph.ci, action)) ++
       (if store then Workflow.storeRestore else Nil) ++
-      List(s"      - run: ${quote(runOf(plugin, task))}") ++
+      Workflow.histosRun(runOf(plugin, task)) ++
       upload.toList.flatMap(uploadStep)
 
   private def pages(graph: ProjectGraph, name: JobName, gate: List[String], onCi: Boolean): List[String] =
@@ -319,7 +319,6 @@ object JobYaml:
     )
 
   private[workflow] def dispatch(graph: ProjectGraph, plugin: PluginId, job: SiteArrange)(using RenderingShip): String =
-    val run   = quote(runOf(plugin, job.task))
     val lines = List(
       "name: pages",
       "on:",
@@ -343,8 +342,9 @@ object JobYaml:
       "      pages: write",
       "    steps:",
       s"      - uses: $Checkout",
-    ) ++ CiInstall.steps(graph) ++ SupplyYaml.preflight(graph, "pages") ++ List(
-      s"      - run: $run",
+    ) ++ CiInstall.steps(graph) ++ SupplyYaml.preflight(graph, "pages") ++ Workflow.histosRun(
+      runOf(plugin, job.task)
+    ) ++ List(
       s"      - uses: ${ActionPins.uploadPages.line}",
       "        with:",
       s"          path: ${quote(job.site.dir.value)}",
@@ -377,17 +377,21 @@ object JobYaml:
       case many        => List(s"    needs: [${many.map(_.value).mkString(", ")}]")
 
   private def isVerifyNeed(name: String): Boolean =
-    name.equalsIgnoreCase("verify") || name.equalsIgnoreCase(Workflow.mergeTree)
+    name.equalsIgnoreCase(Workflow.VerifyJobName) || name.equalsIgnoreCase(Workflow.mergeTree)
 
   private def noFailures(names: List[String]): List[String] =
     names.flatMap(name => List(s"needs.$name.result != 'failure'", s"needs.$name.result != 'cancelled'"))
 
   private def whenVerified(cond: Cond, needs: List[JobName], policy: NeedsPolicy): List[String] =
+    val job   = Workflow.VerifyJobName
     val other = needs.map(_.value).filterNot(isVerifyNeed)
     val ready = policy match
       case NeedsPolicy.AllSucceeded => List(Workflow.succeeded(other), Workflow.verified)
       case NeedsPolicy.NoneFailed   =>
-        List("!cancelled()", s"(${Workflow.verified} || (!($OnDefaultPush) && needs.verify.result != 'failure'))") ++
+        List(
+          "!cancelled()",
+          s"(${Workflow.verified} || (!($OnDefaultPush) && needs.$job.result != 'failure'))",
+        ) ++
           noFailures(other)
     Expr.combine(Expr.render(cond), Some(ready.mkString(" && "))).toList.map(text => s"    if: ${quote(text)}")
 

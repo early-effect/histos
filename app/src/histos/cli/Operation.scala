@@ -2,7 +2,7 @@ package histos.cli
 
 import histos.plugin.PluginArgs
 import histos.process.Shells
-import histos.server.{Call, CleanExtent, WatchPolicy}
+import histos.server.{BumpAsk, Call, CleanExtent, CoverageAsk, DepsAsk, DoctorAsk, ProofAsk, SetupAsk, WatchPolicy}
 import histos.task.TaskId
 
 import zio.{UIO, ZIO}
@@ -61,6 +61,9 @@ object Operation:
         else Right(Pending.Program(id.value, platform, args, main, versions))
       case other => plain(other).map(Pending.Ready.apply)
 
+  def plainCall(command: Command): Either[CliParseError, Call] =
+    plain(command)
+
   /** Every command except a module run. A module run is [[Pending.Program]] so the caller fills the shell. */
   private def plain(command: Command): Either[CliParseError, Call] =
     command match
@@ -68,19 +71,69 @@ object Operation:
         Left(CliParseError.WatchCommand("watch does not nest"))
       case Command.Run(_, _, _, _, _) =>
         Left(CliParseError.Rejected)
-      case Command.Mcp | Command.Bsp | Command.Server | Command.Portal | Command.Observe | Command.Reboot |
-          Command.Stop | Command.New(_, _, _) | Command.Init(_, _, _) | Command.Doctor(_, _, _, _, _, _) |
-          Command.Explain(_) | Command.Deps(_) | Command.Setup(_, _, _) | Command.Bump(_, _) | Command.Help(_) |
-          Command.Coverage(_, _, _, _) | Command.ToolchainClient | Command.Completion(_) | Command.Complete(_) |
-          Command.Verify(_) | Command.Update(_, _) =>
+      case Command.Mcp | Command.Bsp | Command.Server | Command.Portal | Command.Reboot | Command.Stop |
+          Command.New(_, _, _, _) | Command.Init(_, _, _) | Command.Explain(_) | Command.Help(_) |
+          Command.ToolchainClient | Command.Completion(_) | Command.Complete(_) | Command.Verify(_) |
+          Command.Update(_, _) =>
         Left(CliParseError.Rejected)
+      case Command.Observe =>
+        Right(Call.Observe)
+      case asked: Command.Coverage =>
+        Right(
+          Call.Coverage(
+            CoverageAsk(
+              asked.projects,
+              asked.floors,
+              asked.excludes.classlikes,
+              asked.excludes.files,
+              asked.scala,
+            )
+          )
+        )
+      case Command.Affected(base) =>
+        Right(Call.Affected(base))
+      case Command.Scalafix(check) =>
+        Right(Call.Scalafix(check))
+      case asked: Command.Doctor =>
+        val (fix, yes) = asked.fix match
+          case histos.doctor.FixMode.Print        => (false, false)
+          case histos.doctor.FixMode.Apply(kinds) =>
+            (true, !kinds.contains(histos.doctor.FixKind.GitHubSetting))
+        Right(
+          Call.Doctor(
+            DoctorAsk(
+              asked.area.map(_.token),
+              asked.form == ReportForm.Json,
+              asked.preflight,
+              fix,
+              yes,
+              asked.detail == DoctorDetail.Verbose,
+              asked.projects,
+            )
+          )
+        )
+      case Command.Deps(action) =>
+        Right(Call.Deps(depsAsk(action)))
+      case Command.Setup(from, write, confirm) =>
+        Right(
+          Call.Setup(
+            SetupAsk(
+              from.map:
+                case histos.supply.SetupSource.Zipx           => "zipx"
+                case histos.supply.SetupSource.Directory(raw) => raw
+              ,
+              write == histos.supply.PolicyWrite.Write,
+              confirm == histos.supply.ZipxConfirm.Delete,
+            )
+          )
+        )
+      case Command.Bump(part, ships) =>
+        Right(Call.Bump(BumpAsk(part, ships)))
       case Command.Version          => Right(Call.Version)
       case Command.Graph            => Right(Call.Graph)
       case Command.Plugin(id, args) => Right(Call.Task(id.render, args))
       case Command.Test(projects, affected, mode, patterns, filter, platforms, versions) =>
         Right(Call.Test(AffectedChoice.selection(projects, affected, platforms, versions), patterns, mode, filter))
-      case Command.Affected(_) =>
-        Left(CliParseError.Rejected)
       case Command.Compile(projects, platforms, versions, sources) =>
         Right(Call.Compile(projects, platforms, versions, sources))
       case Command.Clean(projects, extent) =>
@@ -90,13 +143,15 @@ object Operation:
       case Command.Assembly(modules) =>
         Right(Call.Assembly(modules))
       case Command.PublishCheck(tokens, _) =>
-        Right(Call.PublishCheck(tokens, histos.publish.ProofScope.All))
+        Right(Call.PublishCheck(tokens, ProofAsk.all))
       case Command.PublishLocal(tokens, _) =>
-        Right(Call.PublishLocal(tokens, histos.publish.ProofScope.All))
+        Right(Call.PublishLocal(tokens, ProofAsk.all))
       case Command.PublishWithdraw =>
         Right(Call.PublishWithdraw)
       case Command.PublishSnapshots(tokens) =>
         Right(Call.PublishSnapshots(tokens))
+      case Command.PublishGithub(tokens) =>
+        Right(Call.PublishGithub(tokens))
       case Command.PublishRelease(automatic, tokens) =>
         Right(Call.PublishRelease(tokens, automatic))
       case Command.PublishPromote(id) =>
@@ -134,4 +189,13 @@ object Operation:
         Right(Call.PreviewRun(id.value, platform, main, versions))
       case Command.PreviewPlugin(id) =>
         Right(Call.PreviewRun(id.render, None))
+
+  private def depsAsk(action: DepsAction): DepsAsk =
+    action match
+      case DepsAction.Check                 => DepsAsk.Check
+      case DepsAction.Update(yes, security) => DepsAsk.Update(yes, security)
+      case DepsAction.Audit(report)         => DepsAsk.Audit(report)
+      case DepsAction.Pr(security, open)    => DepsAsk.Pr(security, open)
+      case DepsAction.Alert                 => DepsAsk.Alert
+      case DepsAction.Snapshot(submit)      => DepsAsk.Snapshot(submit)
 end Operation
