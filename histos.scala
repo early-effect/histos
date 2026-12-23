@@ -178,7 +178,7 @@ object build extends HistosBuild:
         )
       )
       .verify(VerifyTask.InProcess(JobName("integration"), VerifyRun.RequiredTests(jvmTests, TagName("integration"))))
-      .projectTasksIn(TaskProjection.Together)
+      .projectTasksIn(TaskProjection.TogetherReplacingStockSuite)
       .resolvers(
         Resolver.Maven(RepositoryUrl("https://central.sonatype.com/repository/maven-snapshots/")),
         Resolver.Central,

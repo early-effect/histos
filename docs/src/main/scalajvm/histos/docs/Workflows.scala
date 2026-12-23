@@ -134,9 +134,16 @@ store in `verify`; it emits `affected` only for a contributed job that needs it.
 Use `VerifyRun.RequiredTests(selection, TagName("unit"))` when a verification
 check must run a tag against JVM ZIO Test suites. It runs in full mode and fails
 unless at least one test passes the selection. An empty selection remains valid
-for the ordinary `histos test` command. `VerifyRun.PrepareToolchain(toolchain)`
-assembles the selected launcher and links its native client before a subsequent
-integration check can use the checkout's artifacts.
+for the ordinary `histos test` command. With `Together`, required tag checks add
+coverage without replacing the stock test job.
+
+Use `TaskProjection.TogetherReplacingStockSuite` when the declared checks are
+intended to replace the stock suite, as in Histos's own build. It uses the same
+folding requirements as `Together`, but also accepts a final `RequiredTests`
+check. The build is responsible for covering every test it intends CI to run.
+`VerifyRun.PrepareToolchain(toolchain)` assembles the selected launcher and links
+its native client before a subsequent integration check can use the checkout's
+artifacts.
 
 For example, when the JVM module `app` depends on `core`:
 

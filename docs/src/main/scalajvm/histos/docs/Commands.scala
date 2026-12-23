@@ -475,9 +475,11 @@ also enables `versions` and `semver-check` (`histos publish check`). `docCheck`
 enables `scaladoc`. Use `withoutVerify(VerifyCheck...)` to omit defaults and
 `projectTask(ProjectTask(...))` to add tasks with typed prerequisites. Tests are
 opt-in. Append `.verify(VerifyTask.InProcess(JobName("test"), VerifyRun.Tests(TestSelection())))`
-to run the full suite after the declared checks. Histos's own build pairs this with
-`TaskProjection.Together`, so the alias starts with `compile --tests` and the later
-checks read that result.
+to run the full suite after the declared checks. With an eligible graph,
+`TaskProjection.Together` folds that full suite into `verify`. Histos's own build
+uses `TaskProjection.TogetherReplacingStockSuite` to fold its required unit and
+integration tag checks instead. In either folded layout, `verify` starts with
+`compile --tests` and the later checks read that result.
 
 Generated split and mixed jobs call `histos verify --job <job-id>` to run that job's
 slice of the same graph. Jobs with cross-job dependencies expect the artifacts and
