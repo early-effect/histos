@@ -610,11 +610,11 @@ place_prebuilt() {
   host=$(host_client)
   [ -n "$host" ] || return 1
   name=$(json_string "$manifest" "$(client_file_key "$host")")
-  sha=$(json_string "$manifest" "$(client_sha_key "$host")")
-  [ -n "$name" ] && [ -n "$sha" ] || return 1
+  prebuilt_sha=$(json_string "$manifest" "$(client_sha_key "$host")")
+  [ -n "$name" ] && [ -n "$prebuilt_sha" ] || return 1
   dest=$dir/histos-client
   jar=$dir/histos.jar
-  if [ -x "$dest" ] && sha_matches "$dest" "$sha" && [ -f "$jar" ] && stamp_matches "$dir" "$jar"; then
+  if [ -x "$dest" ] && sha_matches "$dest" "$prebuilt_sha" && [ -f "$jar" ] && stamp_matches "$dir" "$jar"; then
     return 0
   fi
   tmp=$dir/histos-client.fetch
@@ -626,7 +626,7 @@ place_prebuilt() {
     rm -f "$tmp"
     return 1
   fi
-  if ! sha_matches "$tmp" "$sha"; then
+  if ! sha_matches "$tmp" "$prebuilt_sha"; then
     rm -f "$tmp"
     fail "client checksum did not match"
   fi
