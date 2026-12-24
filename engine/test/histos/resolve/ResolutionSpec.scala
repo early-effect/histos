@@ -84,6 +84,40 @@ object ResolutionSpec extends HistosSpec:
           )
         run.provide(stubbedTraced[Resolve])
       },
+      test("adopt keeps the recorded resolution writable for the next solve") {
+        val run = ZIO.scoped:
+          val graph = Projects(module("example", Jvm)(version).libraryDependencies(library))
+          for
+            root  <- Workspace.work("histos-resolve-adopt")
+            build <- ZIO.fromEither(graph)
+            repositories = Repositories(localRepository(root.resolve("maven")), Nil)
+            cell         = ResolveCell(project, List(library), version, Platform.Jvm, repositories)
+            _       <- stub[Resolve](_.resolve(any[ResolveCell]))(ZIO.succeed(Classpath(Nil, Nil)))
+            service <- ResolutionService.open(root, build)
+            _       <- service.module(cell)
+            _       <- service.adopt(build)
+            again   <- service.module(cell).either
+            report  <- Workspace.readIfPresent(ResolutionService.reportPath(root))
+          yield assertTrue(again.isRight, report.isDefined)
+        run.provide(stubbedTraced[Resolve])
+      },
+      test("a resolution report written before the next solve does not make that solve stale") {
+        val run = ZIO.scoped:
+          val graph = Projects(module("example", Jvm)(version).libraryDependencies(library))
+          for
+            root  <- Workspace.work("histos-resolve-remembered")
+            build <- ZIO.fromEither(graph)
+            repositories = Repositories(localRepository(root.resolve("maven")), Nil)
+            cell         = ResolveCell(project, List(library), version, Platform.Jvm, repositories)
+            heldLock     = DependencyLock(List(Resolve.lockCell(cell, Classpath(Nil, Nil))))
+            _       <- stub[Resolve](_.resolve(any[ResolveCell]))(ZIO.succeed(Classpath(Nil, Nil)))
+            service <- ResolutionService.open(root, build)
+            _       <- Workspace.writeString(ResolutionService.reportPath(root), DependencyLock.render(heldLock))
+            solved  <- service.module(cell).either
+            report  <- Workspace.readString(ResolutionService.reportPath(root))
+          yield assertTrue(solved.isRight, report == DependencyLock.render(heldLock))
+        run.provide(stubbedTraced[Resolve])
+      },
       test("a locked checksum mismatch fails without solving again or rewriting the lock") {
         val run = ZIO.scoped:
           for

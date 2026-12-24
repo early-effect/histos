@@ -99,7 +99,14 @@ object ResolutionService:
         release.set(ScalaRelease.of(graph)) *> {
           selected match
             case Resolution.Solve =>
-              mode.set(selected) *> state.set(DependencyLock(Nil)) *> memory.set(Map.empty)
+              for
+                lock <- Resolve.readStored(file(repo, selected), selected)
+                now  <- Resolve.revision(file(repo, selected))
+                _    <- mode.set(selected)
+                _    <- state.set(lock)
+                _    <- memory.set(Map.empty)
+                _    <- expected.set(now)
+              yield ()
             case Resolution.Lock =>
               Resolve
                 .readStored(file(repo, selected), selected)
@@ -108,7 +115,7 @@ object ResolutionService:
         }
 
     def module(cell: ResolveCell): IO[ResolveError, Classpath] =
-      release.get.flatMap: extra =>
+      refresh *> release.get.flatMap: extra =>
         val asked = ScalaRelease.attach(cell, extra)
         val key   = moduleKey(asked)
         remembered(key).flatMap:
@@ -134,57 +141,61 @@ object ResolutionService:
                   case Left(_)                                    => solveModule(asked, key)
 
     def tool(request: ToolRequest): IO[ResolveError, Classpath] =
-      val key = toolKey(request)
-      remembered(key).flatMap:
-        case Some(classpath) => ZIO.succeed(classpath)
-        case None            =>
-          mode.get
-            .zip(state.get)
-            .flatMap: (selected, lock) =>
-              lock.tools.find(_.id == request.id) match
-                case None if selected == Resolution.Lock => ZIO.fail(ResolveError.NoTool(request.id))
-                case None                                => solveTool(request, key)
-                case Some(held)                          =>
-                  LockedTools.validate(request, held) match
-                    case Left(error) if selected == Resolution.Lock                 => ZIO.fail(error)
-                    case Left(_)                                                    => solveTool(request, key)
-                    case Right(_) if selected == Resolution.Solve && changing(held) =>
-                      solveTool(request, key)
-                    case Right(_) =>
-                      fetch(held.artifacts, held.evictions)
-                        .flatMap(keep(key, _))
-                        .catchSome:
-                          case _: ResolveError.Checksum if selected == Resolution.Solve =>
-                            solveTool(request, key)
+      refresh *> {
+        val key = toolKey(request)
+        remembered(key).flatMap:
+          case Some(classpath) => ZIO.succeed(classpath)
+          case None            =>
+            mode.get
+              .zip(state.get)
+              .flatMap: (selected, lock) =>
+                lock.tools.find(_.id == request.id) match
+                  case None if selected == Resolution.Lock => ZIO.fail(ResolveError.NoTool(request.id))
+                  case None                                => solveTool(request, key)
+                  case Some(held)                          =>
+                    LockedTools.validate(request, held) match
+                      case Left(error) if selected == Resolution.Lock                 => ZIO.fail(error)
+                      case Left(_)                                                    => solveTool(request, key)
+                      case Right(_) if selected == Resolution.Solve && changing(held) =>
+                        solveTool(request, key)
+                      case Right(_) =>
+                        fetch(held.artifacts, held.evictions)
+                          .flatMap(keep(key, _))
+                          .catchSome:
+                            case _: ResolveError.Checksum if selected == Resolution.Solve =>
+                              solveTool(request, key)
+      }
 
     def plugin(
         dependency: Dep,
         link: LinkStrategy,
         repositories: Repositories,
     ): IO[ResolveError, Classpath] =
-      val key = pluginKey(dependency, link)
-      remembered(key).flatMap:
-        case Some(classpath) => ZIO.succeed(classpath)
-        case None            =>
-          mode.get
-            .zip(state.get)
-            .flatMap: (selected, lock) =>
-              PluginCells.locate(lock, dependency) match
-                case Right(held) if held.link == link && sameFacts(held, dependency) =>
-                  fetch(held.artifacts, Nil)
-                    .flatMap(keep(key, _))
-                    .catchSome:
-                      case _: ResolveError.Checksum if selected == Resolution.Solve =>
-                        solvePlugin(dependency, link, repositories, key)
-                case Left(error) if selected == Resolution.Lock =>
-                  ZIO.fail(ResolveError.Plugin(error))
-                case Right(_) if selected == Resolution.Lock =>
-                  ZIO.fail(
-                    ResolveError.Plugin(
-                      PluginLoadError.Unlocked(histos.plugin.PluginCoordinate.Published(dependency).render)
+      refresh *> {
+        val key = pluginKey(dependency, link)
+        remembered(key).flatMap:
+          case Some(classpath) => ZIO.succeed(classpath)
+          case None            =>
+            mode.get
+              .zip(state.get)
+              .flatMap: (selected, lock) =>
+                PluginCells.locate(lock, dependency) match
+                  case Right(held) if held.link == link && sameFacts(held, dependency) =>
+                    fetch(held.artifacts, Nil)
+                      .flatMap(keep(key, _))
+                      .catchSome:
+                        case _: ResolveError.Checksum if selected == Resolution.Solve =>
+                          solvePlugin(dependency, link, repositories, key)
+                  case Left(error) if selected == Resolution.Lock =>
+                    ZIO.fail(ResolveError.Plugin(error))
+                  case Right(_) if selected == Resolution.Lock =>
+                    ZIO.fail(
+                      ResolveError.Plugin(
+                        PluginLoadError.Unlocked(histos.plugin.PluginCoordinate.Published(dependency).render)
+                      )
                     )
-                  )
-                case _ => solvePlugin(dependency, link, repositories, key)
+                  case _ => solvePlugin(dependency, link, repositories, key)
+      }
 
     /** The locked direct is this dependency. A different kind, exclusion list, or series is a different solve. */
     private def sameFacts(held: LockedPlugin, dependency: Dep): Boolean =
@@ -336,6 +347,21 @@ object ResolutionService:
 
     private def keep(key: String, classpath: Classpath): UIO[Classpath] =
       memory.update(_.updated(key, classpath)).as(classpath)
+
+    private def refresh: IO[ResolveError, Unit] =
+      if !persist then ZIO.unit
+      else
+        mode.get.flatMap: selected =>
+          val path = ResolutionService.file(repo, selected)
+          for
+            base <- expected.get
+            now  <- Resolve.revision(path)
+            _    <- ZIO.whenDiscard(now != base):
+              Resolve
+                .readStored(path, selected)
+                .flatMap: stored =>
+                  state.set(stored) *> memory.set(Map.empty) *> expected.set(now)
+          yield ()
 
     private def save: IO[ResolveError, Unit] =
       mode.get.flatMap: selected =>

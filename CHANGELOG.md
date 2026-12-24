@@ -1,6 +1,11 @@
 # Changelog
 
-## 0.14.1-SNAPSHOT
+## 0.14.2-SNAPSHOT
+
+- A solve reloads `.histos/resolution` when supply-chain wrote that report after the server opened. Scaladoc no longer fails with a stale resolution.
+- Generated jobs install the declared JDK floor. The macOS client release needs that floor because the runner image ships an older Java.
+
+## 0.14.1
 
 - A compile cache hit rebuilds the cell when the recorded class files, NIR, or product digest are no longer on disk.
 
