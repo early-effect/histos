@@ -67,14 +67,13 @@ A release pin is a ship number. The shim runs that release.
 
 A line pointer is `<ship>-SNAPSHOT`. The shim reads
 `channel-<ship>-SNAPSHOT` and runs the timestamp that file names now. `publish snapshots`
-moves that file.
+moves that file. Dist keeps one snapshot manifest for that line, and the link kit is
+named by its sha256.
 
-A commit coordinate is `<ship>-<12 hex>-SNAPSHOT`. The shim reads the channel file for
-that coordinate and runs the timestamp stored for that commit. Publishing the coordinate
-does not move the line pointer.
+A commit coordinate stays on Maven. Dist does not keep a channel file for each commit.
 
-A revision is a timestamp, `<ship>-yyyyMMdd.HHmmss-<n>`. The shim runs that build. It does
-not read a channel file. A commit is not a revision.
+A revision is a timestamp, `<ship>-yyyyMMdd.HHmmss-<n>`. Dist serves that timestamp only
+while it is the one the line pointer names now.
 
 `histos update` asks Coursier and then launches that toolchain. A floating
 `<ship>-SNAPSHOT` pin is left as written. Coursier still resolves that pointer when the

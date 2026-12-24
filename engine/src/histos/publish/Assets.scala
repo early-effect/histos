@@ -116,6 +116,12 @@ trait Assets:
     */
   def delete(tag: String, name: String): IO[AssetError, Unit]
 
+  /** Every asset name on the release. The list walks every page. */
+  def names(tag: String): IO[AssetError, List[String]]
+
+  /** The bytes of one asset. None when that name is not on the release. */
+  def download(tag: String, name: String): IO[AssetError, Option[Chunk[Byte]]]
+
   /** Delete the name when it is already on the release, then upload. GitHub answers 422 when that name is still there.
     * One refusal is deleted and uploaded once more. A name past the first page is still that asset.
     */
@@ -164,6 +170,39 @@ private final class AssetClient(
           case Some(asset) => erase(asset)
           case None        => ZIO.unit,
     )
+
+  def names(tag: String): IO[AssetError, List[String]] =
+    lookup(tag).flatMap(id => namesPage(id, 1, Nil))
+
+  def download(tag: String, name: String): IO[AssetError, Option[Chunk[Byte]]] =
+    lookup(tag).flatMap: id =>
+      listed(id, name).flatMap:
+        case None        => ZIO.succeed(None)
+        case Some(asset) => fetch(asset).map(Some(_))
+
+  private def namesPage(id: String, number: Int, seen: List[String]): IO[AssetError, List[String]] =
+    if number > PageLimit then ZIO.fail(AssetError.Inventory)
+    else
+      val url = (api.root / "repos" / repository.owner / repository.name / "releases" / id / "assets")
+        .copy(query = QueryParams.of("per_page" -> PageSize.toString, "page" -> number.toString))
+      exchange(Method.GET, url, Body.empty).flatMap: response =>
+        response.status.code match
+          case 200 =>
+            pageNames(response).flatMap: (found, count) =>
+              nextPage(response.header("Link"), number, count) match
+                case Some(page) => namesPage(id, page, seen ++ found)
+                case None       => ZIO.succeed(seen ++ found)
+          case 404       => ZIO.succeed(seen)
+          case 401 | 403 => ZIO.fail(AssetError.Unauthorized)
+          case code      => ZIO.fail(AssetError.Status(code))
+
+  private def pageNames(response: Response): IO[AssetError, (List[String], Int)] =
+    response.body.strict match
+      case Some(bytes) =>
+        val body = new String(bytes.toArray, java.nio.charset.StandardCharsets.UTF_8)
+        val rows = objects(body)
+        ZIO.succeed(rows.flatMap(obj => field(obj, "name")) -> rows.length)
+      case None => ZIO.fail(AssetError.Inventory)
 
   private def lookup(tag: String): IO[AssetError, String] =
     val url = api.root / "repos" / repository.owner / repository.name / "releases" / "tags" / tag
@@ -263,6 +302,24 @@ private final class AssetClient(
         case 204 | 404 => ZIO.unit
         case 401 | 403 => ZIO.fail(AssetError.Unauthorized)
         case code      => ZIO.fail(AssetError.Status(code))
+
+  private def fetch(asset: String): IO[AssetError, Chunk[Byte]] =
+    val url     = api.root / "repos" / repository.owner / repository.name / "releases" / "assets" / asset
+    val headers = Headers.empty
+      .add("Authorization", bearer)
+      .add("User-Agent", "histos")
+      .add("Accept", "application/octet-stream")
+    client
+      .batched(Request(Method.GET, url, headers, Body.empty))
+      .mapError(error => AssetError.Transport(TransportFaults.from(error)))
+      .flatMap: response =>
+        response.status.code match
+          case 200 =>
+            response.body.strict match
+              case Some(bytes) => ZIO.succeed(bytes)
+              case None        => ZIO.fail(AssetError.Report)
+          case 401 | 403 => ZIO.fail(AssetError.Unauthorized)
+          case code      => ZIO.fail(AssetError.Status(code))
 
   private def post(id: String, name: String, bytes: Chunk[Byte]): IO[AssetError, Unit] =
     val url = (uploads.root / "repos" / repository.owner / repository.name / "releases" / id / "assets")

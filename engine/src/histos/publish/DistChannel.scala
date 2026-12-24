@@ -22,17 +22,17 @@ final case class ChannelPlan(
     kit: Boolean,
 )
 
-/** The shim reads `channel-<version>` from the existing `dist` release for a pin that ends in `-SNAPSHOT`. The body is
-  * the timestamp Maven stored for that coordinate. The manifest names that timestamped module, and the link kit uses
-  * the same timestamp. A stored commit coordinate uploads `channel-<ship>-<sha>-SNAPSHOT` and does not move the pointer
-  * channel. A ship that names `.toolchain` uploads [[DistLayout.BuiltKit]]. A missing kit is refused before a token.
+/** The shim reads `channel-<version>` from the existing `dist` release for a line pointer. The body is the timestamp
+  * Maven stored. The snapshot manifest is `<ship>-SNAPSHOT-manifest.json` and names that timestamp. The link kit is
+  * `kit-<sha256>.zip`. A commit coordinate stays on Maven and does not add a dist channel. A ship that names
+  * `.toolchain` uploads [[DistLayout.BuiltKit]]. A missing kit is refused before a token. After the upload, names that
+  * are not the live set are deleted.
   */
 object DistChannel:
   val Tag: String = "dist"
 
-  /** Asset publishes that end in `-SNAPSHOT`: the pointer, and the stored `<ship>-<sha>-SNAPSHOT`. A ship with two
-    * assets is refused when one of those modules published either. The pointer channel is planned only when this
-    * publish wrote the pointer.
+  /** The line pointer `<ship>-SNAPSHOT`. A commit coordinate does not get a dist channel. A ship with two assets is
+    * refused when one of those modules published the pointer.
     */
   def plan(graph: ProjectGraph, modules: List[PublishedModule]): Either[LocalPublishError, List[ChannelPlan]] =
     val ships = modules.foldLeft(List.empty[ShipName]): (seen, module) =>
@@ -87,9 +87,9 @@ object DistChannel:
           noted  <- ZIO.foreach(plans)(plan => send(repo, access, bases, plan, lines))
         yield noted
 
-  /** The link kit, the manifest, and last the channel body, in upload order. `coordinate` is the pin (`<ship>-SNAPSHOT`
-    * or `<ship>-<sha>-SNAPSHOT`). The channel goes last so it never names a manifest that is not up yet. `pin.revision`
-    * is the timestamp Maven stored.
+  /** The link kit, the snapshot manifest, and last the channel body, in upload order. `coordinate` is the line pointer
+    * `<ship>-SNAPSHOT`. The kit name is its sha256. The channel goes last so it never names a manifest that is not up
+    * yet. `pin.revision` is the timestamp Maven stored.
     */
   def files(
       coordinate: String,
@@ -97,13 +97,23 @@ object DistChannel:
       pin: DistLayout.MavenPin,
       kit: Option[Chunk[Byte]],
   ): List[(String, Chunk[Byte])] =
-    val named    = kit.map(bytes => DistLayout.kit(revision) -> DistLayout.sha256(bytes.toArray))
+    val named = kit.map: bytes =>
+      val sha = DistLayout.sha256(bytes.toArray)
+      DistLayout.kit(sha) -> sha
     val manifest = DistLayout.manifestJson(revision, pin, named)
-    kit.toList.map(bytes => DistLayout.kit(revision) -> bytes) ++
-      List(
-        DistLayout.manifest(revision)  -> text(manifest),
-        DistLayout.channel(coordinate) -> text(revision + "\n"),
-      )
+    val packed   = kit.toList.flatMap: bytes =>
+      named.toList.map((name, _) => name -> bytes)
+    packed ++ List(
+      DistLayout.manifest(coordinate) -> text(manifest),
+      DistLayout.channel(coordinate)  -> text(revision + "\n"),
+    )
+
+  /** Names `dist` keeps: this upload, the current shim, and the newest stable ship already on the release. */
+  def keep(uploaded: Set[String], existing: List[String], shimSha: String): Set[String] =
+    uploaded ++ Set(DistLayout.Shim, DistLayout.ShimSha, DistLayout.pinnedShim(shimSha)) ++ stable(existing)
+
+  def stale(existing: List[String], kept: Set[String]): List[String] =
+    existing.filterNot(kept.contains).distinct
 
   /** [[files]] plus `shim-<sha256>`, `shim`, and `shim.sha256` when this repository publishes a shim. The channel stays
     * last. No shim leaves the list alone.
@@ -180,8 +190,83 @@ object DistChannel:
 
   private def channel(revision: String): Boolean =
     Revision.parse(revision) match
-      case Right(Revision.Pointer(_) | Revision.Snapshot(_)) => true
-      case _                                                 => false
+      case Right(Revision.Pointer(_)) => true
+      case _                          => false
+
+  private def stable(existing: List[String]): Set[String] =
+    newest(existing) match
+      case None          => Set.empty
+      case Some(version) =>
+        existing
+          .filter: name =>
+            name == DistLayout.manifest(version) ||
+              name == s"$version-client-kit.zip" ||
+              name.startsWith(s"$version-histos-client-") ||
+              name == DistLayout.client(DistLayout.ClientHost.LinuxX86_64) ||
+              name == DistLayout.client(DistLayout.ClientHost.LinuxAarch64) ||
+              name == DistLayout.client(DistLayout.ClientHost.MacosAarch64)
+          .toSet
+
+  private def stableKit(assets: Assets, existing: List[String]): IO[AssetError, Set[String]] =
+    newest(existing) match
+      case None          => ZIO.succeed(Set.empty)
+      case Some(version) =>
+        assets
+          .download(Tag, DistLayout.manifest(version))
+          .map:
+            case None        => Set.empty
+            case Some(bytes) =>
+              val text = new String(bytes.toArray, StandardCharsets.UTF_8)
+              jsonField(text, "clientKit").toSet
+
+  private def jsonField(body: String, name: String): Option[String] =
+    val key = s""""$name""""
+    val at  = body.indexOf(key)
+    if at < 0 then None
+    else
+      val rest  = body.substring(at + key.length).dropWhile(char => char.isWhitespace || char == ':')
+      val start = rest.stripPrefix("\"")
+      val end   = start.indexOf('"')
+      if rest.startsWith("\"") && end >= 0 then Some(start.take(end)) else None
+
+  private def newest(existing: List[String]): Option[String] =
+    existing.flatMap(stableVersion).maxByOption(rank)
+
+  private def stableVersion(name: String): Option[String] =
+    val suffix = "-manifest.json"
+    if !name.endsWith(suffix) then None
+    else
+      val version = name.dropRight(suffix.length)
+      version.split('.') match
+        case Array(major, minor, patch)
+            if major.forall(_.isDigit) && minor.forall(_.isDigit) && patch.forall(_.isDigit) =>
+          Some(version)
+        case _ => None
+
+  private def rank(version: String): (Int, Int, Int) =
+    version.split('.') match
+      case Array(major, minor, patch) =>
+        (major.toIntOption.getOrElse(0), minor.toIntOption.getOrElse(0), patch.toIntOption.getOrElse(0))
+      case _ => (0, 0, 0)
+
+  private def pruneBefore(
+      access: AssetAccess.Access,
+      bases: AssetAccess.Bases,
+      files: List[(String, Chunk[Byte])],
+  ): IO[LocalPublishError, Unit] =
+    val uploaded = files.map(_._1).toSet
+    val shimSha  = uploaded.collectFirst:
+      case name if name.startsWith("shim-") && name != DistLayout.ShimSha => name.drop(5)
+    ZIO
+      .serviceWithZIO[Assets]: assets =>
+        assets
+          .names(Tag)
+          .flatMap: existing =>
+            stableKit(assets, existing).flatMap: kits =>
+              val kept = keep(uploaded, existing, shimSha.getOrElse("")) ++ kits
+              ZIO.foreachDiscard(stale(existing, kept))(assets.delete(Tag, _))
+      .provide(Assets.layer(bases.api, bases.uploads, access.token, access.repository))
+      .mapError(error => LocalPublishError.Stock(error.message))
 
   private def assets(repo: Path, plans: List[ChannelPlan]): Either[LocalPublishError, Unit] =
     plans.foldLeft[Either[LocalPublishError, Unit]](Right(())): (acc, plan) =>
@@ -218,8 +303,10 @@ object DistChannel:
       unique <- ZIO.fromEither(timestamp(plan, lines))
       kit    <- kitBytes(repo, plan)
       shim   <- readShim(repo)
-      pin = DistLayout.MavenPin(plan.group, plan.artifact, unique)
-      _ <- replace(access, bases, plan, payload(plan.revision, unique, pin, kit, shim))
+      pin   = DistLayout.MavenPin(plan.group, plan.artifact, unique)
+      files = payload(plan.revision, unique, pin, kit, shim)
+      _ <- pruneBefore(access, bases, files)
+      _ <- replace(access, bases, plan, files)
     yield s"${plan.ship.value} dist ${DistLayout.channel(plan.revision)} $unique"
 
   private def timestamp(plan: ChannelPlan, lines: List[String]): Either[LocalPublishError, String] =

@@ -225,6 +225,8 @@ resolve_channel() {
   fi
   case $channel in
     *-SNAPSHOT)
+      printf '%s' "$channel" | awk '/^[0-9]+\.[0-9]+\.[0-9]+-SNAPSHOT$/ { ok = 1 } END { exit !ok }' \
+        || fail "dist keeps the line pointer, not $channel"
       cache=$home/channels/$channel
       if cached=$(cached_channel "$cache"); then
         printf '%s' "$cached"
@@ -396,13 +398,30 @@ copy_asset() {
   mkdir -p "$(dirname "$dest")"
   cp "$src" "$dest"
 }
+# A line pointer resolves to a timestamp. Dist keeps one snapshot manifest for that line.
+manifest_name() {
+  selected=$1
+  case $selected in
+    [0-9]*.[0-9]*.[0-9]*)
+      case $selected in
+        *-SNAPSHOT) printf '%s-manifest.json' "$selected" ;;
+        [0-9]*.[0-9]*.[0-9]*-[0-9][0-9][0-9][0-9][0-9][0-9][0-9][0-9].[0-9][0-9][0-9][0-9][0-9][0-9]-[0-9]*)
+          line=${selected%%-[0-9]*}
+          printf '%s-SNAPSHOT-manifest.json' "$line"
+          ;;
+        *) printf '%s-manifest.json' "$selected" ;;
+      esac
+      ;;
+    *) printf '%s-manifest.json' "$selected" ;;
+  esac
+}
 place_manifest() {
   selected=$1
   dest=$2
   if [ -n "${HISTOS_ASSETS:-}" ]; then
     copy_asset manifest.json "$dest"
   else
-    fetch "$dist/$selected-manifest.json" "$dest"
+    fetch "$dist/$(manifest_name "$selected")" "$dest"
   fi
 }
 place_jar() {
@@ -566,7 +585,7 @@ ensure_toolchain() {
   if [ ! -f "$manifest" ] || [ "$(json_string "$manifest" version)" != "$selected" ]; then
     place_manifest "$selected" "$manifest"
   fi
-  [ "$(json_string "$manifest" version)" = "$selected" ] || fail "manifest version is not $selected"
+  [ "$(json_string "$manifest" version)" = "$selected" ] || [ "$(json_string "$manifest" revision)" = "$selected" ] || fail "manifest version is not $selected"
   # A local asset manifest can move while the version id stays. Replace it before the jar is checked.
   if [ -n "${HISTOS_ASSETS:-}" ] && [ -f "${HISTOS_ASSETS}/manifest.json" ] && [ -f "$manifest" ]; then
     if ! same_pin "$manifest" "${HISTOS_ASSETS}/manifest.json"; then

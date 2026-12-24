@@ -23,7 +23,10 @@ object DistLayout:
 
   def jar(version: String): String = s"$version-histos.jar"
 
-  def kit(version: String): String = s"$version-client-kit.zip"
+  /** Content-addressed link kit. The same bytes keep the same name. */
+  def kit(sha: String): String = s"kit-$sha.zip"
+
+  def client(host: ClientHost): String = s"histos-client-${host.token}"
 
   /** Hosts a release links and uploads. Other machines keep the jar, or link from the kit. */
   enum ClientHost:
@@ -44,9 +47,6 @@ object DistLayout:
       case LinuxAarch64 => "clientLinuxAarch64Sha256"
       case MacosAarch64 => "clientMacosAarch64Sha256"
   end ClientHost
-
-  def client(version: String, host: ClientHost): String =
-    s"$version-histos-client-${host.token}"
 
   /** One prebuilt `histos-client` named on the version manifest. */
   final case class ClientAsset(host: ClientHost, name: String, sha256: String)
