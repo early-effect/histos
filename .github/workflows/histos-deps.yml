@@ -39,7 +39,7 @@ jobs:
         with:
           distribution: temurin
           java-version: "25"
-      - uses: early-effect/histos/.github/actions/setup@5b0d728e6d96ce3f2b4c5fc8ace4b492d9051e81 # 5b0d728e6d96ce3f2b4c5fc8ace4b492d9051e81
+      - uses: early-effect/histos/.github/actions/setup@9abcf03f81aee01eb90fed9346a8abe7062b2f98 # 9abcf03f81aee01eb90fed9346a8abe7062b2f98
       - run: "./histos deps update --yes"
       - run: "./histos resolve --update"
       - run: "./histos workflow --update"
