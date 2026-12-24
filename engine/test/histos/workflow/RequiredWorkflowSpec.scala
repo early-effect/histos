@@ -121,7 +121,7 @@ object RequiredWorkflowSpec extends HistosSpec:
           assertTrue(
             before(macos, "OpenJDK25U-jdk_aarch64_mac_hotspot_25.0.5.1_2.tar.gz", "toolchain client"),
             macos.exists(_.contains("JAVA_HOME=")),
-            macos.exists(_.contains("java -Xmx4g --enable-native-access=ALL-UNNAMED -jar")),
+            macos.exists(_.contains("java -Xmx6g --enable-native-access=ALL-UNNAMED -jar")),
             macos.contains("    needs: [client-kit]"),
             macos.exists(_.contains("client: \"false\"")),
             before(macos, "client: \"false\"", "LLVM-21.1.8-macOS-ARM64.tar.xz"),

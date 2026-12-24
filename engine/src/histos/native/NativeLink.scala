@@ -375,12 +375,13 @@ object NativeLink:
       case _ => None
 
   /** The linker JVM is a fresh environment. Linux clang finds `ld` on `PATH`. An empty environment makes that exec
-    * fail.
+    * fail. Darwin LLVM clang finds the SDK from `SDKROOT`.
     */
   private[histos] def linkerEnv(env: Map[String, String]): Map[String, String] =
-    env.get("PATH").filter(_.nonEmpty) match
-      case Some(path) => Map("PATH" -> path)
-      case None       => Map.empty
+    List("PATH", "SDKROOT", "DEVELOPER_DIR")
+      .flatMap: key =>
+        env.get(key).filter(_.nonEmpty).map(key -> _)
+      .toMap
 
   /** Compiles the bridge against this revision's tools, then links in a child JVM.
     */
