@@ -351,6 +351,8 @@ the Histos pin.
 `histos publish release` publishes the number on the ship's `.next`. It runs only when
 `HISTOS_SESSION=release`. `--automatic` publishes and waits until the portal reports the
 deployment published. Central shows that deployment as `organization ship version`.
+A generated release for a toolchain ship compiles the link kit, links the Linux and
+macOS clients, and publishes to Sonatype only after those binaries exist.
 """
     ),
     section("publish assets")(

@@ -215,6 +215,16 @@ GitHub Actions.
 """,
       cite[histos.plugin.SitePublish].signature,
     ),
+    section("A toolchain release builds the clients first")(
+      md"""
+A catalog with a ship gets `histos-release.yml`. You run it from the Actions tab.
+A toolchain ship compiles the link kit, then links `histos-client` for Linux x86_64,
+Linux aarch64, and macOS aarch64. Sonatype publish runs only after those three
+binaries exist. The install job then uploads the kit, the binaries, and the shim
+to the `dist` release.
+""",
+      cite[histos.version.Ship](_.toolchain),
+    ),
     section("A library ship publishes snapshots")(
       md"""
 A catalog with a ship gets `histos-snapshots.yml`. You run it from the Actions tab.

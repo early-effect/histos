@@ -3,6 +3,7 @@
 ## 0.14.3-SNAPSHOT
 
 - A generated job installs Node before Histos starts. A preflight that starts the daemon no longer keeps the runner's older Node.
+- The release workflow builds the Linux and macOS clients before it publishes the ship to Sonatype.
 
 ## 0.14.2
 
