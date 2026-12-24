@@ -95,7 +95,7 @@ jobs:
         with:
           distribution: temurin
           java-version: "25"
-      - uses: early-effect/histos/.github/actions/setup@10e8b87a4770d9eee35171086d17609e52a81066 # 10e8b87a4770d9eee35171086d17609e52a81066
+      - uses: early-effect/histos/.github/actions/setup@0a1e1b04898a43b5dfc88e28e844b1fc96b26c5d # 0a1e1b04898a43b5dfc88e28e844b1fc96b26c5d
       - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         id: llvm
         with:
@@ -186,7 +186,7 @@ jobs:
         with:
           distribution: temurin
           java-version: "25"
-      - uses: early-effect/histos/.github/actions/setup@10e8b87a4770d9eee35171086d17609e52a81066 # 10e8b87a4770d9eee35171086d17609e52a81066
+      - uses: early-effect/histos/.github/actions/setup@0a1e1b04898a43b5dfc88e28e844b1fc96b26c5d # 0a1e1b04898a43b5dfc88e28e844b1fc96b26c5d
       - uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         id: store
         with:
@@ -227,7 +227,7 @@ jobs:
         with:
           distribution: temurin
           java-version: "25"
-      - uses: early-effect/histos/.github/actions/setup@10e8b87a4770d9eee35171086d17609e52a81066 # 10e8b87a4770d9eee35171086d17609e52a81066
+      - uses: early-effect/histos/.github/actions/setup@0a1e1b04898a43b5dfc88e28e844b1fc96b26c5d # 0a1e1b04898a43b5dfc88e28e844b1fc96b26c5d
       - run: "./histos deps snapshot --submit"
         env:
           GH_TOKEN: ${{ github.token }}
