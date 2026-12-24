@@ -58,11 +58,64 @@ object CiInstall:
   def jdk(floor: Option[histos.JdkFloor]): List[String] =
     floor.toList.flatMap: version =>
       List(
-        s"      - uses: ${ActionPins.setupJava.line}",
+        s"      - uses: ${ActionPins.cache.line}",
         "        with:",
-        "          distribution: temurin",
-        s"          java-version: ${quote(version.value.toString)}",
+        "          path: ${{ runner.temp }}/jdk",
+        s"          key: temurin-${version.value}-$TemurinVersion-$${{ runner.os }}-$${{ runner.arch }}",
+        "      - run: |",
+        "          set -eu",
+        "          dir=\"${{ runner.temp }}/jdk\"",
+        "          os=$(uname -s)",
+        "          arch=$(uname -m)",
+        "          case \"$os-$arch\" in",
+        "            Linux-x86_64|Linux-amd64)",
+        s"              archive=$TemurinLinuxX64",
+        s"              expected=$TemurinLinuxX64Sha",
+        "              ;;",
+        "            Linux-aarch64|Linux-arm64)",
+        s"              archive=$TemurinLinuxAarch64",
+        s"              expected=$TemurinLinuxAarch64Sha",
+        "              ;;",
+        "            Darwin-arm64|Darwin-aarch64)",
+        s"              archive=$TemurinMacAarch64",
+        s"              expected=$TemurinMacAarch64Sha",
+        "              ;;",
+        "            *)",
+        "              echo \"histos: no Temurin JDK archive for $os-$arch\" >&2",
+        "              exit 1",
+        "              ;;",
+        "          esac",
+        "          if [ ! -x \"$dir/bin/java\" ] && [ ! -x \"$dir/Contents/Home/bin/java\" ]; then",
+        "            mkdir -p \"$dir\"",
+        s"            curl -fsSL $TemurinBase/$TemurinTag/$$archive -o $$dir/jdk.tar.gz",
+        "            got=$(openssl dgst -sha256 \"$dir/jdk.tar.gz\" | awk '{print $NF}')",
+        "            [ \"$got\" = \"$expected\" ] || { echo \"temurin checksum mismatch\" >&2; exit 1; }",
+        "            tar -xzf \"$dir/jdk.tar.gz\" -C \"$dir\" --strip-components=1",
+        "            rm \"$dir/jdk.tar.gz\"",
+        "          fi",
+        "          if [ -x \"$dir/Contents/Home/bin/java\" ]; then",
+        "            home=\"$dir/Contents/Home\"",
+        "          else",
+        "            home=\"$dir\"",
+        "          fi",
+        "          test -x \"$home/bin/java\"",
+        "          echo \"JAVA_HOME=$home\" >> \"$GITHUB_ENV\"",
+        "          echo \"$home/bin\" >> \"$GITHUB_PATH\"",
+        "          \"$home/bin/java\" -version",
       )
+
+  private val TemurinVersion: String      = "25.0.5.1"
+  private val TemurinTag: String          = "jdk-25.0.5.1%2B2"
+  private val TemurinBase: String         = "https://github.com/adoptium/temurin25-binaries/releases/download"
+  private val TemurinLinuxX64: String     = "OpenJDK25U-jdk_x64_linux_hotspot_25.0.5.1_2.tar.gz"
+  private val TemurinLinuxAarch64: String = "OpenJDK25U-jdk_aarch64_linux_hotspot_25.0.5.1_2.tar.gz"
+  private val TemurinMacAarch64: String   = "OpenJDK25U-jdk_aarch64_mac_hotspot_25.0.5.1_2.tar.gz"
+  private val TemurinLinuxX64Sha: String  =
+    "760f91b22c3efc9bd1b64ff950598231be82928cc807e30691a0e7a2995a62c0"
+  private val TemurinLinuxAarch64Sha: String =
+    "c37879e0d08eeb1baa69fcbb7758cd455b7b1c0ceab1e2a136ccb1713c530984"
+  private val TemurinMacAarch64Sha: String =
+    "248353ea41be39d5d2c1c67c7ce0ae4d1668966aacd0c5308464bc1be42f677b"
 
   private def caches(graph: ProjectGraph, save: Boolean, client: ClientSetup)(using
       ship: RenderingShip

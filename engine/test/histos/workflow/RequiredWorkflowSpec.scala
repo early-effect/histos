@@ -119,7 +119,8 @@ object RequiredWorkflowSpec extends HistosSpec:
           val kit     = job(workflowJobs(release), "client-kit")
           val publish = job(workflowJobs(release), "release-fixture")
           assertTrue(
-            before(macos, "java-version: \"25\"", "toolchain client"),
+            before(macos, "OpenJDK25U-jdk_aarch64_mac_hotspot_25.0.5.1_2.tar.gz", "toolchain client"),
+            macos.exists(_.contains("JAVA_HOME=")),
             macos.exists(_.contains("java -Xmx4g --enable-native-access=ALL-UNNAMED -jar")),
             macos.contains("    needs: [client-kit]"),
             macos.exists(_.contains("client: \"false\"")),
