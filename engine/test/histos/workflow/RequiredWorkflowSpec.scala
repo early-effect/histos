@@ -127,7 +127,7 @@ object RequiredWorkflowSpec extends HistosSpec:
             before(publish, "needs: [client-linux-x86_64", "./histos publish release fixture"),
             release.contains("kit-$kit_sha.zip"),
             release.contains("histos-client-linux-x86_64"),
-            macos.exists(_.contains("runs-on: macos-latest")) || release.contains("    runs-on: macos-latest"),
+            macos.contains("    runs-on: macos-15"),
           )
       },
       test(
