@@ -659,7 +659,7 @@ object Workflow:
       "      contents: read",
       "    steps:",
       s"      - uses: $Checkout",
-    ) ++ CiInstall.steps(graph) ++ List(
+    ) ++ CiInstall.jarSteps(graph) ++ List(
       s"      - uses: ${ActionPins.cache.line}",
       "        with:",
       "          path: ${{ runner.temp }}/llvm",

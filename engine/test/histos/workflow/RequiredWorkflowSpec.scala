@@ -122,6 +122,8 @@ object RequiredWorkflowSpec extends HistosSpec:
             before(macos, "java-version: \"25\"", "toolchain client"),
             macos.exists(_.contains("java -Xmx4g --enable-native-access=ALL-UNNAMED -jar")),
             macos.contains("    needs: [client-kit]"),
+            macos.exists(_.contains("client: \"false\"")),
+            before(macos, "client: \"false\"", "LLVM-21.1.8-macOS-ARM64.tar.xz"),
             kit.exists(_.contains("./histos publish local fixture")),
             publish.contains("    needs: [client-linux-x86_64, client-linux-aarch64, client-macos-aarch64]"),
             before(publish, "needs: [client-linux-x86_64", "./histos publish release fixture"),
