@@ -62,7 +62,7 @@ jobs:
         with:
           distribution: temurin
           java-version: "25"
-      - uses: early-effect/histos/.github/actions/setup@9abcf03f81aee01eb90fed9346a8abe7062b2f98 # 9abcf03f81aee01eb90fed9346a8abe7062b2f98
+      - uses: early-effect/histos/.github/actions/setup@10e8b87a4770d9eee35171086d17609e52a81066 # 10e8b87a4770d9eee35171086d17609e52a81066
       - id: authorized
         env:
           GH_TOKEN: ${{ github.token }}
