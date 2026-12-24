@@ -289,7 +289,7 @@ object PublishRun:
       module: PublishedModule,
   ): IO[LocalPublishError, Unit] =
     val install = repo.resolve("dist").resolve("install")
-    val name    = DistLayout.kit(placed.id)
+    val name    = DistLayout.kit(DistLayout.sha256(Files.readAllBytes(placed.kit)))
     ZIO
       .attemptBlocking {
         Files.createDirectories(install)
@@ -305,7 +305,7 @@ object PublishRun:
     DistLayout.manifestJson(
       id,
       DistLayout.MavenPin(module.group.value, module.artifact, module.revision),
-      Some(DistLayout.kit(id) -> kitSha),
+      Some(DistLayout.kit(kitSha) -> kitSha),
       Some(DistLayout.IvyPin(module.group.value, module.artifact, module.revision)),
     )
 

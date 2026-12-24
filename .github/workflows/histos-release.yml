@@ -4,7 +4,7 @@ on:
 permissions:
   contents: read
 jobs:
-  release-histos:
+  client-kit:
     runs-on: ubuntu-26.04
     permissions:
       actions: write
@@ -18,15 +18,8 @@ jobs:
         with:
           distribution: temurin
           java-version: "25"
-      - uses: early-effect/histos/.github/actions/setup@4dbd3fb5a32ee9256aeb1de539bfa9bb8042ff8c # 4dbd3fb5a32ee9256aeb1de539bfa9bb8042ff8c
-      - run: "./histos publish release histos"
-        env:
-          HISTOS_SESSION: release
-          SONATYPE_USERNAME: ${{ secrets.SONATYPE_USERNAME }}
-          SONATYPE_PASSWORD: ${{ secrets.SONATYPE_PASSWORD }}
-          PGP_SECRET: ${{ secrets.PGP_SECRET }}
-          PGP_PASSPHRASE: ${{ secrets.PGP_PASSPHRASE }}
-          PGP_KEY_HEX: ${{ secrets.PGP_KEY_HEX }}
+      - uses: early-effect/histos/.github/actions/setup@9abcf03f81aee01eb90fed9346a8abe7062b2f98 # 9abcf03f81aee01eb90fed9346a8abe7062b2f98
+      - run: "./histos publish local histos"
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: client-kit
@@ -38,7 +31,7 @@ jobs:
           path: install/histos
           if-no-files-found: error
   client-linux-x86_64:
-    needs: [release-histos]
+    needs: [client-kit]
     runs-on: ubuntu-26.04
     permissions:
       actions: read
@@ -49,7 +42,7 @@ jobs:
         with:
           distribution: temurin
           java-version: "25"
-      - uses: early-effect/histos/.github/actions/setup@4dbd3fb5a32ee9256aeb1de539bfa9bb8042ff8c # 4dbd3fb5a32ee9256aeb1de539bfa9bb8042ff8c
+      - uses: early-effect/histos/.github/actions/setup@9abcf03f81aee01eb90fed9346a8abe7062b2f98 # 9abcf03f81aee01eb90fed9346a8abe7062b2f98
       - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: ${{ runner.temp }}/llvm
@@ -89,7 +82,7 @@ jobs:
           path: histos-client-linux-x86_64
           if-no-files-found: error
   client-linux-aarch64:
-    needs: [release-histos]
+    needs: [client-kit]
     runs-on: ubuntu-26.04-arm
     permissions:
       actions: read
@@ -100,7 +93,7 @@ jobs:
         with:
           distribution: temurin
           java-version: "25"
-      - uses: early-effect/histos/.github/actions/setup@4dbd3fb5a32ee9256aeb1de539bfa9bb8042ff8c # 4dbd3fb5a32ee9256aeb1de539bfa9bb8042ff8c
+      - uses: early-effect/histos/.github/actions/setup@9abcf03f81aee01eb90fed9346a8abe7062b2f98 # 9abcf03f81aee01eb90fed9346a8abe7062b2f98
       - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: ${{ runner.temp }}/llvm
@@ -140,7 +133,7 @@ jobs:
           path: histos-client-linux-aarch64
           if-no-files-found: error
   client-macos-aarch64:
-    needs: [release-histos]
+    needs: [client-kit]
     runs-on: macos-latest
     permissions:
       actions: read
@@ -151,7 +144,7 @@ jobs:
         with:
           distribution: temurin
           java-version: "25"
-      - uses: early-effect/histos/.github/actions/setup@4dbd3fb5a32ee9256aeb1de539bfa9bb8042ff8c # 4dbd3fb5a32ee9256aeb1de539bfa9bb8042ff8c
+      - uses: early-effect/histos/.github/actions/setup@9abcf03f81aee01eb90fed9346a8abe7062b2f98 # 9abcf03f81aee01eb90fed9346a8abe7062b2f98
       - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: ${{ runner.temp }}/llvm
@@ -190,6 +183,29 @@ jobs:
           name: client-macos-aarch64
           path: histos-client-macos-aarch64
           if-no-files-found: error
+  release-histos:
+    needs: [client-linux-x86_64, client-linux-aarch64, client-macos-aarch64]
+    runs-on: ubuntu-26.04
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: "25"
+      - uses: actions/setup-java@d1374f8ac74474200d16ef8ecee22c7ae7a51880 # v6.3.0
+        with:
+          distribution: temurin
+          java-version: "25"
+      - uses: early-effect/histos/.github/actions/setup@9abcf03f81aee01eb90fed9346a8abe7062b2f98 # 9abcf03f81aee01eb90fed9346a8abe7062b2f98
+      - run: "./histos publish release histos"
+        env:
+          HISTOS_SESSION: release
+          SONATYPE_USERNAME: ${{ secrets.SONATYPE_USERNAME }}
+          SONATYPE_PASSWORD: ${{ secrets.SONATYPE_PASSWORD }}
+          PGP_SECRET: ${{ secrets.PGP_SECRET }}
+          PGP_PASSPHRASE: ${{ secrets.PGP_PASSPHRASE }}
+          PGP_KEY_HEX: ${{ secrets.PGP_KEY_HEX }}
   install:
     needs: [release-histos, client-linux-x86_64, client-linux-aarch64, client-macos-aarch64]
     runs-on: ubuntu-26.04
@@ -202,13 +218,13 @@ jobs:
         with:
           distribution: temurin
           java-version: "25"
-      - uses: early-effect/histos/.github/actions/setup@4dbd3fb5a32ee9256aeb1de539bfa9bb8042ff8c # 4dbd3fb5a32ee9256aeb1de539bfa9bb8042ff8c
+      - uses: early-effect/histos/.github/actions/setup@9abcf03f81aee01eb90fed9346a8abe7062b2f98 # 9abcf03f81aee01eb90fed9346a8abe7062b2f98
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           path: dist-in
       - run: |
           set -eu
-          version=0.14.3
+          version=0.15.0
           group=rocks.earlyeffect
           artifact=histos
           kit=dist-in/client-kit/client-kit.zip
@@ -220,10 +236,11 @@ jobs:
           linux_sha=$(sha "$linux")
           linux_arm_sha=$(sha "$linux_arm")
           macos_sha=$(sha "$macos")
-          cp "$kit" "$version-client-kit.zip"
-          cp "$linux" "$version-histos-client-linux-x86_64"
-          cp "$linux_arm" "$version-histos-client-linux-aarch64"
-          cp "$macos" "$version-histos-client-macos-aarch64"
+          kit_name="kit-$kit_sha.zip"
+          cp "$kit" "$kit_name"
+          cp "$linux" histos-client-linux-x86_64
+          cp "$linux_arm" histos-client-linux-aarch64
+          cp "$macos" histos-client-macos-aarch64
           shim_file=dist-in/shim/histos
           shim_sha=$(sha "$shim_file")
           cp "$shim_file" shim
@@ -235,16 +252,28 @@ jobs:
             "group": "$group",
             "artifact": "$artifact",
             "revision": "$version",
-            "clientKit": "$version-client-kit.zip",
+            "clientKit": "$kit_name",
             "clientKitSha256": "$kit_sha",
-            "clientLinuxX86_64": "$version-histos-client-linux-x86_64",
+            "clientLinuxX86_64": "histos-client-linux-x86_64",
             "clientLinuxX86_64Sha256": "$linux_sha",
-            "clientLinuxAarch64": "$version-histos-client-linux-aarch64",
+            "clientLinuxAarch64": "histos-client-linux-aarch64",
             "clientLinuxAarch64Sha256": "$linux_arm_sha",
-            "clientMacosAarch64": "$version-histos-client-macos-aarch64",
+            "clientMacosAarch64": "histos-client-macos-aarch64",
             "clientMacosAarch64Sha256": "$macos_sha"
           }
           EOF
-          gh release upload dist "$version-manifest.json" "$version-client-kit.zip" "$version-histos-client-linux-x86_64" "$version-histos-client-linux-aarch64" "$version-histos-client-macos-aarch64" "shim-$shim_sha" shim shim.sha256 --clobber --repo "$GITHUB_REPOSITORY"
+          gh release upload dist "$version-manifest.json" "$kit_name" histos-client-linux-x86_64 histos-client-linux-aarch64 histos-client-macos-aarch64 "shim-$shim_sha" shim shim.sha256 --clobber --repo "$GITHUB_REPOSITORY"
+          snap_kit=
+          if gh release download dist --repo "$GITHUB_REPOSITORY" --pattern "$version-SNAPSHOT-manifest.json" --output snapshot-manifest.json; then
+            snap_kit=$(sed -n 's/.*"clientKit": "\([^"]*\)".*/\1/p' snapshot-manifest.json)
+          fi
+          gh api --paginate "repos/$GITHUB_REPOSITORY/releases/tags/dist" --jq '.assets[] | "\(.id)\t\(.name)"' | while IFS="$(printf '\t')" read -r id name; do
+            keep=no
+            case "$name" in
+              shim|shim.sha256|shim-"$shim_sha"|"$version-manifest.json"|"$kit_name"|histos-client-linux-x86_64|histos-client-linux-aarch64|histos-client-macos-aarch64|"$version-SNAPSHOT-manifest.json"|channel-"$version"-SNAPSHOT) keep=yes ;;
+            esac
+            if [ -n "$snap_kit" ] && [ "$name" = "$snap_kit" ]; then keep=yes; fi
+            if [ "$keep" = no ]; then gh api -X DELETE "repos/$GITHUB_REPOSITORY/releases/assets/$id"; fi
+          done
         env:
           GH_TOKEN: ${{ github.token }}

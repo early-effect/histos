@@ -563,33 +563,39 @@ object Workflow:
         "  contents: read",
         "jobs:",
       )
-      val jobs = ships.foldLeft[Either[CiError, List[String]]](Right(Nil)): (seen, ship) =>
+      val clientNeeds = List("client-linux-x86_64", "client-linux-aarch64", "client-macos-aarch64")
+      val jobs        = ships.foldLeft[Either[CiError, List[String]]](Right(Nil)): (seen, ship) =>
         seen.flatMap: lines =>
-          val shape =
-            if install.exists(_.ship.name == ship.name) then ReleaseShape.WithInstall else ReleaseShape.Publish
-          releaseJob(graph, ship, sona, shape).map(lines ++ _)
+          val needs = install match
+            case Some(found) if found.ship.name == ship.name => clientNeeds
+            case _                                           => Nil
+          releaseJob(graph, ship, sona, needs).map(lines ++ _)
       install match
         case None        => jobs.map(lines => (header ++ lines).mkString("\n") + "\n")
         case Some(found) =>
           for
             lines   <- jobs
-            clients <- clientJobs(graph, found)
+            kit     <- kitJob(graph, found)
+            clients <- clientJobs(graph)
             install <- installJob(graph, ships, found)
-          yield (header ++ lines ++ clients ++ install).mkString("\n") + "\n"
+          yield (header ++ kit ++ clients ++ lines ++ install).mkString("\n") + "\n"
 
   private def releaseJob(
       graph: ProjectGraph,
       ship: Ship,
       sona: Publishing,
-      shape: ReleaseShape,
+      needs: List[String],
   )(using RenderingShip): Either[CiError, List[String]] =
     val name = ship.name.value
     val head = List(
-      s"  release-$name:",
-      s"    runs-on: $Runner",
+      s"  release-$name:"
+    ) ++ (needs match
+      case Nil   => Nil
+      case names => needsLine(names)) ++ List(
+      s"    runs-on: $Runner"
     ) ++ jobLimit(graph) ++ List(
-      "    permissions:"
-    ) ++ releasePermissions(shape) ++ List(
+      "    permissions:",
+      "      contents: read",
       "    steps:",
       s"      - uses: $Checkout",
     ) ++ coursierCli(graph, s"release-$name")
@@ -597,20 +603,34 @@ object Workflow:
       "        env:",
       "          HISTOS_SESSION: release",
     ) ++ sona.secretNames.map(secret)
-    val tail = shape match
-      case ReleaseShape.Publish     => Nil
-      case ReleaseShape.WithInstall => kitArtifact ++ shimArtifact
-    Right(head ++ publish ++ tail)
+    Right(head ++ publish)
 
-  private def clientJobs(graph: ProjectGraph, install: Install)(using RenderingShip): Either[CiError, List[String]] =
+  /** Compile the link kit and the shim before any client job, and before Sonatype. */
+  private def kitJob(graph: ProjectGraph, install: Install)(using RenderingShip): Either[CiError, List[String]] =
+    Right(
+      List(
+        "  client-kit:",
+        s"    runs-on: $Runner",
+      ) ++ jobLimit(graph) ++ List(
+        "    permissions:",
+        "      actions: write",
+        "      contents: read",
+        "    steps:",
+        s"      - uses: $Checkout",
+      ) ++ coursierCli(graph, "client-kit") ++ histosRun(
+        s"./histos publish local ${install.ship.name.value}"
+      ) ++ kitArtifact ++ shimArtifact
+    )
+
+  private def clientJobs(graph: ProjectGraph)(using RenderingShip): Either[CiError, List[String]] =
     graph.runnerTools.llvm match
       case None =>
         Left(CiError.Pins("a toolchain client needs runnerTools.llvm so the release can link histos-client"))
       case Some(llvm) =>
         Right(
-          clientJob(graph, install, DistLayout.ClientHost.LinuxX86_64, Runner, llvm) ++
-            clientJob(graph, install, DistLayout.ClientHost.LinuxAarch64, LinuxArmRunner, llvm) ++
-            clientJob(graph, install, DistLayout.ClientHost.MacosAarch64, MacRunner, llvm)
+          clientJob(graph, DistLayout.ClientHost.LinuxX86_64, Runner, llvm) ++
+            clientJob(graph, DistLayout.ClientHost.LinuxAarch64, LinuxArmRunner, llvm) ++
+            clientJob(graph, DistLayout.ClientHost.MacosAarch64, MacRunner, llvm)
         )
 
   private val LinuxArmRunner: String = "ubuntu-26.04-arm"
@@ -618,7 +638,6 @@ object Workflow:
 
   private def clientJob(
       graph: ProjectGraph,
-      install: Install,
       host: DistLayout.ClientHost,
       runner: String,
       llvm: histos.ToolRevision,
@@ -632,7 +651,7 @@ object Workflow:
     val url = s"https://github.com/llvm/llvm-project/releases/download/llvmorg-${llvm.value}/$archive"
     List(
       s"  client-$name:",
-      s"    needs: [release-${install.ship.name.value}]",
+      "    needs: [client-kit]",
       s"    runs-on: $runner",
     ) ++ jobLimit(graph) ++ List(
       "    permissions:",
@@ -681,17 +700,7 @@ object Workflow:
       "          if-no-files-found: error",
     )
 
-  /** `upload-artifact` writes through the Actions API. A permissions block that omits `actions` sets it to none. */
-  private def releasePermissions(shape: ReleaseShape): List[String] =
-    shape match
-      case ReleaseShape.Publish     => List("      contents: read")
-      case ReleaseShape.WithInstall =>
-        List(
-          "      actions: write",
-          "      contents: read",
-        )
-
-  /** The link kit `publish release` compiled, uploaded beside the shim. */
+  /** The link kit `publish local` compiled, uploaded beside the shim. */
   private def kitArtifact: List[String] =
     List(
       s"      - uses: ${ActionPins.uploadArtifact.line}",
@@ -790,10 +799,11 @@ object Workflow:
       "          linux_sha=$(sha \"$linux\")",
       "          linux_arm_sha=$(sha \"$linux_arm\")",
       "          macos_sha=$(sha \"$macos\")",
-      "          cp \"$kit\" \"$version-client-kit.zip\"",
-      "          cp \"$linux\" \"$version-histos-client-linux-x86_64\"",
-      "          cp \"$linux_arm\" \"$version-histos-client-linux-aarch64\"",
-      "          cp \"$macos\" \"$version-histos-client-macos-aarch64\"",
+      "          kit_name=\"kit-$kit_sha.zip\"",
+      "          cp \"$kit\" \"$kit_name\"",
+      "          cp \"$linux\" histos-client-linux-x86_64",
+      "          cp \"$linux_arm\" histos-client-linux-aarch64",
+      "          cp \"$macos\" histos-client-macos-aarch64",
       "          shim_file=dist-in/shim/histos",
       "          shim_sha=$(sha \"$shim_file\")",
       "          cp \"$shim_file\" shim",
@@ -805,17 +815,29 @@ object Workflow:
       "            \"group\": \"$group\",",
       "            \"artifact\": \"$artifact\",",
       "            \"revision\": \"$version\",",
-      "            \"clientKit\": \"$version-client-kit.zip\",",
+      "            \"clientKit\": \"$kit_name\",",
       "            \"clientKitSha256\": \"$kit_sha\",",
-      "            \"clientLinuxX86_64\": \"$version-histos-client-linux-x86_64\",",
+      "            \"clientLinuxX86_64\": \"histos-client-linux-x86_64\",",
       "            \"clientLinuxX86_64Sha256\": \"$linux_sha\",",
-      "            \"clientLinuxAarch64\": \"$version-histos-client-linux-aarch64\",",
+      "            \"clientLinuxAarch64\": \"histos-client-linux-aarch64\",",
       "            \"clientLinuxAarch64Sha256\": \"$linux_arm_sha\",",
-      "            \"clientMacosAarch64\": \"$version-histos-client-macos-aarch64\",",
+      "            \"clientMacosAarch64\": \"histos-client-macos-aarch64\",",
       "            \"clientMacosAarch64Sha256\": \"$macos_sha\"",
       "          }",
       "          EOF",
-      "          gh release upload dist \"$version-manifest.json\" \"$version-client-kit.zip\" \"$version-histos-client-linux-x86_64\" \"$version-histos-client-linux-aarch64\" \"$version-histos-client-macos-aarch64\" \"shim-$shim_sha\" shim shim.sha256 --clobber --repo \"$GITHUB_REPOSITORY\"",
+      "          gh release upload dist \"$version-manifest.json\" \"$kit_name\" histos-client-linux-x86_64 histos-client-linux-aarch64 histos-client-macos-aarch64 \"shim-$shim_sha\" shim shim.sha256 --clobber --repo \"$GITHUB_REPOSITORY\"",
+      "          snap_kit=",
+      "          if gh release download dist --repo \"$GITHUB_REPOSITORY\" --pattern \"$version-SNAPSHOT-manifest.json\" --output snapshot-manifest.json; then",
+      "            snap_kit=$(sed -n 's/.*\"clientKit\": \"\\([^\"]*\\)\".*/\\1/p' snapshot-manifest.json)",
+      "          fi",
+      "          gh api --paginate \"repos/$GITHUB_REPOSITORY/releases/tags/dist\" --jq '.assets[] | \"\\(.id)\\t\\(.name)\"' | while IFS=\"$(printf '\\t')\" read -r id name; do",
+      "            keep=no",
+      "            case \"$name\" in",
+      "              shim|shim.sha256|shim-\"$shim_sha\"|\"$version-manifest.json\"|\"$kit_name\"|histos-client-linux-x86_64|histos-client-linux-aarch64|histos-client-macos-aarch64|\"$version-SNAPSHOT-manifest.json\"|channel-\"$version\"-SNAPSHOT) keep=yes ;;",
+      "            esac",
+      "            if [ -n \"$snap_kit\" ] && [ \"$name\" = \"$snap_kit\" ]; then keep=yes; fi",
+      "            if [ \"$keep\" = no ]; then gh api -X DELETE \"repos/$GITHUB_REPOSITORY/releases/assets/$id\"; fi",
+      "          done",
       "        env:",
       "          GH_TOKEN: ${{ github.token }}",
     )
@@ -869,11 +891,6 @@ object Workflow:
   private enum ToolColumns:
     case Off
     case On
-
-  /** A release job publishes, or it also uploads the install artifacts. */
-  private enum ReleaseShape:
-    case Publish
-    case WithInstall
 
   /** On a push, `github.ref` is `refs/heads/<branch>` and `repository.default_branch` is the short name. */
   private val OnDefaultBranch: String =

@@ -97,7 +97,8 @@ default. A member the diff did not select is reported as skipped.
 are required. `histos publish release` publishes the ship number. It runs only when
 `HISTOS_SESSION=release`, which is how a person and a CI job agree that this invocation
 is a release and not an accident. Both compare every published JVM member and every
-declared Scala version before any upload. `--base` does not narrow them.
+declared Scala version before any upload. `--base` does not narrow them. A generated
+toolchain release links the Linux and macOS clients before that upload.
 
 `histos publish assets` uploads a packaged file after the deployment is validated and
 the GitHub release exists. `publish promote` and `publish drop` finish a deployment that
