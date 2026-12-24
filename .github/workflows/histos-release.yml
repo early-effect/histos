@@ -58,7 +58,7 @@ jobs:
           echo "JAVA_HOME=$home" >> "$GITHUB_ENV"
           echo "$home/bin" >> "$GITHUB_PATH"
           "$home/bin/java" -version
-      - uses: early-effect/histos/.github/actions/setup@5669ef7ca970ba3212277e593ada2cc86007f12e # 5669ef7ca970ba3212277e593ada2cc86007f12e
+      - uses: early-effect/histos/.github/actions/setup@f791768ff80f17d8b365a8e04295247d3dc23332 # f791768ff80f17d8b365a8e04295247d3dc23332
       - run: "./histos publish local histos"
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
@@ -122,7 +122,7 @@ jobs:
           echo "JAVA_HOME=$home" >> "$GITHUB_ENV"
           echo "$home/bin" >> "$GITHUB_PATH"
           "$home/bin/java" -version
-      - uses: early-effect/histos/.github/actions/setup@5669ef7ca970ba3212277e593ada2cc86007f12e # 5669ef7ca970ba3212277e593ada2cc86007f12e
+      - uses: early-effect/histos/.github/actions/setup@f791768ff80f17d8b365a8e04295247d3dc23332 # f791768ff80f17d8b365a8e04295247d3dc23332
         with:
           client: "false"
       - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
@@ -142,6 +142,9 @@ jobs:
           fi
           test -x "$dir/bin/clang"
           echo "$dir/bin" >> "$GITHUB_PATH"
+          if [ "$(uname -s)" = Darwin ]; then
+            echo "SDKROOT=$(xcrun --show-sdk-path)" >> "$GITHUB_ENV"
+          fi
           if [ -n "$LD_LIBRARY_PATH" ]; then
             echo "LD_LIBRARY_PATH=$dir/lib:$LD_LIBRARY_PATH" >> "$GITHUB_ENV"
           else
@@ -215,7 +218,7 @@ jobs:
           echo "JAVA_HOME=$home" >> "$GITHUB_ENV"
           echo "$home/bin" >> "$GITHUB_PATH"
           "$home/bin/java" -version
-      - uses: early-effect/histos/.github/actions/setup@5669ef7ca970ba3212277e593ada2cc86007f12e # 5669ef7ca970ba3212277e593ada2cc86007f12e
+      - uses: early-effect/histos/.github/actions/setup@f791768ff80f17d8b365a8e04295247d3dc23332 # f791768ff80f17d8b365a8e04295247d3dc23332
         with:
           client: "false"
       - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
@@ -235,6 +238,9 @@ jobs:
           fi
           test -x "$dir/bin/clang"
           echo "$dir/bin" >> "$GITHUB_PATH"
+          if [ "$(uname -s)" = Darwin ]; then
+            echo "SDKROOT=$(xcrun --show-sdk-path)" >> "$GITHUB_ENV"
+          fi
           if [ -n "$LD_LIBRARY_PATH" ]; then
             echo "LD_LIBRARY_PATH=$dir/lib:$LD_LIBRARY_PATH" >> "$GITHUB_ENV"
           else
@@ -308,7 +314,7 @@ jobs:
           echo "JAVA_HOME=$home" >> "$GITHUB_ENV"
           echo "$home/bin" >> "$GITHUB_PATH"
           "$home/bin/java" -version
-      - uses: early-effect/histos/.github/actions/setup@5669ef7ca970ba3212277e593ada2cc86007f12e # 5669ef7ca970ba3212277e593ada2cc86007f12e
+      - uses: early-effect/histos/.github/actions/setup@f791768ff80f17d8b365a8e04295247d3dc23332 # f791768ff80f17d8b365a8e04295247d3dc23332
         with:
           client: "false"
       - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
@@ -328,6 +334,9 @@ jobs:
           fi
           test -x "$dir/bin/clang"
           echo "$dir/bin" >> "$GITHUB_PATH"
+          if [ "$(uname -s)" = Darwin ]; then
+            echo "SDKROOT=$(xcrun --show-sdk-path)" >> "$GITHUB_ENV"
+          fi
           if [ -n "$LD_LIBRARY_PATH" ]; then
             echo "LD_LIBRARY_PATH=$dir/lib:$LD_LIBRARY_PATH" >> "$GITHUB_ENV"
           else
@@ -403,7 +412,7 @@ jobs:
           echo "JAVA_HOME=$home" >> "$GITHUB_ENV"
           echo "$home/bin" >> "$GITHUB_PATH"
           "$home/bin/java" -version
-      - uses: early-effect/histos/.github/actions/setup@5669ef7ca970ba3212277e593ada2cc86007f12e # 5669ef7ca970ba3212277e593ada2cc86007f12e
+      - uses: early-effect/histos/.github/actions/setup@f791768ff80f17d8b365a8e04295247d3dc23332 # f791768ff80f17d8b365a8e04295247d3dc23332
       - run: "./histos publish release histos"
         env:
           HISTOS_SESSION: release
@@ -464,7 +473,7 @@ jobs:
           echo "JAVA_HOME=$home" >> "$GITHUB_ENV"
           echo "$home/bin" >> "$GITHUB_PATH"
           "$home/bin/java" -version
-      - uses: early-effect/histos/.github/actions/setup@5669ef7ca970ba3212277e593ada2cc86007f12e # 5669ef7ca970ba3212277e593ada2cc86007f12e
+      - uses: early-effect/histos/.github/actions/setup@f791768ff80f17d8b365a8e04295247d3dc23332 # f791768ff80f17d8b365a8e04295247d3dc23332
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           path: dist-in

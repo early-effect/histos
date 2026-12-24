@@ -102,7 +102,7 @@ jobs:
           echo "JAVA_HOME=$home" >> "$GITHUB_ENV"
           echo "$home/bin" >> "$GITHUB_PATH"
           "$home/bin/java" -version
-      - uses: early-effect/histos/.github/actions/setup@5669ef7ca970ba3212277e593ada2cc86007f12e # 5669ef7ca970ba3212277e593ada2cc86007f12e
+      - uses: early-effect/histos/.github/actions/setup@f791768ff80f17d8b365a8e04295247d3dc23332 # f791768ff80f17d8b365a8e04295247d3dc23332
       - id: authorized
         env:
           GH_TOKEN: ${{ github.token }}
