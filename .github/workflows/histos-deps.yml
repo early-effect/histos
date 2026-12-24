@@ -79,7 +79,7 @@ jobs:
           echo "JAVA_HOME=$home" >> "$GITHUB_ENV"
           echo "$home/bin" >> "$GITHUB_PATH"
           "$home/bin/java" -version
-      - uses: early-effect/histos/.github/actions/setup@c52a06e7f685b54d0807a66c23c01ed66de6bce5 # c52a06e7f685b54d0807a66c23c01ed66de6bce5
+      - uses: early-effect/histos/.github/actions/setup@35b3d353e1271c20228d1ee42241eeed45053ce7 # 35b3d353e1271c20228d1ee42241eeed45053ce7
       - run: "./histos deps update --yes"
       - run: "./histos resolve --update"
       - run: "./histos workflow --update"
