@@ -34,6 +34,7 @@ runs:
       env:
         HISTOS_ASKED: ${{ inputs.version }}
         HISTOS_CLIENT_ASKED: ${{ inputs.client }}
+        JAVA_TOOL_OPTIONS: "-Xmx4g"
       run: |
         shim="${GITHUB_ACTION_PATH}/../../../install/histos"
         version=$HISTOS_ASKED

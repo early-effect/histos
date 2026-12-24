@@ -118,6 +118,7 @@ object RequiredWorkflowSpec extends HistosSpec:
           val macos   = job(workflowJobs(release), "client-macos-aarch64")
           assertTrue(
             before(macos, "java-version: \"25\"", "toolchain client"),
+            macos.exists(_.contains("java -Xmx4g --enable-native-access=ALL-UNNAMED -jar")),
             macos.exists(_.contains("runs-on: macos-latest")) || release.contains("    runs-on: macos-latest"),
           )
       },

@@ -521,7 +521,7 @@ fetch_classpath() {
   # shellcheck disable=SC2086
   # A 429 is waited out inside this one JVM. The cap is the longest this fetch spends being told to come back.
   COURSIER_MAX_THROTTLE_WAIT=10min \
-    "$java_bin" -jar "$home/coursier.jar" fetch --no-default -q -p $ttl $repos "$group:$artifact:$revision"
+    "$java_bin" -Xmx4g -jar "$home/coursier.jar" fetch --no-default -q -p $ttl $repos "$group:$artifact:$revision"
 }
 install_dist_jar() {
   manifest=$1
@@ -550,7 +550,7 @@ install_coordinate() {
   pack_repositories "$manifest" "$revision"
   echo "packing $group:$artifact:$revision" >&2
   # shellcheck disable=SC2086
-  "$java_bin" -cp "$cp" histos.pack.Pack \
+  "$java_bin" -Xmx4g -cp "$cp" histos.pack.Pack \
     --out "$jar" \
     --group "$group" \
     --artifact "$artifact" \
@@ -648,7 +648,7 @@ link_client_plain() {
   jar=$1
   printf '%s\n' "Linking the native client." >&2
   link_status=0
-  "$java_bin" --enable-native-access=ALL-UNNAMED -jar "$jar" toolchain client || link_status=$?
+  "$java_bin" -Xmx4g --enable-native-access=ALL-UNNAMED -jar "$jar" toolchain client || link_status=$?
   if [ "$link_status" -eq 0 ]; then
     printf '%s\n' "Linked the native client." >&2
   fi
@@ -658,7 +658,7 @@ link_client_dots() {
   jar=$1
   link_log=$(mktemp)
   printf '%s' "Linking the native client" >&2
-  "$java_bin" --enable-native-access=ALL-UNNAMED -jar "$jar" toolchain client >"$link_log" 2>&1 &
+  "$java_bin" -Xmx4g --enable-native-access=ALL-UNNAMED -jar "$jar" toolchain client >"$link_log" 2>&1 &
   link_pid=$!
   (
     while kill -0 "$link_pid" 2>/dev/null; do
