@@ -4,6 +4,7 @@
 
 - The release workflow builds the Linux and macOS clients before it publishes the ship to Sonatype.
 - Dist keeps a small live set: the current shim, the line pointer, one snapshot manifest, content-addressed kits, and the current stable clients. Snapshot publish deletes names that set does not keep.
+- The macOS client release job runs on `macos-15`. `macos-latest` was cancelled after GitHub could not assign an arm64 runner.
 
 ## 0.14.3
 
