@@ -84,6 +84,19 @@ object RequiredWorkflowSpec extends HistosSpec:
             !jobs.contains("  test:"),
           )
       },
+      test("the macOS client job installs the JDK floor before it links histos-client") {
+        val sona = Publishing.fromEffect(_ => ZIO.fail(PublishFault.Rejected))
+        for
+          graph <- ZIO.fromEither(fixture)
+          files <- ZIO.fromEither(Workflow.renderAll(graph, sona, NpmLock.Absent))
+        yield
+          val release = files.find(_.name == Workflow.releaseName).map(_.body).getOrElse("")
+          val macos   = job(workflowJobs(release), "client-macos-aarch64")
+          assertTrue(
+            before(macos, "java-version: \"25\"", "toolchain client"),
+            macos.exists(_.contains("runs-on: macos-latest")) || release.contains("    runs-on: macos-latest"),
+          )
+      },
       test(
         "explicit replacement rejects splits, copy-index promotion, non-suite modules and a narrow terminal Tests check"
       ) {
@@ -132,7 +145,8 @@ object RequiredWorkflowSpec extends HistosSpec:
   private val launcher = module("launcher", Platform.Jvm)(version).assembly(MainClass("example.Main"))
   private val client   =
     module("client", Platform.Native)(version).clang(ClangMajor(21)).main(MainClass("example.Client"))
-  private val mixed    = Projects.runnerTools(RunnerTools.empty.copy(llvm = Some(ToolRevision("21.1.8"))))
+  private val mixed =
+    Projects.runnerTools(RunnerTools.empty.copy(llvm = Some(ToolRevision("21.1.8")), jdk = Some(JdkFloor(25))))
   private val jvmTests = TestSelection(platforms = PlatformSelection.only(Platform.Jvm))
   private val required = VerifyTask.InProcess(JobName("unit"), VerifyRun.RequiredTests(jvmTests, TagName("unit")))
 
@@ -140,6 +154,7 @@ object RequiredWorkflowSpec extends HistosSpec:
     val ship      = Ship("fixture").next(0, 1, 0)(launcher).toolchain(launcher, client)
     val toolchain = ShipToolchain(ProjectName("launcher"), ProjectName("client"))
     mixed
+      .organization(organization"rocks.earlyeffect")
       .supplyChain(SupplyChain(snapshot = Snapshot.OnPushToDefault(JobName("dependency-snapshot"))))
       .verify(required)
       .verify(VerifyTask.InProcess(JobName("prepare-toolchain"), VerifyRun.PrepareToolchain(toolchain)))

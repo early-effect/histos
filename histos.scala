@@ -158,6 +158,7 @@ object build extends HistosBuild:
           Some(NodeFloor(25)),
           Some(ToolRevision("21.1.8")),
           None,
+          jdk = Some(JdkFloor(25)),
         )
       )
       .supplyChain(
