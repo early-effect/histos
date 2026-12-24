@@ -1,6 +1,6 @@
 # Changelog
 
-## 0.14.4-SNAPSHOT
+## 0.15.0-SNAPSHOT
 
 - The release workflow builds the Linux and macOS clients before it publishes the ship to Sonatype.
 - Dist keeps a small live set: the current shim, the line pointer, one snapshot manifest, content-addressed kits, and the current stable clients. Snapshot publish deletes names that set does not keep.
