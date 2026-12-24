@@ -1150,9 +1150,11 @@ object Workflow:
   private def coursierStep(resolution: Resolution): List[String] =
     cacheStep(None, List(CoursierCache), coursierKey(resolution))
 
-  /** Histos the way the build chose, then the job's preflight. This does not install a JDK. */
+  /** Node first, then Histos, then the job's preflight. A daemon started before `setup-node` keeps the runner's older
+    * Node.
+    */
   private def coursierCli(graph: ProjectGraph, job: String)(using RenderingShip): List[String] =
-    CiInstall.steps(graph) ++ SupplyYaml.preflight(graph, job)
+    nodeStep(graph.runnerTools.node, MatrixScope.Whole) ++ CiInstall.steps(graph) ++ SupplyYaml.preflight(graph, job)
 
   private def nodeStep(floor: Option[NodeFloor], scope: MatrixScope): List[String] =
     floor match

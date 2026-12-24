@@ -84,6 +84,30 @@ object RequiredWorkflowSpec extends HistosSpec:
             !jobs.contains("  test:"),
           )
       },
+      test("a test job installs Node before a Histos preflight can start the daemon") {
+        val sona  = Publishing.fromEffect(_ => ZIO.fail(PublishFault.Rejected))
+        val tools = mixed.runnerTools(
+          RunnerTools.empty.copy(
+            llvm = Some(ToolRevision("21.1.8")),
+            jdk = Some(JdkFloor(25)),
+            node = Some(NodeFloor(25)),
+          )
+        )
+        val browser = module("browser", Platform.Js)(version)
+        for
+          graph <- ZIO.fromEither(
+            tools
+              .organization(organization"rocks.earlyeffect")
+              .supplyChain(SupplyChain(snapshot = Snapshot.OnPushToDefault(JobName("dependency-snapshot"))))
+              .verify(required)
+              .projectTasksIn(TaskProjection.Together)(browser)
+          )
+          files <- ZIO.fromEither(Workflow.renderAll(graph, sona, NpmLock.Absent))
+        yield
+          val ci   = files.find(_.name == Workflow.fileName).map(_.body).getOrElse("")
+          val test = job(workflowJobs(ci), "test")
+          assertTrue(before(test, "node-version: \"25\"", "doctor --preflight test"))
+      },
       test("the macOS client job installs the JDK floor before it links histos-client") {
         val sona = Publishing.fromEffect(_ => ZIO.fail(PublishFault.Rejected))
         for

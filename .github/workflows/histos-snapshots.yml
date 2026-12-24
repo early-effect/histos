@@ -55,11 +55,14 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           ref: ${{ github.event.workflow_run.head_sha || github.sha }}
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: "25"
       - uses: actions/setup-java@d1374f8ac74474200d16ef8ecee22c7ae7a51880 # v6.3.0
         with:
           distribution: temurin
           java-version: "25"
-      - uses: early-effect/histos/.github/actions/setup@d5a622435aeca6ab25bcfa4e3fac46ba9f9a3a45 # d5a622435aeca6ab25bcfa4e3fac46ba9f9a3a45
+      - uses: early-effect/histos/.github/actions/setup@9e73d4f96da455cd26d88f111f0510fc895b73b5 # 9e73d4f96da455cd26d88f111f0510fc895b73b5
       - id: authorized
         env:
           GH_TOKEN: ${{ github.token }}

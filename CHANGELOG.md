@@ -1,6 +1,10 @@
 # Changelog
 
-## 0.14.2-SNAPSHOT
+## 0.14.3-SNAPSHOT
+
+- A generated job installs Node before Histos starts. A preflight that starts the daemon no longer keeps the runner's older Node.
+
+## 0.14.2
 
 - A solve reloads `.histos/resolution` when supply-chain wrote that report after the server opened. Scaladoc no longer fails with a stale resolution.
 - Generated jobs install the declared JDK floor. The macOS client release needs that floor because the runner image ships an older Java.
