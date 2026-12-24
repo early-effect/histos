@@ -318,8 +318,27 @@ private final class AssetClient(
             response.body.strict match
               case Some(bytes) => ZIO.succeed(bytes)
               case None        => ZIO.fail(AssetError.Report)
+          case 302 =>
+            response.header("Location") match
+              case Some(location) => fetchRedirect(location)
+              case None           => ZIO.fail(AssetError.Status(302))
           case 401 | 403 => ZIO.fail(AssetError.Unauthorized)
           case code      => ZIO.fail(AssetError.Status(code))
+
+  private def fetchRedirect(location: String): IO[AssetError, Chunk[Byte]] =
+    val headers = Headers.empty
+      .add("User-Agent", "histos")
+      .add("Accept", "application/octet-stream")
+    client
+      .batched(Request(Method.GET, Url.parse(location), headers, Body.empty))
+      .mapError(error => AssetError.Transport(TransportFaults.from(error)))
+      .flatMap: response =>
+        response.status.code match
+          case 200 =>
+            response.body.strict match
+              case Some(bytes) => ZIO.succeed(bytes)
+              case None        => ZIO.fail(AssetError.Report)
+          case code => ZIO.fail(AssetError.Status(code))
 
   private def post(id: String, name: String, bytes: Chunk[Byte]): IO[AssetError, Unit] =
     val url = (uploads.root / "repos" / repository.owner / repository.name / "releases" / id / "assets")
