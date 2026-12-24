@@ -1,10 +1,13 @@
 # Changelog
 
-## 0.14.3-SNAPSHOT
+## 0.14.4-SNAPSHOT
 
-- A generated job installs Node before Histos starts. A preflight that starts the daemon no longer keeps the runner's older Node.
 - The release workflow builds the Linux and macOS clients before it publishes the ship to Sonatype.
 - Dist keeps a small live set: the current shim, the line pointer, one snapshot manifest, content-addressed kits, and the current stable clients. Snapshot publish deletes names that set does not keep.
+
+## 0.14.3
+
+- A generated job installs Node before Histos starts. A preflight that starts the daemon no longer keeps the runner's older Node.
 
 ## 0.14.2
 
