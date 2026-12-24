@@ -125,6 +125,8 @@ object RequiredWorkflowSpec extends HistosSpec:
             macos.contains("    needs: [client-kit]"),
             macos.exists(_.contains("client: \"false\"")),
             before(macos, "client: \"false\"", "LLVM-21.1.8-macOS-ARM64.tar.xz"),
+            macos.exists(_.contains("SDKROOT=$(xcrun --show-sdk-path)")),
+            before(macos, "SDKROOT=$(xcrun --show-sdk-path)", "toolchain client"),
             kit.exists(_.contains("./histos publish local fixture")),
             publish.contains("    needs: [client-linux-x86_64, client-linux-aarch64, client-macos-aarch64]"),
             before(publish, "needs: [client-linux-x86_64", "./histos publish release fixture"),

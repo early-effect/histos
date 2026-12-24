@@ -135,7 +135,7 @@ jobs:
           echo "JAVA_HOME=$home" >> "$GITHUB_ENV"
           echo "$home/bin" >> "$GITHUB_PATH"
           "$home/bin/java" -version
-      - uses: early-effect/histos/.github/actions/setup@5669ef7ca970ba3212277e593ada2cc86007f12e # 5669ef7ca970ba3212277e593ada2cc86007f12e
+      - uses: early-effect/histos/.github/actions/setup@561fc9e8af0755154ec13847137beeef4ea12654 # 561fc9e8af0755154ec13847137beeef4ea12654
       - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         id: llvm
         with:
@@ -266,7 +266,7 @@ jobs:
           echo "JAVA_HOME=$home" >> "$GITHUB_ENV"
           echo "$home/bin" >> "$GITHUB_PATH"
           "$home/bin/java" -version
-      - uses: early-effect/histos/.github/actions/setup@5669ef7ca970ba3212277e593ada2cc86007f12e # 5669ef7ca970ba3212277e593ada2cc86007f12e
+      - uses: early-effect/histos/.github/actions/setup@561fc9e8af0755154ec13847137beeef4ea12654 # 561fc9e8af0755154ec13847137beeef4ea12654
       - uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         id: store
         with:
@@ -347,7 +347,7 @@ jobs:
           echo "JAVA_HOME=$home" >> "$GITHUB_ENV"
           echo "$home/bin" >> "$GITHUB_PATH"
           "$home/bin/java" -version
-      - uses: early-effect/histos/.github/actions/setup@5669ef7ca970ba3212277e593ada2cc86007f12e # 5669ef7ca970ba3212277e593ada2cc86007f12e
+      - uses: early-effect/histos/.github/actions/setup@561fc9e8af0755154ec13847137beeef4ea12654 # 561fc9e8af0755154ec13847137beeef4ea12654
       - run: "./histos deps snapshot --submit"
         env:
           GH_TOKEN: ${{ github.token }}
