@@ -29,4 +29,7 @@ object NativeLinkSpec extends HistosSpec:
         val env = NativeLink.linkerEnv(Map("PATH" -> "/usr/bin", "SDKROOT" -> ""))
         assertTrue(env == Map("PATH" -> "/usr/bin"))
       },
+      test("the linker child gets a 4g heap") {
+        assertTrue(NativeLink.linkerOptions.arguments == List("-Xmx4g"))
+      },
     )

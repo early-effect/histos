@@ -18,7 +18,7 @@ import histos.zinc.{
   JvmCompile,
   ScalacFlags,
 }
-import histos.{Platform, ProjectGraph, ProjectName, ScalaVersion}
+import histos.{JvmFlag, JvmOptions, Platform, ProjectGraph, ProjectName, ScalaVersion}
 
 import java.nio.charset.StandardCharsets
 import java.nio.file.{Files, Path}
@@ -383,6 +383,12 @@ object NativeLink:
         env.get(key).filter(_.nonEmpty).map(key -> _)
       .toMap
 
+  /** Scala Native codegen runs in the linker child. That JVM does not inherit the parent `-Xmx`, and a fresh
+    * environment drops `JAVA_TOOL_OPTIONS`. A 7 GB macOS runner then gives the child about 1.75 GB and codegen OOMs.
+    */
+  private[histos] val linkerOptions: JvmOptions =
+    JvmOptions(flags = List(JvmFlag("-Xmx4g")))
+
   /** Compiles the bridge against this revision's tools, then links in a child JVM.
     */
   private def invoke(
@@ -459,6 +465,7 @@ object NativeLink:
             bridge,
             child,
             linkerEnv(env),
+            jvmOptions = linkerOptions,
           )
         )
         .mapError(error => NativeError.Link(LinkError.Linker(error.message)))

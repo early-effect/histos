@@ -694,7 +694,7 @@ object Workflow:
       "          jar=$(find \"$HOME/.histos/toolchains\" -name histos.jar | head -n 1)",
       "          dir=$(dirname \"$jar\")",
       "          cp dist-in/client-kit/client-kit.zip \"$dir/client-kit.zip\"",
-      "          java -Xmx6g --enable-native-access=ALL-UNNAMED -jar \"$dir/histos.jar\" toolchain client",
+      "          java -Xmx4g --enable-native-access=ALL-UNNAMED -jar \"$dir/histos.jar\" toolchain client",
       s"          cp \"$$dir/histos-client\" \"histos-client-$name\"",
       s"      - uses: ${ActionPins.uploadArtifact.line}",
       "        with:",
