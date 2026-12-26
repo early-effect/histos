@@ -277,13 +277,27 @@ private[histos] object WireContract extends WireSupport:
   given JsonCodec[PluginEventError]      = JsonCodec.derived
   given JsonCodec[GenerationPluginEvent] = JsonCodec.derived
   given JsonCodec[InvocationPluginEvent] = JsonCodec.derived
-  given JsonCodec[InvocationEnvelope]    = JsonCodec.derived
-  given JsonCodec[LockOffer]             = JsonCodec.derived
-  given JsonCodec[LockReply]             = JsonCodec.derived
-  given JsonCodec[LockCommitted]         = JsonCodec.derived
-  given JsonCodec[LockBlocked]           = JsonCodec.derived
-  given JsonCodec[LockTransactionError]  = JsonCodec.derived
-  given JsonCodec[LockEvent]             = JsonCodec.derived
+  given JsonCodec[InvocationEnvelope]    = invocationEnvelope
+
+  /** Writers emit `env`. A client that predates the field still decodes, and the daemon then keeps its own environment.
+    */
+  private def invocationEnvelope: JsonCodec[InvocationEnvelope] =
+    val derived = JsonCodec.derived[InvocationEnvelope]
+    JsonCodec(
+      derived.encoder,
+      JsonDecoder[zio.json.ast.Json].mapOrFail: json =>
+        val patched = json match
+          case obj: zio.json.ast.Json.Obj if !obj.fields.exists(_._1 == "env") =>
+            zio.json.ast.Json.Obj(obj.fields :+ ("env" -> zio.json.ast.Json.Obj()))
+          case other => other
+        derived.decoder.fromJsonAST(patched),
+    )
+  given JsonCodec[LockOffer]            = JsonCodec.derived
+  given JsonCodec[LockReply]            = JsonCodec.derived
+  given JsonCodec[LockCommitted]        = JsonCodec.derived
+  given JsonCodec[LockBlocked]          = JsonCodec.derived
+  given JsonCodec[LockTransactionError] = JsonCodec.derived
+  given JsonCodec[LockEvent]            = JsonCodec.derived
 
   given JsonCodec[PluginOrigin]           = JsonCodec.derived
   given JsonCodec[ActivationManifest]     = JsonCodec.derived

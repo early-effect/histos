@@ -693,243 +693,253 @@ object Daemon:
           InvocationEnvelope.decode(payload) match
             case Left(_)         => ZIO.fail(ServerError.Protocol)
             case Right(envelope) =>
-              ZIO.scoped {
-                FrameQueue.open(output).flatMap { sink =>
-                  Ref.make[Option[PluginEvents.Invocation]](None).flatMap { eventsRef =>
-                    Queue.unbounded[LockReply].flatMap { replies =>
-                      val asked = envelope.call
-                      val say   = Say.frames(sink, bound)
-                      ConsentDesk
-                        .open(
-                          repo,
-                          ConsentDesk.strategy(envelope.context.execution, envelope.lock),
-                          ConsentDesk.command,
-                          ConsentDesk.preparer(repo),
-                          ConsentDesk.feed(say),
-                        )
-                        .flatMap { desk =>
-                          /** Reload and bsp own the process. Reboot replaces it and does not read the graph. */
-                          def adopts(target: Call): Boolean =
-                            Perform.needsGraph(target) || (target match
-                              case Call.Reload | Call.Bsp => true
-                              case _                      => false)
-
-                          def edges(
-                              out: Say,
-                              compiled: UIO[Unit],
-                              relay: RunRelay,
-                          ): Perform.Edges[
-                            Served
-                          ] =
-                            Perform.Edges(
-                              watch = (inner, policy, edge) => watched(inner, policy, edge, relay),
-                              reload = Calls.finish(out, CallResult.Reported(Report.empty)),
-                              reboot = onto => reboot(repo, bound, server, life, sink, onto),
-                              stop = halt(repo, bound, server, life, sink),
-                              bsp = bsp(
+              CallerSystem.use(envelope.env) {
+                histos.jdk.Machine
+                  .load(repo)
+                  .orElseSucceed(machine)
+                  .flatMap: machine =>
+                    ZIO.scoped {
+                      FrameQueue.open(output).flatMap { sink =>
+                        Ref.make[Option[PluginEvents.Invocation]](None).flatMap { eventsRef =>
+                          Queue.unbounded[LockReply].flatMap { replies =>
+                            val asked = envelope.call
+                            val say   = Say.frames(sink, bound)
+                            ConsentDesk
+                              .open(
                                 repo,
-                                apiJar,
-                                version,
-                                bound,
-                                jdk,
-                                machine,
-                                warm,
-                                gate,
-                                build,
-                                input,
-                                sink,
-                              ),
-                              compiled = compiled,
-                            )
+                                ConsentDesk.strategy(envelope.context.execution, envelope.lock),
+                                ConsentDesk.command,
+                                ConsentDesk.preparer(repo),
+                                ConsentDesk.feed(say),
+                              )
+                              .flatMap { desk =>
+                                /** Reload and bsp own the process. Reboot replaces it and does not read the graph. */
+                                def adopts(target: Call): Boolean =
+                                  Perform.needsGraph(target) || (target match
+                                    case Call.Reload | Call.Bsp => true
+                                    case _                      => false)
 
-                          def execute(
-                              target: Call,
-                              out: Say,
-                              loaded: Either[BuildFault, Option[LoadedBuild]],
-                              chosen: histos.jdk.Machine,
-                              compiled: UIO[Unit],
-                              relay: RunRelay,
-                          ): ZIO[
-                            Served,
-                            ServerError,
-                            Unit,
-                          ] =
-                            eventsRef.get
-                              .flatMap { held =>
-                                val events = held match
-                                  case Some(found) => found
-                                  case None        => PluginEvents.closedInvocation
-                                Perform
-                                  .run(
-                                    repo,
-                                    apiJar,
-                                    loaded,
-                                    chosen,
-                                    runs,
-                                    track = true,
-                                    version,
-                                    target,
-                                    out,
-                                    edges(out, compiled, relay),
-                                    desk,
-                                    relay,
-                                    caller = Some(envelope.context),
-                                    events = events,
-                                    lock = envelope.lock,
-                                  )
-                              }
-                              .provideSomeEnvironment[Served](_.add(warm.formatters))
-
-                          def run(
-                              target: Call,
-                              out: Say,
-                              relay: RunRelay,
-                          ): ZIO[
-                            Served,
-                            ServerError,
-                            Unit,
-                          ] =
-                            if adopts(target) then withGraph(target, out, relay)
-                            else
-                              val chosen = target match
-                                case Call.Resolve(_) =>
-                                  histos.jdk.Machine.load(repo).mapError(ServerError.Toolchain(_))
-                                case _ =>
-                                  ZIO.succeed(machine)
-                              chosen.flatMap { fresh =>
-                                occupy(gate, target)(execute(target, out, Right(None), fresh, ZIO.unit, relay))
-                              }
-
-                          def watched(
-                              inner: Call,
-                              policy: WatchPolicy,
-                              out: Say,
-                              relay: RunRelay,
-                          ): ZIO[
-                            Served,
-                            ServerError,
-                            Unit,
-                          ] =
-                            Operation.underWatch(inner, policy) match
-                              case Left(error) =>
-                                Calls.finish(out, CallResult.Fault(BuildFault.Rejected(Rejection.Watch(error.message))))
-                              case Right(call) =>
-                                policy match
-                                  case WatchPolicy.Restart =>
-                                    Watching.beside(
-                                      out,
-                                      run(call, out, relay),
-                                      watchRoots(call),
-                                      changed => replace(call, changed, out, relay),
-                                    )
-                                  case WatchPolicy.After =>
-                                    Watching.session(
+                                def edges(
+                                    out: Say,
+                                    compiled: UIO[Unit],
+                                    relay: RunRelay,
+                                ): Perform.Edges[
+                                  Served
+                                ] =
+                                  Perform.Edges(
+                                    watch = (inner, policy, edge) => watched(inner, policy, edge, relay),
+                                    reload = Calls.finish(out, CallResult.Reported(Report.empty)),
+                                    reboot = onto => reboot(repo, bound, server, life, sink, onto),
+                                    stop = halt(repo, bound, server, life, sink),
+                                    bsp = bsp(
                                       repo,
-                                      out,
-                                      run(call, out.dropExit, relay),
-                                      watchRoots(call),
-                                      woke => desk.onChange(woke),
-                                    )
-
-                          /** Compile before the fork is touched. A failed compile keeps it. A successful compile
-                            * replaces it only when the change is one of the program's roots.
-                            */
-                          def replace(
-                              call: Call,
-                              changed: List[Path],
-                              out: Say,
-                              relay: RunRelay,
-                          ): ZIO[
-                            Served,
-                            ServerError,
-                            Boolean,
-                          ] =
-                            val compile = Watching.compileFor(call)
-                            Ref
-                              .make(Option.empty[CallResult])
-                              .flatMap: finished =>
-                                run(compile, out.dropExitInto(finished), relay) *>
-                                  finished.get
-                                    .zip(watchRoots(call))
-                                    .map((result, watched) => Watching.restarts(result, changed, watched))
-
-                          def watchRoots(call: Call): ZIO[
-                            Served,
-                            ServerError,
-                            Watching.Watched,
-                          ] =
-                            adopt(repo, apiJar, version, bound, warm).flatMap:
-                              case Left(_) =>
-                                ZIO.succeed(Watching.definitions(repo))
-                              case Right(held) =>
-                                ZIO
-                                  .succeed(Watching.watched(repo, call, held.graph))
-                                  .ensuring(release(held))
-
-                          /** A graph command adopts a generation. Reload forces one. Bsp drops that lease before the
-                            * session, which adopts its own. A missing machine finishes as a fault and still releases
-                            * the lease.
-                            */
-                          def withGraph(
-                              target: Call,
-                              out: Say,
-                              relay: RunRelay,
-                          ): ZIO[
-                            Served,
-                            ServerError,
-                            Unit,
-                          ] =
-                            val loaded =
-                              target match
-                                case Call.Reload =>
-                                  force(repo, apiJar, version, bound, warm)
-                                case _ => adopt(repo, apiJar, version, bound, warm)
-                            loaded.flatMap:
-                              case Left(error) =>
-                                Calls.finish(out, CallResult.Fault(BuildFault.Load(error)))
-                              case Right(held) =>
-                                val have = Right(
-                                  Some(
-                                    LoadedBuild(
-                                      held.graph,
-                                      held.plugins,
-                                      held.build,
-                                      buildFileClasspath = held.buildFileClasspath,
-                                    )
+                                      apiJar,
+                                      version,
+                                      bound,
+                                      jdk,
+                                      machine,
+                                      warm,
+                                      gate,
+                                      build,
+                                      input,
+                                      sink,
+                                    ),
+                                    compiled = compiled,
                                   )
-                                )
-                                def ran(compiled: UIO[Unit]) =
-                                  target match
-                                    case Call.Bsp | Call.Reload =>
-                                      execute(target, out, have, machine, compiled, relay)
-                                    case _ =>
-                                      histos.jdk.Machine
-                                        .load(repo)
-                                        .foldZIO(
-                                          error => Calls.finish(out, CallResult.Fault(BuildFault.Toolchain(error))),
-                                          fresh => execute(target, out, have, fresh, compiled, relay),
-                                        )
-                                def leased(compiled: UIO[Unit]) =
-                                  target match
-                                    case Call.Bsp => release(held) *> ran(compiled)
-                                    case _        => ran(compiled).ensuring(release(held))
-                                lease(gate, target)(leased)
 
-                          ZIO.scoped {
-                            ZIO.addFinalizer(desk.discard) *>
-                              warm.live.get.flatMap { generation =>
-                                generation.desk.open(envelope.context).flatMap { lease =>
-                                  eventsRef.set(Some(printing(say, lease.invocation))) *>
-                                    replies.take.flatMap(reply => hear(desk, say, reply)).forever.forkScoped *>
-                                    write(sink, wire(Message.Ready), bound) *>
-                                    attended(asked, socket, input, replies)(relay => run(asked, say, relay))
+                                def execute(
+                                    target: Call,
+                                    out: Say,
+                                    loaded: Either[BuildFault, Option[LoadedBuild]],
+                                    chosen: histos.jdk.Machine,
+                                    compiled: UIO[Unit],
+                                    relay: RunRelay,
+                                ): ZIO[
+                                  Served,
+                                  ServerError,
+                                  Unit,
+                                ] =
+                                  eventsRef.get
+                                    .flatMap { held =>
+                                      val events = held match
+                                        case Some(found) => found
+                                        case None        => PluginEvents.closedInvocation
+                                      Perform
+                                        .run(
+                                          repo,
+                                          apiJar,
+                                          loaded,
+                                          chosen,
+                                          runs,
+                                          track = true,
+                                          version,
+                                          target,
+                                          out,
+                                          edges(out, compiled, relay),
+                                          desk,
+                                          relay,
+                                          caller = Some(envelope.context),
+                                          events = events,
+                                          lock = envelope.lock,
+                                        )
+                                    }
+                                    .provideSomeEnvironment[Served](_.add(warm.formatters))
+
+                                def run(
+                                    target: Call,
+                                    out: Say,
+                                    relay: RunRelay,
+                                ): ZIO[
+                                  Served,
+                                  ServerError,
+                                  Unit,
+                                ] =
+                                  if adopts(target) then withGraph(target, out, relay)
+                                  else
+                                    val chosen = target match
+                                      case Call.Resolve(_) =>
+                                        histos.jdk.Machine.load(repo).mapError(ServerError.Toolchain(_))
+                                      case _ =>
+                                        ZIO.succeed(machine)
+                                    chosen.flatMap { fresh =>
+                                      occupy(gate, target)(execute(target, out, Right(None), fresh, ZIO.unit, relay))
+                                    }
+
+                                def watched(
+                                    inner: Call,
+                                    policy: WatchPolicy,
+                                    out: Say,
+                                    relay: RunRelay,
+                                ): ZIO[
+                                  Served,
+                                  ServerError,
+                                  Unit,
+                                ] =
+                                  Operation.underWatch(inner, policy) match
+                                    case Left(error) =>
+                                      Calls.finish(
+                                        out,
+                                        CallResult.Fault(BuildFault.Rejected(Rejection.Watch(error.message))),
+                                      )
+                                    case Right(call) =>
+                                      policy match
+                                        case WatchPolicy.Restart =>
+                                          Watching.beside(
+                                            out,
+                                            run(call, out, relay),
+                                            watchRoots(call),
+                                            changed => replace(call, changed, out, relay),
+                                          )
+                                        case WatchPolicy.After =>
+                                          Watching.session(
+                                            repo,
+                                            out,
+                                            run(call, out.dropExit, relay),
+                                            watchRoots(call),
+                                            woke => desk.onChange(woke),
+                                          )
+
+                                /** Compile before the fork is touched. A failed compile keeps it. A successful compile
+                                  * replaces it only when the change is one of the program's roots.
+                                  */
+                                def replace(
+                                    call: Call,
+                                    changed: List[Path],
+                                    out: Say,
+                                    relay: RunRelay,
+                                ): ZIO[
+                                  Served,
+                                  ServerError,
+                                  Boolean,
+                                ] =
+                                  val compile = Watching.compileFor(call)
+                                  Ref
+                                    .make(Option.empty[CallResult])
+                                    .flatMap: finished =>
+                                      run(compile, out.dropExitInto(finished), relay) *>
+                                        finished.get
+                                          .zip(watchRoots(call))
+                                          .map((result, watched) => Watching.restarts(result, changed, watched))
+
+                                def watchRoots(call: Call): ZIO[
+                                  Served,
+                                  ServerError,
+                                  Watching.Watched,
+                                ] =
+                                  adopt(repo, apiJar, version, bound, warm).flatMap:
+                                    case Left(_) =>
+                                      ZIO.succeed(Watching.definitions(repo))
+                                    case Right(held) =>
+                                      ZIO
+                                        .succeed(Watching.watched(repo, call, held.graph))
+                                        .ensuring(release(held))
+
+                                /** A graph command adopts a generation. Reload forces one. Bsp drops that lease before
+                                  * the session, which adopts its own. A missing machine finishes as a fault and still
+                                  * releases the lease.
+                                  */
+                                def withGraph(
+                                    target: Call,
+                                    out: Say,
+                                    relay: RunRelay,
+                                ): ZIO[
+                                  Served,
+                                  ServerError,
+                                  Unit,
+                                ] =
+                                  val loaded =
+                                    target match
+                                      case Call.Reload =>
+                                        force(repo, apiJar, version, bound, warm)
+                                      case _ => adopt(repo, apiJar, version, bound, warm)
+                                  loaded.flatMap:
+                                    case Left(error) =>
+                                      Calls.finish(out, CallResult.Fault(BuildFault.Load(error)))
+                                    case Right(held) =>
+                                      val have = Right(
+                                        Some(
+                                          LoadedBuild(
+                                            held.graph,
+                                            held.plugins,
+                                            held.build,
+                                            buildFileClasspath = held.buildFileClasspath,
+                                          )
+                                        )
+                                      )
+                                      def ran(compiled: UIO[Unit]) =
+                                        target match
+                                          case Call.Bsp | Call.Reload =>
+                                            execute(target, out, have, machine, compiled, relay)
+                                          case _ =>
+                                            histos.jdk.Machine
+                                              .load(repo)
+                                              .foldZIO(
+                                                error =>
+                                                  Calls.finish(out, CallResult.Fault(BuildFault.Toolchain(error))),
+                                                fresh => execute(target, out, have, fresh, compiled, relay),
+                                              )
+                                      def leased(compiled: UIO[Unit]) =
+                                        target match
+                                          case Call.Bsp => release(held) *> ran(compiled)
+                                          case _        => ran(compiled).ensuring(release(held))
+                                      lease(gate, target)(leased)
+
+                                ZIO.scoped {
+                                  ZIO.addFinalizer(desk.discard) *>
+                                    warm.live.get.flatMap { generation =>
+                                      generation.desk.open(envelope.context).flatMap { lease =>
+                                        eventsRef.set(Some(printing(say, lease.invocation))) *>
+                                          replies.take.flatMap(reply => hear(desk, say, reply)).forever.forkScoped *>
+                                          write(sink, wire(Message.Ready), bound) *>
+                                          attended(asked, socket, input, replies)(relay => run(asked, say, relay))
+                                      }
+                                    }
                                 }
                               }
                           }
                         }
+                      }
                     }
-                  }
-                }
               }
   end handle
 

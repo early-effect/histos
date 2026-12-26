@@ -7,13 +7,16 @@ import histos.ProjectName
 /** The call and the caller, as data. A bare [[histos.server.Call]] on the socket is protocol skew, not an inferred
   * caller.
   *
-  * `lock` is the explicit `--lock` disposition. Absent means the phase default. Derived codecs do not fill the Scala
-  * default, so every writer emits the field.
+  * `lock` is the explicit `--lock` disposition. Absent means the phase default. `env` is the environment of the process
+  * that started the command. The daemon reads caller facts such as `GH_TOKEN` from that map, not from the environment
+  * of the process that first started the daemon. Derived codecs do not fill the Scala default, so every writer emits
+  * `lock`. A missing `env` decodes as empty, and the daemon then keeps its own environment.
   */
 final case class InvocationEnvelope(
     context: InvocationContext,
     call: Call,
     lock: Option[histos.lock.LockMode] = None,
+    env: Map[String, String] = Map.empty,
 )
 
 object InvocationEnvelope:

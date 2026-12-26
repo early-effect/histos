@@ -1,6 +1,11 @@
 # Changelog
 
-## 0.15.0-SNAPSHOT
+## 0.16.0-SNAPSHOT
+
+- The daemon reads `GH_TOKEN`, `GITHUB_TOKEN`, and the rest of the environment from the client that asked. A generated job preflight can start the daemon, and `deps snapshot --submit` still sees the later step's token.
+- Move the next ship to 0.16.0 because the invocation envelope now carries that environment.
+
+## 0.15.0
 
 - The release workflow builds the Linux and macOS clients before it publishes the ship to Sonatype.
 - Dist keeps a small live set: the current shim, the line pointer, one snapshot manifest, content-addressed kits, and the current stable clients. Snapshot publish deletes names that set does not keep.

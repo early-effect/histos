@@ -28,6 +28,7 @@ object CallerFacts:
       execution: ExecutionKind,
       interaction: Interaction,
       lock: Option[LockMode],
+      env: Map[String, String],
   ): UIO[InvocationEnvelope] =
     fresh.map: id =>
       InvocationEnvelope(
@@ -41,11 +42,16 @@ object CallerFacts:
         ),
         call,
         lock,
+        env,
       )
 
-  /** A reboot or a test harness. No environment and no terminal. */
+  /** A reboot or a test harness. Execution stays local and unattended. The process environment still travels so the
+    * daemon can run the command as this process.
+    */
   def detached(call: Call): UIO[InvocationEnvelope] =
-    envelope(detached, call, ExecutionKind.Local, Interaction.Unattended, None)
+    zio.System.envs
+      .orElseSucceed(Map.empty)
+      .flatMap(env => envelope(detached, call, ExecutionKind.Local, Interaction.Unattended, None, env))
 
   def cli(call: Call, lock: Option[LockMode], prompts: Boolean): UIO[InvocationEnvelope] =
     observed(cli, call, prompts, lock)
@@ -65,7 +71,7 @@ object CallerFacts:
       prompts: Boolean,
       lock: Option[LockMode] = None,
   ): UIO[InvocationEnvelope] =
-    envelope(native, call, execution(env), interaction(prompts), lock)
+    envelope(native, call, execution(env), interaction(prompts), lock, env)
 
   private def observed(
       client: ClientId,
@@ -75,7 +81,7 @@ object CallerFacts:
   ): UIO[InvocationEnvelope] =
     zio.System.envs
       .orElseSucceed(Map.empty)
-      .flatMap(env => envelope(client, call, execution(env), interaction(prompts), lock))
+      .flatMap(env => envelope(client, call, execution(env), interaction(prompts), lock, env))
 
   /** A fresh id for this process. `UUID.randomUUID` needs `SecureRandom`, which the native client cannot link. */
   private val ticks = new java.util.concurrent.atomic.AtomicLong(System.nanoTime())
