@@ -57,6 +57,12 @@ object RequiredWorkflowSpec extends HistosSpec:
             snapshot.contains("    needs: [verify, merge-tree]"),
             when(snapshot).contains("needs.verify.result == 'success'"),
             when(snapshot).contains("needs.verify.result == 'skipped' && needs.merge-tree.result == 'success'"),
+            snapshot.contains("      - run: \"./histos doctor --preflight dependency-snapshot\""),
+            snapshot.contains("      - run: \"./histos deps snapshot --submit\""),
+            before(snapshot, "doctor --preflight dependency-snapshot", "deps snapshot --submit"),
+            before(snapshot, "deps snapshot --submit", "GH_TOKEN: ${{ github.token }}"),
+            !step(snapshot, "      - run: \"./histos doctor --preflight dependency-snapshot\"")
+              .exists(_.contains("GH_TOKEN")),
           )
       },
       test("Together keeps the stock mixed-platform suite alongside tagged JVM verification") {

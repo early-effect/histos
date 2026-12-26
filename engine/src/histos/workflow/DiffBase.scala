@@ -99,18 +99,27 @@ private[histos] object DiffBase:
 
   private def command(repo: Path, argv: List[String]): UIO[Option[String]] =
     ZIO
-      .acquireReleaseWith(
-        ZIO.attemptBlocking(
-          new ProcessBuilder(argv*).directory(repo.toFile).redirectError(ProcessBuilder.Redirect.DISCARD).start()
-        )
-      )(process => ZIO.succeed(process.destroyForcibly())) { process =>
-        ZIO.scoped:
-          ZIO.fromAutoCloseable(ZIO.succeed(process.getInputStream)).flatMap { output =>
-            ZIO.attemptBlockingCancelable {
-              val text = String(output.readAllBytes(), UTF_8)
-              Option.when(process.waitFor() == 0)(text)
-            }(ZIO.succeed(process.destroyForcibly()))
+      .systemWith(_.envs)
+      .orElseSucceed(Map.empty)
+      .flatMap: env =>
+        ZIO
+          .acquireReleaseWith(
+            ZIO.attemptBlocking {
+              val built =
+                new ProcessBuilder(argv*).directory(repo.toFile).redirectError(ProcessBuilder.Redirect.DISCARD)
+              val dest = built.environment()
+              dest.clear()
+              env.foreach((key, value) => dest.put(key, value))
+              built.start()
+            }
+          )(process => ZIO.succeed(process.destroyForcibly())) { process =>
+            ZIO.scoped:
+              ZIO.fromAutoCloseable(ZIO.succeed(process.getInputStream)).flatMap { output =>
+                ZIO.attemptBlockingCancelable {
+                  val text = String(output.readAllBytes(), UTF_8)
+                  Option.when(process.waitFor() == 0)(text)
+                }(ZIO.succeed(process.destroyForcibly()))
+              }
           }
-      }
-      .orElseSucceed(None)
+          .orElseSucceed(None)
 end DiffBase
